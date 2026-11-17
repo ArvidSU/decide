@@ -1899,16 +1899,40 @@ class RemoteTest(unittest.TestCase):
                       [c.args[0] for c in run.call_args_list])
 
 
+def load_remote_script():
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("remote", os.path.join(ROOT, ".dash-bored/scripts/remote.py"))
+    remote = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(remote)
+    return remote
+
+
+class DockerDeployTest(unittest.TestCase):
+    def test_silent_migration_failure_stops_before_restart(self):
+        from unittest import mock
+        deploy = load_remote_script()
+        remote = mock.Mock(host=None, path="server")
+
+        def run(script, *, capture=False, check=True):
+            if "decisions decide migrate" in script:
+                self.assertFalse(check)
+                return 17
+            return "" if capture else 0
+
+        remote.run.side_effect = run
+        with mock.patch.object(deploy, "ship"), mock.patch.object(deploy, "snapshot", return_value=True), \
+                mock.patch.object(deploy, "wait_for"), self.assertRaisesRegex(deploy.CantUpgrade, "exited 17"):
+            deploy.roll_out(remote, "abc123")
+        self.assertNotIn(mock.call("docker compose up -d"), remote.run.call_args_list)
+
+
 class FollowTest(unittest.TestCase):
     """.dash-bored/scripts/remote.py follow: the server's machine deploys origin's main when it moves, and only
     forward. Docker is mocked (roll_out); git and rsync are real."""
 
     def setUp(self):
-        import importlib.util
         from unittest import mock
-        spec = importlib.util.spec_from_file_location("remote", os.path.join(ROOT, ".dash-bored/scripts/remote.py"))
-        self.remote = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(self.remote)
+        self.remote = load_remote_script()
         self.tmp = tempfile.mkdtemp()
         self.origin, self.clone, self.dir = (os.path.join(self.tmp, d) for d in ("origin", "clone", "server"))
         os.makedirs(os.path.join(self.origin, "decisions"))

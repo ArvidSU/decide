@@ -238,8 +238,7 @@ def snapshot(remote, name):
 
 
 def trial_upgrade(remote, name):
-    """Upgrade a copy of the snapshot with the image just built. Returns what `decide migrate` said
-    when it can't be done, else None."""
+    """Upgrade a copy of the snapshot with the image just built. Return a failure message or None."""
     trial = "backups/%s.trial" % name
     remote.run("rm -rf %s && cp -R backups/%s %s" % (trial, name, trial))
     # As root: the image's own user can't write to a directory mounted from the host.
@@ -248,7 +247,7 @@ def trial_upgrade(remote, name):
                       % (trial, trial), check=False)
     said = remote.run("cat %s.log; rm -rf %s %s.log" % (trial, trial, trial), capture=True).strip()
     print(said)
-    return said if code else None
+    return (said or f"decide migrate exited {code}") if code else None
 
 
 def prune(remote):
@@ -312,10 +311,10 @@ def roll_out(remote, head):
         step("backed up the database to %s/backups/%s" % (remote.path, name))
         step("upgrading a copy of it with the new image")
         failure = trial_upgrade(remote, name)
-        if failure:
-            raise CantUpgrade("The server's database can't be upgraded to the schema of %s.\nNothing was restarted: "
-                              "the server still runs the previous code, on an untouched database. See above; fix the "
-                              "migration (MIGRATIONS in decisions/store.py) and deploy again." % head)
+        if failure is not None:
+            raise CantUpgrade("The server's database can't be upgraded to the schema of %s: %s\nNothing was restarted: "
+                              "the server still runs the previous code, on an untouched database. Fix the "
+                              "migration (MIGRATIONS in decisions/store.py) and deploy again." % (head, failure))
     step("starting the server")
     remote.run("docker compose up -d")
     url = remote.url()
