@@ -492,6 +492,60 @@ class DecisionsTest(unittest.TestCase):
         self.assertEqual(len(open(out).read().strip().splitlines()), 2)
         self.assertEqual(self.call("GET", f"/api/decisions/{d3}")["resume_state"]["status"], "manual")
 
+    def test_resumer_reads_a_new_event_log_from_the_start(self):
+        state = os.path.join(self.tmp, "state")
+        os.makedirs(state)
+        out = os.path.join(self.tmp, "resumed.txt")
+        cursor_file = os.path.join(state, "resumer.cursor")
+        env = os.environ | {"DECISIONS_URL": self.base, "PYTHONPATH": ROOT, "DECISIONS_STATE_DIR": state,
+                            "CLAUDE_CODE_SESSION_ID": "sess-1"}
+        decide = lambda *a: subprocess.run([sys.executable, "-m", "decisions", *a], env=env, cwd=self.tmp,
+                                           capture_output=True, text=True).stdout.strip()
+        cfg = self.call("GET", "/api/config")
+        first = self.call("GET", "/api/events?after=0&limit=1")["events"]
+        self.assertEqual(cfg["log"], first[0]["hash"] if first else None)
+
+        def resumed_from(saved: str, did: str):
+            """Resolve `did` while the resumer is down, with `saved` as its cursor file: is it resumed?"""
+            self.call("POST", f"/api/decisions/{did}/resolve", {"selected": ["1"]}, actor="me")
+            with open(cursor_file, "w") as fh:
+                fh.write(saved)
+            resumer = subprocess.Popen([sys.executable, "-m", "decisions", "resumer", "run", "--command",
+                                        f'echo "$DECISION_ID" >> {out}'],
+                                       env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+            try:
+                head = resumer.stdout.readline() + resumer.stdout.readline()
+                for _ in range(100):
+                    if self.call("GET", f"/api/decisions/{did}")["resume_state"]["status"] == "finished":
+                        break
+                    time.sleep(0.1)
+            finally:
+                resumer.terminate(); resumer.wait(); resumer.stdout.close()
+            return head, did in (open(out).read().split() if os.path.exists(out) else [])
+
+        # A cursor past the server's latest event, from a file that doesn't name its log (an older resumer's).
+        a, b, c = (decide("create", "--title", t, "-o", "X", "-q") for t in "ABC")
+        head, resumed = resumed_from("164000", a)
+        self.assertIn("warning: saved cursor 164000 doesn't belong", head)
+        self.assertTrue(resumed)
+        seq, log = open(cursor_file).read().split()
+        self.assertEqual(log, self.call("GET", "/api/config")["log"])
+        # A cursor saved against another log, even one that's behind this one's latest event.
+        head, resumed = resumed_from(f"{int(seq)} 0000feed", b)
+        self.assertIn("is a different one", head)
+        self.assertTrue(resumed)
+        # The same log: nothing to warn about, and what it handled already isn't handled again.
+        seq, log = open(cursor_file).read().split()
+        head, resumed = resumed_from(f"{seq} {log}", c)
+        self.assertNotIn("warning", head)
+        self.assertTrue(resumed)
+        self.assertEqual(open(out).read().split(), [a, b, c])
+
+    def test_the_resumer_service_runs_with_the_path_it_was_installed_from(self):
+        from decisions.cli import _service_env
+        env = _service_env("/x/bin/decide", None, path="/home/u/.docker/bin:relative::/usr/bin")
+        self.assertEqual(env["PATH"], "/x/bin:/home/u/.docker/bin:/usr/bin:/usr/local/bin:/opt/homebrew/bin:/bin")
+
     def test_resume_targets_for_any_agent(self):
         state = os.path.join(self.tmp, "state")
         out = os.path.join(self.tmp, "resumed.txt")
@@ -1107,6 +1161,7 @@ class DecisionsTest(unittest.TestCase):
         heard, g = prove("failed")
         self.assertIn(f"checking {gid}", heard)
         self.assertEqual((g["status"], g["proof"]["run"]["detail"]["exit_code"], g["proof"]["ready"]), ("active", 1, None))
+        self.assertIn("[resumer] the command ran with PATH=", g["proof"]["run"]["detail"]["output_tail"])
 
         # The script was edited after it was agreed on: it isn't run at all.
         write("exit 0\n")

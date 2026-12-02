@@ -211,7 +211,7 @@ class Handler(BaseHTTPRequestHandler):
                 "callback_host": c.callback_host or None, "deadline_days": c.deadline_days,
                 "install_url": self._server_url() + "/install.sh",
                 "feedback_issues_url": c.feedback_issues_url or None,
-                "default_webhook_events": DEFAULT_WEBHOOK_EVENTS, "cursor": self.store.cursor(),
+                "default_webhook_events": DEFAULT_WEBHOOK_EVENTS, "cursor": self.store.cursor(), "log": self.store.log_id(),
                 # Where this caller's new decisions go when they don't say: null = they have to say.
                 "space": self.scope.default or (spaces[0]["name"] if len(spaces) == 1 else None),
                 "admin": self.scope.everything,
@@ -321,8 +321,10 @@ class Handler(BaseHTTPRequestHandler):
 
     @route("POST", "/api/resumer/heartbeat")
     def resumer_heartbeat(self):
-        # The answer carries the server's build, so a resumer notices new code within one heartbeat.
-        return self.store.resumer_heartbeat(self._body(), self.actor, self.scope) | {"server_build": dist.fingerprint()}
+        # The answer carries the server's build, so a resumer notices new code within one heartbeat, and its
+        # event log and latest event, so it notices a new or reset database that its cursor doesn't belong to.
+        return self.store.resumer_heartbeat(self._body(), self.actor, self.scope) | {
+            "server_build": dist.fingerprint(), "log": self.store.log_id(), "cursor": self.store.cursor()}
 
     @route("GET", "/api/resumer")
     def resumer(self):

@@ -1148,6 +1148,9 @@ def _prove_one(client: Client, g: dict, seq: int, log_dir: str):
             code, error = None, f"timed out after {p['timeout']:g}s"
     with open(log, errors="replace") as fh:
         tail = fh.read()[-4000:]
+    if code != 0:  # a "command not found" explains itself
+        tail += (f"\n[resumer] the command ran with PATH={env.get('PATH', '')}; to change it: "
+                 f"decide resumer install --path …")
     shown, skipped = _result_visuals(shots)
     if skipped:
         tail += f"\n[resumer] not shown from $PROOF_VISUALS: {'; '.join(skipped)}"
@@ -1332,12 +1335,13 @@ def cmd_resumer_run(args):
     os.makedirs(log_dir, exist_ok=True)
     cursor_file = os.path.join(STATE_DIR, "resumer.cursor")
     max_age = args.max_age_days * 86400
+    cfg = client.call("GET", "/api/config")
     try:
-        cursor = int(open(cursor_file).read())
+        cursor, log = _read_cursor(cursor_file)
     except (OSError, ValueError):
-        cursor = client.call("GET", "/api/config")["cursor"]  # first run: only new decisions
-        with open(cursor_file, "w") as fh:  # so decisions resolved while we're down are caught up later
-            fh.write(str(cursor))
+        cursor, log = cfg["cursor"], cfg["log"]  # first run: only new decisions
+    cursor, log = _check_cursor(cursor, log, cfg)
+    _save_cursor(cursor_file, cursor, log)  # so decisions resolved while we're down are caught up later
     overrides = _agent_commands(args.agent_command)
     feedback_overrides = _agent_commands(args.feedback_command, "--feedback-command")
     unaskable: set[str] = set()  # agents without a feedback command, said once
@@ -1358,6 +1362,9 @@ def cmd_resumer_run(args):
                                    {"pid": os.getpid(), "machine": me, "command": described, "build": update.running,
                                     "commit": update.commit})
                 last_beat = time.monotonic()
+                if (checked := _check_cursor(cursor, log, beat)) != (cursor, log):
+                    cursor, log = checked
+                    _save_cursor(cursor_file, cursor, log)
                 restart = update.restart_due(client, beat.get("server_build"))
                 if restart:
                     continue
@@ -1422,10 +1429,38 @@ def cmd_resumer_run(args):
                     command = args.command or agents.resume_command(wake["resume"]["agent"], overrides)
                     start(_resume_one, client, wake, command, log_dir)
             cursor = ev["seq"]
-            with open(cursor_file, "w") as fh:
-                fh.write(str(cursor))
+            _save_cursor(cursor_file, cursor, log)
         if not res["events"] and res["cursor"] > cursor:
             cursor = res["cursor"]
+
+
+def _read_cursor(path: str) -> tuple[int, str | None]:
+    """The resumer's saved place in the event feed: the last event it handled, and the log that event is in
+    (none in a file written before logs were named)."""
+    seq, *log = open(path).read().split()
+    return int(seq), (log or [None])[0]
+
+
+def _save_cursor(path: str, cursor: int, log: str | None):
+    with open(path, "w") as fh:
+        fh.write(f"{cursor} {log}" if log else str(cursor))
+
+
+def _check_cursor(cursor: int, log: str | None, server: dict) -> tuple[int, str | None]:
+    """The cursor to read the server's feed from, given its event log and latest event (from /api/config or a
+    heartbeat). A cursor from another log (the database was reset or replaced) would skip that log's events up
+    to its own number, silently: start that log from its beginning instead, and say so. What's caught up on
+    is limited as always: decisions to --max-age-days, proofs to the request still waiting."""
+    why = None
+    if log and server.get("log") and server["log"] != log:
+        why = "is a different one (a new or reset database)"
+    elif cursor > server.get("cursor", cursor):
+        why = f"ends at event {server['cursor']}, before it (the database was reset or replaced)"
+    if why:
+        print(f"[resumer] warning: saved cursor {cursor} doesn't belong to the server's event log, which {why}; "
+              f"reading it from the start", flush=True)
+        return 0, server.get("log")
+    return cursor, log or server.get("log")
 
 
 # ---------------------------------------------------------------------------- background services
@@ -1537,9 +1572,11 @@ def _restart_service(label: str):
         raise Failed(f"`{' '.join(cmd)}` failed: {(done.stderr or done.stdout).strip() or done.returncode}.")
 
 
-def _service_env(*tools: str | None) -> dict:
-    """PATH for the service, plus explicitly set DECISIONS_* env (the client config file covers the rest)."""
-    dirs = list(dict.fromkeys(os.path.dirname(t) for t in tools if t))
+def _service_env(*tools: str | None, path: str = "") -> dict:
+    """PATH for the service, plus explicitly set DECISIONS_* env (the client config file covers the rest). The
+    PATH has the tools' directories, then `path`'s absolute ones, then the system's."""
+    dirs = [os.path.dirname(t) for t in tools if t]
+    dirs += [d for d in path.split(os.pathsep) if os.path.isabs(d)]
     dirs += ["/usr/local/bin", "/opt/homebrew/bin", "/usr/bin", "/bin"]
     env = {"PATH": ":".join(dict.fromkeys(dirs))}
     for k in ("DECISIONS_URL", "DECISIONS_TOKEN", "DECISIONS_MACHINE", "DECISIONS_CONFIG", "DECISIONS_CLIENT_CONFIG"):
@@ -1573,8 +1610,10 @@ def cmd_resumer_install(args):
         argv += ["--agent-command", item]
     for item in args.feedback_command or []:
         argv += ["--feedback-command", item]
-    _install_service(RESUMER_SERVICE, argv, _service_env(decide, *found.values()),
-                     os.path.join(STATE_DIR, "resumer.log"))
+    # Proofs run with the resumer's PATH: the one it's installed from, so a proof finds what it finds there.
+    env = _service_env(decide, *found.values(), path=os.environ.get("PATH", "") if args.path is None else args.path)
+    _install_service(RESUMER_SERVICE, argv, env, os.path.join(STATE_DIR, "resumer.log"))
+    print(f"PATH for resumes and proofs: {env['PATH']}")
 
 
 def cmd_resumer_uninstall(args):
@@ -2136,6 +2175,9 @@ def _main(argv):
     r.add_argument("--no-update", action="store_true", help=update_help)
     r.add_argument("--feedback", action="store_true", help=feedback_help)
     r.add_argument("--feedback-command", action="append", help=feedback_command_help)
+    r.add_argument("--path", help="the PATH resumed sessions and proofs run with (default: this shell's PATH, so "
+                                  "a proof finds the tools you find here). decide's, the agents' and the system's "
+                                  "directories are always on it")
     r.set_defaults(fn=cmd_resumer_install)
     r = rsub.add_parser("uninstall", help="remove the background service")
     r.set_defaults(fn=cmd_resumer_uninstall)

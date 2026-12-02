@@ -2913,6 +2913,12 @@ class Store:
     def cursor(self) -> int:
         return self.q1("SELECT COALESCE(MAX(seq), 0) FROM events")[0]
 
+    def log_id(self) -> str | None:
+        """Names this event log: the hash of its first event. A new or reset database has another one, so a
+        cursor saved against the old log isn't read against it. None while there are no events."""
+        row = self.q1("SELECT hash FROM events ORDER BY seq LIMIT 1")
+        return row[0] if row else None
+
     def wait_events(self, after=0, decision_id=None, types=None, timeout=0.0, limit=200,
                     scope: Scope = ALL, goal_id=None, actor: str = "api") -> list[dict]:
         # A long-poll on one goal (`decide goal wait`) is a live session the resumer shouldn't also wake.

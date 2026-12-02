@@ -6,3 +6,5 @@
 # has open or reported feedback with one of these ids marks it done when it starts with this code. Add the
 # line in the commit that settles the feedback, and never remove one: servers upgrade at their own pace.
 fb-37f55c8cec  decide edit D-n changes a decision's deadline, title, context and resume target; decide create takes --cwd, and the skill says to run it from the project directory
+fb-09a46f0849  the resumer saves its cursor with the server's event log (the hash of its first event) and reads a new or reset log from the start, with a warning, instead of skipping its events
+fb-3d06098deb  decide resumer install keeps the PATH it's run from (or --path) for resumes and proofs, and a failed proof's output ends with the PATH it ran with
