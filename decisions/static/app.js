@@ -196,15 +196,22 @@ const byDeadline = (a, b) => (a.due_at || "9999").localeCompare(b.due_at || "999
 const isWaiting = (d) => d.status === "open" && !!d.waiting_on?.length;
 const actionable = (d) => d.status === "open" && !isWaiting(d);
 // What a goal's proof waits on you for, as a decision does: "agree" (you haven't agreed on it, or it changed since
-// you did), "prove" (agreed on, and the agent flagged the goal ready: "Prove it" works), or "" for nothing.
+// you did), "prove" (agreed on, and the agent flagged the goal ready: "Prove it" works), "judge" (a judged proof's
+// result waits for your verdict), or "" for nothing.
 function proofWaiting(g) {
   const p = g.proof;
   if (g.status !== "active" || !p) return "";
-  return !p.agreed ? "agree" : p.ready && !p.busy && !p.proved ? "prove" : "";
+  // You said it's the wrong proof: the agent proposes it anew before there's anything to agree on.
+  return p.awaiting_verdict ? "judge" : !p.agreed ? (p.wrong_proof ? "" : "agree") : p.ready && !p.busy && !p.proved ? "prove" : "";
 }
-const proofSince = (g) => proofWaiting(g) === "agree" ? g.proof.proposed_at : g.proof.ready_at;
+const proofSince = (g) => ({ agree: g.proof.proposed_at, judge: g.proof.verdict_since }[proofWaiting(g)] || g.proof.ready_at);
 const byProofSince = (a, b) => proofSince(a).localeCompare(proofSince(b));
-const PROOF_WAITING = { agree: "proof to agree on", prove: "ready to prove" };
+const PROOF_WAITING = { agree: "proof to agree on", prove: "ready to prove", judge: "waiting for your verdict" };
+const PROOF_ATTENTION = {
+  agree: ["Proof to agree on", "The agent starts once you agree on how the goal is proved"],
+  prove: ["Ready to prove", "The agent flagged the goal as achieved: run the proof"],
+  judge: ["Verdict to give", "Look at the result and say whether it's what you agreed on"],
+};
 
 // Errors stay until dismissed; actions are [{label, run}] (`undo` is shorthand for one "Undo" action).
 let toastTimer;
@@ -674,7 +681,7 @@ function renderSidebar() {
   const waiting = open.length + proofs.length;
   const later = list.filter(isWaiting).length;
   setHtml($("#status-tabs"), Object.keys(STATUS_NAMES).map((t) =>
-    `<button class="tab ${S.status === t ? "active" : ""} ${t === "open" && waiting ? "has-open" : ""}" data-status="${t}" aria-pressed="${S.status === t}" title="${S.counts[t]} ${STATUS_NAMES[t].toLowerCase()}${t === "open" && later ? `, ${later} waiting on another decision` : ""}${t === "open" && proofs.length ? `, ${proofs.length} proof${proofs.length === 1 ? "" : "s"} to agree on or run` : ""}">${STATUS_NAMES[t]}${t === "open" && waiting ? `<span class="n">${waiting}</span>` : ""}</button>`).join(""));
+    `<button class="tab ${S.status === t ? "active" : ""} ${t === "open" && waiting ? "has-open" : ""}" data-status="${t}" aria-pressed="${S.status === t}" title="${S.counts[t]} ${STATUS_NAMES[t].toLowerCase()}${t === "open" && later ? `, ${later} waiting on another decision` : ""}${t === "open" && proofs.length ? `, ${proofs.length} proof${proofs.length === 1 ? "" : "s"} to agree on, run or judge` : ""}">${STATUS_NAMES[t]}${t === "open" && waiting ? `<span class="n">${waiting}</span>` : ""}</button>`).join(""));
   $("#settings-btn").classList.toggle("active", location.pathname === "/settings");
   $("#map-btn").classList.toggle("active", location.pathname === "/map" || !!S.goal);
   const openFeedback = S.feedback.filter((f) => inSpace(f) && f.status === "open").length;
@@ -692,10 +699,10 @@ function renderSidebar() {
         <div><strong>${waiting} waiting on you</strong>
         <span>${open[0].due_at ? `Next expires in ${until(open[0].due_at)} · ${esc(open[0].id)}` : `Oldest: ${esc(open[0].id)}`}</span></div></a>`
     : proofs.length
-    ? `<a href="/g/${proofs[0].id}" data-nav class="attention" title="${proofWaiting(proofs[0]) === "agree" ? "The agent starts once you agree on how the goal is proved" : "The agent flagged the goal as achieved: run the proof"}">
+    ? `<a href="/g/${proofs[0].id}" data-nav class="attention" title="${PROOF_ATTENTION[proofWaiting(proofs[0])][1]}">
         <span class="att-ic">${icon("shield", 15)}</span>
         <div><strong>${waiting} waiting on you</strong>
-        <span>${proofWaiting(proofs[0]) === "agree" ? "Proof to agree on" : "Ready to prove"} · ${esc(proofs[0].id)}</span></div></a>`
+        <span>${PROOF_ATTENTION[proofWaiting(proofs[0])][0]} · ${esc(proofs[0].id)}</span></div></a>`
     : `<div class="attention clear"><span class="att-ic">${icon("check", 15)}</span><div><strong>All caught up</strong><span>${later ? `${later} more once others are decided` : "Nothing is waiting on you"}</span></div></div>`);
   const tagsOf = decisionTags();
   const goalTagged = S.goals.some((g) => inSpace(g) && g.tags.length);
@@ -723,7 +730,7 @@ function renderSidebar() {
       <div class="dl-meta"><span class="dl-id">${esc(g.id)}</span>
         ${multiSpace() && !S.space ? `${sep}<span class="dl-space">${spaceDot(g.space)}${esc(g.space)}</span>` : ""}
         ${sep}<span class="dl-source">${PROOF_WAITING[proofWaiting(g)]}</span>
-        <span class="dl-due" title="${proofWaiting(g) === "agree" ? "Proposed" : "Flagged ready"} ${esc(fullTime(proofSince(g)))}">${ago(proofSince(g))}</span>
+        <span class="dl-due" title="${{ agree: "Proposed", judge: "Waiting for your verdict since" }[proofWaiting(g)] || "Flagged ready"} ${esc(fullTime(proofSince(g)))}">${ago(proofSince(g))}</span>
       </div></a>`;
   }).join("");
   setHtml($("#decision-list"), items.length || proofItems.length ? proofRows + items.map((d) => {
@@ -866,7 +873,7 @@ const HOOK_EVENTS = {
   "Options": { "options.added": "Options added", "options.suggested": "Options suggested", "options.updated": "Options updated", "options.excluded": "Options ruled out" },
   "Dependencies": { "decision.unblocked": "Unlocked: what it waited on is settled", "dependency.changed": "Something it depends on changed" },
   "Goals": { "goal.created": "Goal created", "goal.updated": "Goal edited", "goal.achieved": "Goal achieved", "goal.abandoned": "Goal abandoned", "goal.reactivated": "Goal active again" },
-  "Proof": { "proof.proposed": "Proof proposed", "proof.changed": "Proof changed", "proof.agreed": "Proof agreed on", "proof.ready": "Flagged ready to prove", "proof.requested": "Proof asked for", "proof.passed": "Proof passed", "proof.failed": "Proof failed" },
+  "Proof": { "proof.proposed": "Proof proposed", "proof.changed": "Proof changed", "proof.agreed": "Proof agreed on", "proof.ready": "Flagged ready to prove", "proof.requested": "Proof asked for", "proof.ran": "Result waiting for a verdict", "proof.passed": "Proof passed", "proof.failed": "Proof failed" },
 };
 
 async function renderSettings() {
@@ -2073,15 +2080,17 @@ function goalEventText(e) {
     case "goal.achieved": return `marked it achieved${quote(x.note)}`;
     case "goal.abandoned": return `abandoned it${quote(x.note)}`;
     case "goal.reactivated": return `made it active again${quote(x.note)}`;
-    case "proof.proposed": return `proposed how to prove it: <code>${esc(x.proof.command)}</code>`;
+    case "proof.proposed": return `proposed how to prove it${x.proof.command ? `: <code>${esc(x.proof.command)}</code>` : ""}${x.proof.judged ? ", judged by looking at the result" : ""}${x.proof.visuals?.length ? ` (${x.proof.visuals.length} visual${x.proof.visuals.length === 1 ? "" : "s"})` : ""}`;
     case "proof.changed": return `changed the proof (${esc(x.changed.join(", "))})${x.was_agreed ? ", so it has to be agreed on again" : ""}`;
     case "proof.agreed": return `agreed to the proof <code>${esc(x.hash.slice(0, 12))}</code>`;
-    case "proof.ready": return `flagged it as achieved and ready to prove${quote(x.note)}`;
+    case "proof.ready": return `flagged it as achieved and ready to prove${x.visuals?.length ? `, with ${x.visuals.length} picture${x.visuals.length === 1 ? "" : "s"} of the result` : ""}${quote(x.note)}`;
     case "proof.not_ready": return `took back that it's ready to prove${quote(x.note)}`;
     case "proof.requested": return "asked for the proof";
     case "proof.started": return "started running the proof";
-    case "proof.passed": return "ran the proof, and it passed";
-    case "proof.failed": return `${x.exit_code == null ? "couldn't run the proof" : "ran the proof, and it failed"}${quote(x.error || `exit ${x.exit_code}`)}`;
+    case "proof.ran": return `ran the proof: its result waits for a verdict${x.visuals?.length ? ` (${x.visuals.length} visual${x.visuals.length === 1 ? "" : "s"})` : ""}`;
+    case "proof.passed": return x.judged ? `looked at the result and passed it${quote(x.reason)}` : "ran the proof, and it passed";
+    case "proof.failed": return x.judged ? `looked at the result and failed it${x.wrong_proof ? ": the proof itself was wrong" : ""}${quote(x.reason)}`
+      : `${x.exit_code == null ? "couldn't run the proof" : "ran the proof, and it failed"}${quote(x.error || `exit ${x.exit_code}`)}`;
     case "proof.removed": return "removed the proof";
     case "proof.retargeted": return `made the ${esc(x.resume?.agent || "agent")} session <code>${esc(x.resume?.session_id || "")}</code> the one to tell how it goes`;
     case "resume.started": return "started resuming the agent session";
@@ -2129,7 +2138,7 @@ function proofResumeHtml(p) {
 
 // What a proof that waits to be agreed on changed, as diffs against the version last agreed on (or else the one
 // proposed before it), so a change is read on its own and not hunted for in the whole proof.
-const PROOF_PARTS = { success: "What success looks like", command: "Command", cwd: "Directory", machine: "Runs on", timeout: "Gives up after (seconds)" };
+const PROOF_PARTS = { success: "What success looks like", command: "Command", cwd: "Directory", machine: "Runs on", timeout: "Gives up after (seconds)", judged: "You judge the result" };
 function diffHtml(diff) {
   return `<pre class="diff">${diff.split("\n").map((line, i) =>
     line.startsWith("@@") ? (i === 0 && /^@@ -1[ ,]/.test(line) ? "" : `<span class="hunk">${esc(line)}</span>`)
@@ -2143,11 +2152,88 @@ function proofChangesHtml(p) {
   if (!c.parts.length) return `<p class="section-note proof-changes">Nothing differs from ${since}.</p>`;
   return `<details class="proof-changes" open><summary><strong>What changed</strong> <span class="muted" title="${esc(c.since.hash)}">· since ${since} · sha256 ${esc(c.since.hash.slice(0, 12))}</span></summary>
     ${c.parts.map((part) => {
+      if (part.what.startsWith("visual ")) {
+        const name = `<code>${esc(part.what.slice(7))}</code>`;
+        if (part.change !== "changed") return `<div class="proof-change"><div class="pc-what">${name} <span class="muted">· ${part.change === "added" ? "new" : "removed: no longer part of the proof"}</span></div>
+          <div class="visuals">${visualHtml(part.visual)}</div></div>`;
+        return `<div class="proof-change"><div class="pc-what">${name}</div>
+          <div class="compare"><div><h3>Before</h3>${visualHtml(part.was)}</div><div><h3>Now</h3>${visualHtml(part.now)}</div></div></div>`;
+      }
       const script = part.what.startsWith("script ") ? part.what.slice(7) : null;
       const name = script != null ? `<code>${esc(script)}</code>` : PROOF_PARTS[part.what];
       return `<div class="proof-change"><div class="pc-what">${name}${part.change === "changed" ? "" : ` <span class="muted">· ${part.change === "added" ? "new: read it below" : "removed: no longer part of the proof"}</span>`}</div>
         ${part.diff != null ? diffHtml(part.diff) : ""}</div>`;
     }).join("")}</details>`;
+}
+
+// A visual of a proof (an image or HTML page an agent made). Its bytes are fetched with the token and put in
+// place by hydrateVisuals; HTML only ever runs in a sandboxed frame, so it can't act as you.
+function visualHtml(v) {
+  const label = v.caption || v.path;
+  return `<figure class="visual" data-visual="${esc(v.sha256)}" data-type="${esc(v.content_type)}">
+    <div class="v-frame" role="button" tabindex="0" data-action="visual-open" data-sha="${esc(v.sha256)}" data-type="${esc(v.content_type)}" data-label="${esc(label)}" title="Open it larger" aria-label="Open ${esc(label)} larger"></div>
+    <figcaption>${v.caption ? `${esc(v.caption)} <span class="muted">· ${esc(v.path)}</span>` : `<code>${esc(v.path)}</code>`}</figcaption></figure>`;
+}
+
+const visualFiles = new Map();  // sha256 -> Promise<{type, url, text}>
+function visualFile(sha) {
+  if (!visualFiles.has(sha)) visualFiles.set(sha, (async () => {
+    const res = await fetch(`/api/goals/${encodeURIComponent(S.goal.id)}/files/${sha}`, { headers: S.token ? { Authorization: "Bearer " + S.token } : {} });
+    if (!res.ok) throw new Error(res.statusText);
+    const blob = await res.blob();
+    return blob.type.startsWith("text/html") ? { html: await blob.text() } : { url: URL.createObjectURL(blob) };
+  })().catch((e) => { visualFiles.delete(sha); throw e; }));
+  return visualFiles.get(sha);
+}
+
+// An agent's HTML page, in a frame with an opaque origin (no allow-same-origin: it can't reach the token or this
+// page) and nothing to load from elsewhere, so what was agreed on looks the same later.
+const VISUAL_CSP = `<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data: blob:; style-src 'unsafe-inline'; script-src 'unsafe-inline'; font-src data:">`;
+function visualMedia(f, label) {
+  if (f.url) return `<img class="v-media" src="${f.url}" alt="${esc(label)}">`;
+  const doc = f.html.match(/^\s*<!doctype[^>]*>/i) ? f.html.replace(/^\s*<!doctype[^>]*>/i, (m) => m + VISUAL_CSP) : VISUAL_CSP + f.html;
+  return `<iframe class="v-media" sandbox="allow-scripts" srcdoc="${esc(doc)}" title="${esc(label)}" loading="lazy"></iframe>`;
+}
+function hydrateVisuals(root) {
+  root.querySelectorAll(".visual .v-frame:empty").forEach(async (el) => {
+    try { el.innerHTML = visualMedia(await visualFile(el.dataset.sha), el.dataset.label); }
+    catch { el.innerHTML = `<span class="muted">Couldn't load it</span>`; }
+  });
+}
+document.addEventListener("keydown", (e) => {
+  if ((e.key === "Enter" || e.key === " ") && e.target.matches?.(".v-frame")) { e.preventDefault(); openVisual(e.target); }
+});
+async function openVisual(a) {
+  const { sha, type, label } = a.dataset, html = type === "text/html";
+  const dlg = document.createElement("dialog");
+  dlg.className = "dialog viewer";
+  dlg.setAttribute("aria-label", label);
+  dlg.innerHTML = `<div class="viewer-head"><strong>${esc(label)}</strong><span class="spacer"></span>
+    ${html ? `<div class="seg" role="group" aria-label="Width">${[["", "Fit"], ["1280", "Desktop"], ["768", "Tablet"], ["390", "Phone"]].map(([w, n]) =>
+      `<button type="button" class="${w ? "" : "on"}" data-w="${w}" aria-pressed="${!w}">${n}</button>`).join("")}</div>` : ""}
+    <button class="icon-btn" data-close aria-label="Close">${icon("x", 16)}</button></div><div class="viewer-body"></div>`;
+  document.body.append(dlg);
+  dlg.querySelector("[data-close]").onclick = () => dlg.close();
+  dlg.addEventListener("close", () => dlg.remove());
+  dlg.addEventListener("click", (e) => { if (e.target === dlg) dlg.close(); });
+  dlg.querySelectorAll("[data-w]").forEach((b) => b.onclick = () => {
+    dlg.querySelectorAll("[data-w]").forEach((x) => { x.setAttribute("aria-pressed", x === b); x.classList.toggle("on", x === b); });
+    dlg.querySelector(".v-media").style.width = b.dataset.w ? `${b.dataset.w}px` : "";
+  });
+  dlg.showModal();
+  try { dlg.querySelector(".viewer-body").innerHTML = visualMedia(await visualFile(sha), label); }
+  catch { dlg.querySelector(".viewer-body").innerHTML = `<p class="muted">Couldn't load it.</p>`; }
+}
+
+// A judged proof's result next to what was agreed on: what its command (or, without one, the agent) showed.
+function resultHtml(p, run) {
+  if (!p.judged) return "";
+  const ran = run?.ran?.detail, shown = ran ? ran.visuals || [] : p.awaiting_verdict ? p.ready?.visuals || [] : null;
+  if (!shown) return "";
+  const output = ran?.output_tail ? `<details><summary>Output</summary><pre class="small">${esc(ran.output_tail)}</pre></details>` : "";
+  const body = `<div class="compare"><div><h3>Agreed on</h3>${p.visuals.length ? `<div class="visuals">${p.visuals.map((v) => visualHtml(v)).join("")}</div>` : `<div class="context">${md(p.success)}</div>`}</div>
+    <div><h3>Result</h3>${shown.length ? `<div class="visuals">${shown.map((v) => visualHtml(v)).join("")}</div>` : `<p class="section-note">No pictures of it: look at the real thing${ran?.note ? `. The agent says: “${esc(ran.note)}”` : ""}.</p>`}${output}</div></div>`;
+  return p.awaiting_verdict ? body : `<details class="result"><summary>The result you judged</summary>${body}</details>`;
 }
 
 // How the goal is proved achieved: what was agreed on, where it stands, and the button that asks for it.
@@ -2161,8 +2247,18 @@ function proofHtml(g) {
   const run = p.run && p.run.hash === p.hash ? p.run : null;
   const last = [...S.goalEvents].reverse().find((e) => e.type === "proof.proposed" || e.type === "proof.changed");
   const offline = rs.online ? "" : ` The resumer on ${esc(p.machine)} is offline, so it runs when that's back.`;
+  const verdict = run?.detail.judged ? run.detail : null;  // your verdict on its latest result
   let cls = "", ic = "shield", title, text, why = "", action = "";
-  if (p.busy) {
+  if (p.awaiting_verdict) {
+    cls = "waiting"; ic = "eye"; title = "Your verdict"; why = "Its result waits for your verdict";
+    text = run?.status === "ran" && p.command ? `<code>${esc(p.command)}</code> passed ${ago(run.since)}. Compare the result with what you agreed on: it's achieved when you say so.`
+      : `${esc(p.ready.by)} says it's done ${ago(p.ready.at)}${p.ready.note ? `: “${esc(p.ready.note)}”` : ""}. Compare what it shows with what you agreed on: it's achieved when you say so.`;
+    action = `<button class="btn small primary" data-action="proof-pass">${icon("check", 14)}Pass</button><button class="btn small" data-action="proof-fail">${icon("ban", 14)}Fail</button>`;
+  } else if (p.wrong_proof) {
+    cls = "bad"; ic = "pencil"; title = "The proof has to change"; why = "Agree on a proof first";
+    text = `You said ${ago(run.since)} that what was agreed on isn't what you want: “${esc(verdict.reason)}”. The agent proposes it anew, and you agree on that.`;
+    action = `<button class="btn small" data-action="proof-agree">${icon("check", 14)}Agree as it is</button>`;
+  } else if (p.busy) {
     ic = "play"; why = "It's running";
     if (run.status === "requested") { title = "Asking for the proof…"; text = `Waiting for ${esc(p.machine)} to start it.${offline}`; cls = rs.online ? "" : "warn"; }
     else { title = "Proving…"; text = `Running on ${esc(p.machine)} since ${ago(run.since)}.`; }
@@ -2172,19 +2268,22 @@ function proofHtml(g) {
       : `${esc(p.proposed_by)} proposed this ${ago(p.proposed_at)}. Read it, then agree: it can't run before you do.`;
     action = `<button class="btn small primary" data-action="proof-agree">${icon("check", 14)}Agree</button>`;
   } else if (run?.status === "passed") {
-    cls = "ok"; ic = "check-circle"; title = "Proved"; text = `Passed ${ago(run.since)}${run.detail.duration_s != null ? ` in ${run.detail.duration_s}s` : ""}.`;
+    cls = "ok"; ic = "check-circle"; title = "Proved";
+    text = verdict ? `You passed it ${ago(run.since)}${verdict.reason ? `: “${esc(verdict.reason)}”` : "."}`
+      : `Passed ${ago(run.since)}${run.detail.duration_s != null ? ` in ${run.detail.duration_s}s` : ""}.`;
     why = p.ready ? "" : "It passed";
   } else if (!p.ready) {
     why = "The agent hasn't flagged the goal as achieved";
-    if (run?.status === "failed") { cls = "bad"; ic = "ban"; title = "Proof failed"; text = `${ago(run.since)}: ${esc(run.detail.error || `exit ${run.detail.exit_code}`)}. The button turns back on when the agent flags the goal as achieved again.`; }
+    if (run?.status === "failed") { cls = "bad"; ic = "ban"; title = "Proof failed"; text = `${ago(run.since)}: ${verdict ? `you failed it: “${esc(verdict.reason)}”` : esc(run.detail.error || `exit ${run.detail.exit_code}`)}. ${p.command ? "The button turns back on" : "You judge it again"} when the agent flags the goal as achieved again.`; }
     else if (run) { cls = "warn"; ic = "help"; title = "No answer"; text = `Asked ${ago(run.requested_at)}, and ${esc(p.machine)} never reported back.${offline}`; }
     else { title = "Agreed"; text = `By ${esc(p.agreed.by)} ${ago(p.agreed.at)}. The button turns on when the agent flags the goal as achieved.`; }
   } else {
     title = "Ready to prove"; text = `${esc(p.ready.by)} flagged it as achieved ${ago(p.ready.at)}${p.ready.note ? `: “${esc(p.ready.note)}”` : "."}${offline}`;
     if (run && run.status !== "failed") { cls = "warn"; ic = "help"; title = "No answer"; text = `Asked ${ago(run.requested_at)}, and ${esc(p.machine)} never reported back.${offline} You can ask again.`; }
   }
-  const can = p.agreed && p.ready && !p.busy;
-  action += `<button class="btn small ${can ? "primary" : ""}" data-action="proof-run" ${can ? "" : `disabled title="${esc(why)}"`}>${icon("play", 14)}${run?.status === "passed" ? "Prove again" : "Prove it"}</button>`;
+  const can = p.agreed && p.ready && !p.busy && !p.awaiting_verdict;
+  // A judged proof without a command has nothing to run: you judge what the agent shows.
+  if (p.command) action += `<button class="btn small ${can ? "primary" : ""}" data-action="proof-run" ${can ? "" : `disabled title="${esc(why)}"`}>${icon("play", 14)}${run?.status === "passed" ? "Prove again" : "Prove it"}</button>`;
   const told = proofResumeHtml(p);
   if (told) text += ` ${told}`;
   const online = rs.online ? `<span class="live on" style="display:inline-block"></span> resumer online` : `<span class="live off" style="display:inline-block"></span> resumer offline${rs.last_seen ? `, last seen ${ago(rs.last_seen)}` : ""}`;
@@ -2192,12 +2291,15 @@ function proofHtml(g) {
       <button class="btn small ghost danger" data-action="proof-remove" ${p.busy ? "disabled" : ""}>Remove</button></div>
     <div class="callout ${cls}" style="margin-top:0">${icon(ic, 18)}
       <div class="callout-main"><div><strong class="c-title">${title}</strong> <span class="muted">· ${text}</span></div>
-        ${run?.detail.output_tail ? `<details ${run.status === "failed" ? "open" : ""}><summary>Output</summary><pre class="small">${esc(run.detail.output_tail)}</pre></details>` : ""}</div>
+        ${!run?.ran && run?.detail.output_tail ? `<details ${run.status === "failed" ? "open" : ""}><summary>Output</summary><pre class="small">${esc(run.detail.output_tail)}</pre></details>` : ""}</div>
       <div class="callout-actions">${action}</div></div>
-    ${proofChangesHtml(p)}
+    ${resultHtml(p, run)}
+    ${p.wrong_proof ? "" : proofChangesHtml(p)}
+    ${p.visuals.length && !p.awaiting_verdict ? `<div class="visuals" aria-label="What success looks like">${p.visuals.map((v) => visualHtml(v)).join("")}</div>` : ""}
     <div class="context">${md(p.success)}</div>
     <dl class="kv">
-      <dt>Command</dt><dd><code>${esc(p.command)}</code></dd>
+      ${p.judged ? `<dt>Verdict</dt><dd>Yours: you look at the result${p.command ? " once the command passes" : " the agent shows"}, and pass or fail it</dd>` : ""}
+      <dt>Command</dt><dd>${p.command ? `<code>${esc(p.command)}</code>` : `none`}</dd>
       <dt>Runs on</dt><dd>${esc(p.machine)} · ${online}</dd>
       ${p.cwd ? `<dt>Directory</dt><dd><code>${esc(p.cwd.replace(/^\/(Users|home)\/[^/]+/, "~"))}</code></dd>` : ""}
       <dt>Gives up after</dt><dd>${p.timeout >= 120 ? `${Math.round(p.timeout / 60)} minutes` : `${p.timeout} seconds`}</dd>
@@ -2267,6 +2369,7 @@ function renderGoal() {
   </div>`;
   main.scrollTop = scroll;
   bindMaps();
+  hydrateVisuals(main);
   document.title = `${g.id} · ${g.title}`;
   const form = $("#goal-form");
   if (form) {
@@ -2729,11 +2832,30 @@ document.addEventListener("click", async (e) => {
     }
     case "proof-agree": {
       const g = S.goal, p = g.proof;
-      const ok = await ask({ title: `Agree on how ${g.id} is proved?`, body: `<p>You're committing to this as what success looks like: if <code>${esc(p.command)}</code> exits 0 on ${esc(p.machine)}, ${esc(g.id)} is achieved. Any change to it is logged and has to be agreed on again.</p>`, ok: "Agree" });
+      const shown = p.visuals.length ? ` and ${p.visuals.length === 1 ? "its visual" : `its ${p.visuals.length} visuals`}` : "";
+      const how = p.judged ? `once ${p.command ? `<code>${esc(p.command)}</code> exits 0 on ${esc(p.machine)} and ` : ""}you've looked at the result and passed it`
+        : `if <code>${esc(p.command)}</code> exits 0 on ${esc(p.machine)}`;
+      const ok = await ask({ title: `Agree on how ${g.id} is proved?`, body: `<p>You're committing to this, its words${shown}, as what success looks like: ${how}, ${esc(g.id)} is achieved. Any change to it is logged and has to be agreed on again.</p>`, ok: "Agree" });
       if (ok === null) return;
       return goalAct(() => api("POST", `/api/goals/${g.id}/proof/agree`, { hash: p.hash }), "Agreed");
     }
     case "proof-run": return goalAct(() => api("POST", `/api/goals/${S.goal.id}/proof/run`), "Asked for the proof");
+    case "visual-open": return openVisual(a);
+    case "proof-pass": {
+      const g = S.goal;
+      const reason = await ask({ title: `Pass ${g.id}?`, body: `<p>You've looked at the result and it's what you agreed on: ${esc(g.id)} is marked achieved.</p>`, field: "Note for the agent (optional)", ok: "Pass" });
+      if (reason === null) return;
+      return goalAct(() => api("POST", `/api/goals/${g.id}/proof/verdict`, { hash: g.proof.hash, passed: true, reason }), "Passed");
+    }
+    case "proof-fail": {
+      const g = S.goal;
+      const v = await ask({ title: `Fail ${g.id}'s result?`, ok: "Fail it", danger: true, fields: [
+        { name: "why", label: "What's wrong", choices: [{ value: "work", label: "It doesn't match what we agreed on" }, { value: "proof", label: "We agreed on the wrong thing: the proof has to change" }] },
+        { name: "reason", label: "Why? The agent works from this", multiline: true, required: true }] });
+      if (!v) return;
+      return goalAct(() => api("POST", `/api/goals/${g.id}/proof/verdict`, { hash: g.proof.hash, passed: false, reason: v.reason, wrong_proof: v.why === "proof" }),
+        v.why === "proof" ? "Failed: the agent proposes the proof anew" : "Failed: the agent fixes it");
+    }
     case "goal-copy-resume": {
       const p = S.goal.proof;
       return p.resume_command ? copy(p.resume_command, "resume command") : copy(p.resume.session_id, "session ID");

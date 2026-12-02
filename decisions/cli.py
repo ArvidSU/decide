@@ -7,6 +7,7 @@ DECISIONS_ACTOR names who is acting (default: the agent `decide` runs under, if 
 from __future__ import annotations
 
 import argparse
+import base64
 import http.client
 import json
 import os
@@ -28,7 +29,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from . import agents
 from .config import STATE_DIR, load_config
 from .markdown import FIELDS
-from .store import FILL_TRIGGERS, PROOF_RESUME_TRIGGERS, SPACE_COLORS, event_matches, script_hash
+from .store import (FILL_TRIGGERS, MAX_VISUAL, MAX_VISUALS, PROOF_RESUME_TRIGGERS, SPACE_COLORS, VISUAL_TYPES, event_matches,
+                    script_hash)
 from .webhooks import verify
 
 EXIT_TIMEOUT = 124
@@ -432,6 +434,8 @@ def cmd_goal_get(args):
         print(f"  decision {x['decision']} [{x['status']}] {x['title']}{picked}")
     if g["proof"]:
         print("  " + _proof_line(g["proof"]))
+        for v in g["proof"]["visuals"]:
+            print(f"    shows {v['path']}" + (f": {v['caption']}" if v["caption"] else ""))
     if g["description"]:
         print("\n" + g["description"])
 
@@ -439,19 +443,46 @@ def cmd_goal_get(args):
 def _proof_line(p: dict) -> str:
     """Where a goal's proof stands, and who has to do what next."""
     run = p["run"] if p["run"] and p["run"]["hash"] == p["hash"] else None
+    failed = run and run["status"] == "failed"
+    why = failed and (run["detail"].get("reason") or run["detail"].get("error")
+                      or "exit %s" % run["detail"].get("exit_code"))
     if p["busy"]:
         state = "running"
     elif run and run["status"] == "passed":
         state = f"passed {run['since']}"
+    elif p["awaiting_verdict"]:
+        state = "waiting for the user's verdict on the result"
     elif not p["agreed"]:
-        state = "waiting for the user to agree"
+        state = ("the user said the proof itself was wrong: propose it anew; " if failed and run["detail"].get("wrong_proof")
+                 else "") + "waiting for the user to agree"
     elif not p["ready"]:
-        failed = run and run["status"] == "failed"
-        state = (f"failed {run['since']} ({run['detail'].get('error') or 'exit %s' % run['detail'].get('exit_code')}); "
-                 if failed else "agreed; ") + "not flagged ready"
+        state = (f"failed {run['since']} ({why}); " if failed else "agreed; ") + "not flagged ready"
     else:
         state = "agreed and ready: waiting for the user to ask for it"
-    return f"proof {p['hash'][:12]} [{state}] `{p['command']}` on {p['machine']}"
+    how = (f"`{p['command']}` on {p['machine']}" if p["command"] else "no command") + (
+        f", {len(p['visuals'])} visual{'s' if len(p['visuals']) != 1 else ''}" if p["visuals"] else "") + (
+        ", judged by the user" if p["judged"] else "")
+    return f"proof {p['hash'][:12]} [{state}] {how}"
+
+
+def _read_visuals(specs: list[str], cwd: str) -> list[dict]:
+    """PATH or PATH=CAPTION, each an image or HTML page, as the API takes them. Paths are kept relative to `cwd`."""
+    out = []
+    for spec in specs:
+        path, _, caption = spec.partition("=")
+        if os.path.splitext(path)[1].lower() not in VISUAL_TYPES:
+            sys.exit(f"error: {path}: a visual is an image ({', '.join(sorted(k for k in VISUAL_TYPES if k != '.htm'))}) "
+                     f"or an HTML page; render diagrams and charts to SVG or HTML first")
+        try:
+            with open(path, "rb") as fh:
+                content = fh.read()
+        except OSError as exc:
+            sys.exit(f"error: can't read visual {path}: {exc.strerror}")
+        if len(content) > MAX_VISUAL:
+            sys.exit(f"error: {path} is larger than {MAX_VISUAL // 2 ** 20} MB")
+        out.append({"path": os.path.relpath(path, cwd), "caption": caption.strip(),
+                    "content_base64": base64.b64encode(content).decode()})
+    return out
 
 
 def cmd_goal_proof(args):
@@ -461,10 +492,15 @@ def cmd_goal_proof(args):
     if args.remove:
         return _print(c.call("DELETE", f"/api/goals/{args.id}/proof"))
     old = c.call("GET", f"/api/goals/{args.id}")["proof"] or {}
-    command, success = args.command or old.get("command"), args.success or old.get("success")
-    if not command or not success:
-        sys.exit("error: a proof needs --command (what to run) and --success (what success looks like)")
+    command, success = args.command if args.command is not None else old.get("command"), args.success or old.get("success")
+    judged = args.judged if args.judged is not None else old.get("judged", False)
+    if not success or not (command or judged):
+        sys.exit("error: a proof needs --success (what success looks like) and --command (what to run), "
+                 "or --judged for one the user judges by looking at the result")
     cwd = os.getcwd()
+    # Visuals are read again too; captions stay unless they're given again.
+    kept = [v["path"] + (f"={v['caption']}" if v["caption"] else "") for v in old.get("visuals", [])]
+    shown = _read_visuals([] if args.no_visuals else args.visual if args.visual is not None else kept, cwd)
     scripts = []
     for path in args.script if args.script is not None else [s["path"] for s in old.get("scripts", [])]:
         try:
@@ -472,12 +508,12 @@ def cmd_goal_proof(args):
                 scripts.append({"path": os.path.relpath(path, cwd), "content": fh.read().decode()})
         except (OSError, UnicodeDecodeError) as exc:
             sys.exit(f"error: can't read script {path}: {exc}")
-    body = {"command": command, "success": success, "scripts": scripts, "cwd": cwd, "machine": machine_name(),
-            "timeout": args.timeout or old.get("timeout")}
+    body = {"command": command or "", "success": success, "scripts": scripts, "cwd": cwd, "machine": machine_name(),
+            "timeout": args.timeout or old.get("timeout"), "visuals": shown, "judged": judged}
     # Inside an agent session: that session hears that the proof was agreed to, and how it went, through the resumer.
     if target := _resume_target(args):
         body["resume"] = target
-    g = c.call("PUT", f"/api/goals/{args.id}/proof", {k: v for k, v in body.items() if v is not None})
+    g = c.call("PUT", f"/api/goals/{args.id}/proof", {k: v for k, v in body.items() if v is not None}, timeout=180)
     if args.json:
         return _print(g)
     print(f"{g['id']}  {_proof_line(g['proof'])}\n  {g['url']}")
@@ -485,10 +521,12 @@ def cmd_goal_proof(args):
 
 def cmd_goal_ready(args):
     body = {"ready": not args.no, "note": args.note or ""}
+    if args.visual and not args.no:
+        body["visuals"] = _read_visuals(args.visual, os.getcwd())
     # The session that claims the work done is the one to wake with the result.
     if not args.no and (target := _resume_target(args)):
         body["resume"] = target
-    g = Client().call("POST", f"/api/goals/{args.id}/proof/ready", body)
+    g = Client().call("POST", f"/api/goals/{args.id}/proof/ready", body, timeout=180)
     print(f"{g['id']}  {_proof_line(g['proof'])}\n  {g['url']}")
 
 
@@ -513,6 +551,10 @@ def cmd_goal_wait(args):
     print(f"{g['id']}  [{g['status']}]  {g['title']}")
     if g["proof"]:
         print("  " + _proof_line(g["proof"]))
+    if ev["type"] in ("proof.passed", "proof.failed") and ev["data"].get("judged"):
+        print(f"\n{ev['actor']}'s verdict: {ev['data'].get('reason') or '(no reason given)'}")
+        if ev["data"].get("wrong_proof"):
+            print("They say the proof itself was wrong: propose it anew with `decide goal proof`.")
     tail = ev["data"].get("output_tail") if ev["type"] == "proof.failed" else None
     if tail:
         print("\n" + tail.rstrip())
@@ -932,6 +974,8 @@ def _goal_resume_prompt(g: dict) -> str:
     where = f' on {p["machine"]}' if p["machine"] != p["resume"]["machine"] else ""
     log = f' Full log: {x["log"]}{where}.' if x.get("log") else ""
     tail = f'\n\nOutput (tail):\n{x["output_tail"].rstrip()}' if x.get("output_tail") else ""
+    if x.get("judged"):
+        return _judged_prompt(g, run, state)
     if run["status"] == "passed":
         return (f'[decisions] {g["id"]} "{g["title"]}" is achieved: its proof `{p["command"]}` passed'
                 f'{f" ({how})" if how else ""}, and the goal was marked achieved. Continue with the next piece of work '
@@ -949,6 +993,32 @@ def _goal_resume_prompt(g: dict) -> str:
             f'yourself, and when it passes run `decide goal ready {g["id"]} --note "what you changed"` and end your '
             f'turn: you\'ll be resumed with the result when the user asks for the proof again. Don\'t run `decide '
             f'goal wait`.{log} Details: `decide goal get {g["id"]} --json`.{tail}')
+
+
+def _judged_prompt(g: dict, run: dict, state: dict) -> str:
+    """What the session that owns a goal is told when the user gave their verdict on a judged proof's result."""
+    x, gid = run["detail"], g["id"]
+    said = f' They said: "{x["reason"]}".' if x.get("reason") else ""
+    if run["status"] == "passed":
+        return (f'[decisions] {gid} "{g["title"]}" is achieved: the user looked at the result of its proof and '
+                f'passed it.{said} The goal was marked achieved. Continue with the next piece of work the user asked '
+                f'for; if there is none, end your turn. Don\'t run `decide goal wait`. Details: `decide goal get {gid} '
+                f'--json`.')
+    n, cap = state["failures"], state["max_failures"]
+    guard = f'This is failure {n} of {cap} in a row; after {cap} you won\'t be resumed again until it passes or is proposed anew.'
+    if x.get("wrong_proof"):
+        return (f'[decisions] {gid} "{g["title"]}": the user looked at the result of its proof and failed it, and '
+                f'said the proof itself was wrong: what you agreed on (its words and visuals) isn\'t what they '
+                f'want.{said} {guard} Their agreement is taken back. Don\'t keep working toward the old proof. Work '
+                f'out what they do want from what they said, make new visuals (a mockup of the result, a diagram) '
+                f'that show it, and propose the proof anew with `decide goal proof {gid} --visual …`, saying what '
+                f'changed and why. Then end your turn: you\'ll be resumed when they agree, to do the work. Details: '
+                f'`decide goal get {gid} --json`.')
+    return (f'[decisions] {gid} "{g["title"]}": the user looked at the result of its proof and failed it: it '
+            f'doesn\'t match what was agreed on.{said} {guard} Compare the result with the proof\'s visuals '
+            f'(`decide goal get {gid} --json`), fix the work, not the proof, and when it matches, run `decide goal '
+            f'ready {gid} --note "what you changed"` and end your turn: you\'ll be resumed with their next verdict. '
+            f'Don\'t run `decide goal wait`.')
 
 
 def _feedback_prompt(s: dict) -> str:
@@ -1040,7 +1110,7 @@ def _prove_one(client: Client, g: dict, seq: int, log_dir: str):
     """Run a goal's proof and report whether it passed. Scripts must still be what was agreed on."""
     p = g["proof"]
     report = lambda status, **detail: client.call(
-        "POST", f"/api/goals/{g['id']}/proof/events", {"status": status, "request_seq": seq, **detail})
+        "POST", f"/api/goals/{g['id']}/proof/events", {"status": status, "request_seq": seq, **detail}, timeout=180)
     cwd = p["cwd"] or os.path.expanduser("~")
     error = None if os.path.isdir(cwd) else f"cwd does not exist: {cwd}"
     for s in [] if error else p["scripts"]:
@@ -1059,7 +1129,11 @@ def _prove_one(client: Client, g: dict, seq: int, log_dir: str):
         print(f"[resumer] {g['id']}: proof not run: {error}", flush=True)
         return
     log = os.path.join(log_dir, f"{g['id']}-proof-{seq}.log")
-    env = os.environ | {"GOAL_ID": g["id"], "GOAL_TITLE": g["title"], "GOAL_URL": g["url"], "PROOF_HASH": p["hash"]}
+    # What the command saves here (screenshots of the result) is shown to the user with how it went.
+    shots = os.path.join(log_dir, f"{g['id']}-proof-{seq}-visuals")
+    os.makedirs(shots, exist_ok=True)
+    env = os.environ | {"GOAL_ID": g["id"], "GOAL_TITLE": g["title"], "GOAL_URL": g["url"], "PROOF_HASH": p["hash"],
+                        "PROOF_VISUALS": shots}
     began = time.monotonic()
     with open(log, "w") as fh:
         proc = subprocess.Popen(p["command"], shell=True, cwd=cwd, env=env, stdout=fh, stderr=subprocess.STDOUT,
@@ -1074,9 +1148,36 @@ def _prove_one(client: Client, g: dict, seq: int, log_dir: str):
             code, error = None, f"timed out after {p['timeout']:g}s"
     with open(log, errors="replace") as fh:
         tail = fh.read()[-4000:]
-    report("passed" if code == 0 else "failed", exit_code=code, log=log, output_tail=tail,
-           duration_s=round(time.monotonic() - began, 1), **({"error": error} if error else {}))
-    print(f"[resumer] {g['id']}: proof {'passed' if code == 0 else 'failed'} ({error or f'exit {code}'})", flush=True)
+    shown, skipped = _result_visuals(shots)
+    if skipped:
+        tail += f"\n[resumer] not shown from $PROOF_VISUALS: {'; '.join(skipped)}"
+    # A judged proof that passed has a result for the user to judge.
+    status = "failed" if code != 0 else "ran" if p.get("judged") else "passed"
+    report(status, exit_code=code, log=log, output_tail=tail, duration_s=round(time.monotonic() - began, 1),
+           **({"visuals": shown} if shown else {}), **({"error": error} if error else {}))
+    print(f"[resumer] {g['id']}: proof {status} ({error or f'exit {code}'})", flush=True)
+
+
+def _result_visuals(folder: str) -> tuple[list[dict], list[str]]:
+    """The images and HTML pages a proof's command saved in $PROOF_VISUALS, as the API takes them, and what was
+    left out and why. Captions come from the file names."""
+    out, skipped, total = [], [], 0
+    for name in sorted(os.listdir(folder)) if os.path.isdir(folder) else []:
+        path = os.path.join(folder, name)
+        if not os.path.isfile(path):
+            continue
+        if os.path.splitext(name)[1].lower() not in VISUAL_TYPES:
+            skipped.append(f"{name} (not an image or HTML page)")
+            continue
+        size = os.path.getsize(path)
+        if size > MAX_VISUAL or total + size > MAX_VISUALS:
+            skipped.append(f"{name} (too large)")
+            continue
+        total += size
+        with open(path, "rb") as fh:
+            out.append({"path": name, "caption": os.path.splitext(name)[0].replace("-", " ").replace("_", " "),
+                        "content_base64": base64.b64encode(fh.read()).decode()})
+    return out, skipped
 
 
 def _ask_one(client: Client, s: dict, command: str, log_dir: str):
@@ -1884,8 +1985,17 @@ def _main(argv):
     r = gsub.add_parser("proof", help="propose (or change) how a goal is proved achieved: a command the resumer "
                                       "runs here, in this directory, when the user asks for it")
     r.add_argument("id")
-    r.add_argument("--command", help="shell command: exit 0 = the goal is achieved")
+    r.add_argument("--command", help="shell command: exit 0 = the goal is achieved (with --judged: the result is "
+                                     "ready for the user to judge). With --judged it may be left out")
     r.add_argument("--success", help="what success looks like, in words the user agrees to (markdown)")
+    r.add_argument("--visual", action="append", metavar="PATH[=CAPTION]",
+                   help="an image (png, jpg, gif, webp, svg) or self-contained HTML page that shows what success looks "
+                        "like: a mockup, wireframe, diagram or chart. Agreed on with the rest (repeatable; given, "
+                        "they replace the ones before; left out, those are read again)")
+    r.add_argument("--no-visuals", action="store_true", help="drop the visuals")
+    r.add_argument("--judged", action=argparse.BooleanOptionalAction, default=None,
+                   help="the user gives the verdict by looking at the result, after the command (if any) passes. "
+                        "The command saves screenshots of the result in $PROOF_VISUALS")
     r.add_argument("--script", action="append", metavar="PATH",
                    help="a file the command runs: shown to the user, and the proof only runs while it's unchanged "
                         "(repeatable)")
@@ -1897,6 +2007,9 @@ def _main(argv):
     r = gsub.add_parser("ready", help="flag a goal as achieved and ready to prove: enables the user's Prove button")
     r.add_argument("id")
     r.add_argument("--note", help="what was done, for the user")
+    r.add_argument("--visual", action="append", metavar="PATH[=CAPTION]",
+                   help="an image or HTML page of the result, for the user to look at (repeatable). For a judged proof "
+                        "without a command, these are what they judge")
     r.add_argument("--no", action="store_true", help="take it back: not ready after all")
     _resume_flags(r, "with the proof's result")
     r.set_defaults(fn=cmd_goal_ready)

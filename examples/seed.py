@@ -1,7 +1,7 @@
 """Fill a running server with demo data: python3 examples/seed.py
 
 Goals from a vision down to technical ones, decisions toward them in every state (waiting on you, waiting
-on another decision, decided, changed, expired), goals with a proof to agree on or ask for, and feedback from
+on another decision, decided, changed, expired), goals with a proof to agree on, ask for or judge, and feedback from
 agents on Decisions itself, some of it asked for once a session was done.
 """
 import json
@@ -184,6 +184,40 @@ call("POST", f"/api/goals/{fast}/proof/ready", {"note": "Redis read-through is l
 # Proposed, for you to read and agree on.
 proof(upgrades, "A fresh instance runs the new version **within 10 minutes** of the release images being available.",
       "python3 prove_upgrade.py", "prove_upgrade.py")
+
+# Judged by looking: a mockup agreed on, and the agent's screenshot of the result waiting for your verdict.
+def visual(path, content, caption=""):
+    import base64
+    return {"path": path, "caption": caption, "content_base64": base64.b64encode(content.encode()).decode()}
+
+
+def page(title, body):
+    return ("<!doctype html><html><head><style>body{font:15px system-ui;margin:0;color:#222}header{background:#3b4bd8;"
+            "color:#fff;padding:14px 24px;font-weight:600}nav{display:flex;gap:4px;padding:0 24px;border-bottom:1px solid #ddd}"
+            "nav b,nav span{padding:12px 14px}nav b{border-bottom:2px solid #3b4bd8}main{padding:24px;max-width:560px}"
+            "label{display:block;margin:14px 0 4px;color:#555;font-size:13px}input{width:100%;padding:8px;border:1px solid #ccc;"
+            "border-radius:6px}button{margin-top:20px;background:#3b4bd8;color:#fff;border:0;padding:9px 16px;border-radius:6px}"
+            f"</style></head><body><header>{title}</header>{body}</body></html>")
+
+
+tabs = "<nav><b>Profile</b><span>Crews</span><span>Notifications</span><span>Billing</span></nav>"
+form = "<label>Company name</label><input value='Nordvatten AB'><label>Region</label><input value='Uppsala'>"
+settings = goal("Admins find every setting in one place", [onboarding], AGENT, tags=["product"],
+                description="Settings are spread over four menus today; new admins file tickets to find them.")
+mock = call("PUT", f"/api/goals/{settings}/proof", {
+    "success": "Settings is **one page with tabs** (Profile, Crews, Notifications, Billing), each saving on its own.",
+    "machine": MACHINE, "judged": True, "visuals": [
+        visual("mockups/settings.html", page("Settings", tabs + f"<main>{form}<button>Save profile</button></main>"),
+               "Settings, Profile tab"),
+        visual("mockups/flow.svg", '<svg xmlns="http://www.w3.org/2000/svg" width="520" height="120" font-family="system-ui" '
+               'font-size="14"><g fill="#eef" stroke="#3b4bd8"><rect x="10" y="40" width="120" height="40" rx="8"/>'
+               '<rect x="200" y="40" width="120" height="40" rx="8"/><rect x="390" y="40" width="120" height="40" rx="8"/></g>'
+               '<g fill="#222" text-anchor="middle"><text x="70" y="65">Avatar menu</text><text x="260" y="65">Settings</text>'
+               '<text x="450" y="65">Tab</text></g><path d="M130 60h70M320 60h70" stroke="#3b4bd8" stroke-width="2"/></svg>',
+               "Two clicks to any setting")]})["proof"]
+call("POST", f"/api/goals/{settings}/proof/agree", {"hash": mock["hash"]}, ME)
+call("POST", f"/api/goals/{settings}/proof/ready", {"note": "Built on staging", "visuals": [
+    visual("shots/settings.html", page("Settings", tabs + f"<main>{form}</main>"), "Staging, Profile tab")]})
 
 # ---------------------------------------------------------------------------- feedback: what agents say about Decisions
 

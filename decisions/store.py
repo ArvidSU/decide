@@ -6,6 +6,7 @@ log is the provenance record of what changed, when, and by whom.
 """
 from __future__ import annotations
 
+import base64
 import difflib
 import hashlib
 import hmac
@@ -249,11 +250,21 @@ CREATE TABLE IF NOT EXISTS feedback_asks (
   -- The `decide` commands that failed in the session, which it was asked about: [{ts, command, error}].
   bumps TEXT NOT NULL DEFAULT '[]'
 );
+
+-- What a proof shows, rather than says: mockups, diagrams, screenshots of the result (images and HTML).
+-- Addressed by their content, so a proof's hash names exactly what was looked at. Never changed or removed.
+CREATE TABLE IF NOT EXISTS files (
+  sha256 TEXT PRIMARY KEY,
+  content_type TEXT NOT NULL,
+  size INTEGER NOT NULL,
+  content BLOB NOT NULL,
+  created_at TEXT NOT NULL
+);
 """
 
 # The version of SCHEMA. Each database records the version it's at in `PRAGMA user_version`.
 # Changing SCHEMA means adding one to this and a migration below.
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 6
 
 # The accents a space can have. The GUI has the shades of each (app.css, `[data-accent]`).
 SPACE_COLORS = ("indigo", "teal", "orange", "pink", "green", "purple", "blue", "slate")
@@ -315,6 +326,16 @@ def _feedback_uids(conn):
 
 MIGRATIONS[5] = _feedback_uids
 
+
+def _files(conn):
+    """6: proofs can show what success looks like (and the result): their files. Proofs there are have none."""
+    conn.execute("""CREATE TABLE files (
+        sha256 TEXT PRIMARY KEY, content_type TEXT NOT NULL, size INTEGER NOT NULL, content BLOB NOT NULL,
+        created_at TEXT NOT NULL)""")
+
+
+MIGRATIONS[6] = _files
+
 DEFAULT_WEBHOOK_EVENTS = [
     "decision.resolved",
     "decision.reopened",
@@ -341,7 +362,8 @@ GOAL_STATUSES = ("active", "achieved", "abandoned")
 GOAL_EVENTS = {"active": "goal.reactivated", "achieved": "goal.achieved", "abandoned": "goal.abandoned"}
 # How a goal is proved achieved: a command the resumer runs on the agent's machine when the user asks for it.
 # These events report on a run, and put it in that state.
-PROOF_RUN_EVENTS = ("started", "passed", "failed")
+# `ran`: a judged proof's command passed, and its result waits for the user's verdict (`proof.passed` / `proof.failed`).
+PROOF_RUN_EVENTS = ("started", "ran", "passed", "failed")
 # The user agreeing to a proof, and then its result, wake the session that owns the goal (`proof.resume`), the
 # way a resolution wakes a decision's.
 PROOF_RESUME_TRIGGERS = ("proof.agreed", "proof.passed", "proof.failed")
@@ -365,6 +387,11 @@ FEEDBACK_ASK_EVENTS = {"started": "feedback.asked", "finished": "feedback.ask_fi
 FEEDBACK_QUIET = 600
 FEEDBACK_WINDOW = 86400
 MAX_PROOF_SCRIPT = 256 * 1024
+# Visuals: what a proof shows (a mockup to agree to, a screenshot of the result). Each, and all of one set.
+VISUAL_TYPES = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".gif": "image/gif",
+                ".webp": "image/webp", ".svg": "image/svg+xml", ".html": "text/html", ".htm": "text/html"}
+MAX_VISUAL = 5 * 1024 * 1024
+MAX_VISUALS = 20 * 1024 * 1024
 GENESIS = "0" * 64
 # The space a new database starts with. After that it's a space like any other.
 FIRST_SPACE = "default"
@@ -607,10 +634,50 @@ def script_hash(content: bytes) -> str:
 
 
 def proof_hash(proof: dict) -> str:
-    """Identifies what was agreed on: what success looks like, the command, its scripts and where it runs."""
-    return hashlib.sha256(canonical(
-        {k: proof[k] for k in ("success", "command", "cwd", "machine", "timeout")}
-        | {"scripts": [{"path": s["path"], "sha256": s["sha256"]} for s in proof["scripts"]]}).encode()).hexdigest()
+    """Identifies what was agreed on: what success looks like (in words, and in its visuals), whether the user
+    judges the result, the command, its scripts and where it runs. Visuals and `judged` only count once a proof
+    has them, so the proofs from before them keep their hashes."""
+    agreed = ({k: proof[k] for k in ("success", "command", "cwd", "machine", "timeout")}
+              | {"scripts": [{"path": s["path"], "sha256": s["sha256"]} for s in proof["scripts"]]})
+    if proof.get("visuals"):
+        agreed["visuals"] = [{k: v[k] for k in ("path", "caption", "sha256")} for v in proof["visuals"]]
+    if proof.get("judged"):
+        agreed["judged"] = True
+    return hashlib.sha256(canonical(agreed).encode()).hexdigest()
+
+
+def visuals(items, what: str = "visuals") -> tuple[list[dict], dict[str, tuple[str, bytes]]]:
+    """`[{path, caption?, content_type?, content_base64}]` as what's kept of each (`{path, caption, content_type,
+    sha256, size}`), and the files to store (sha256 -> (content_type, bytes)). The type comes from the path's
+    extension unless it's given."""
+    if items is None:
+        return [], {}
+    if not isinstance(items, list):
+        raise ApiError(400, f"{what} must be a list of {{path, caption?, content_base64}} objects")
+    out, files, total = {}, {}, 0
+    for item in items:
+        if not isinstance(item, dict) or not isinstance(item.get("path"), str) or not item["path"].strip() \
+                or not isinstance(item.get("content_base64"), str) \
+                or not isinstance(item.get("caption", ""), str) or not isinstance(item.get("content_type", ""), str):
+            raise ApiError(400, f"{what} must be a list of {{path, caption?, content_type?, content_base64}} objects")
+        path = item["path"]
+        ctype = item.get("content_type") or VISUAL_TYPES.get(os.path.splitext(path)[1].lower(), "")
+        if ctype not in VISUAL_TYPES.values():
+            raise ApiError(400, f"{path}: a visual is an image (png, jpeg, gif, webp, svg) or an HTML page")
+        try:
+            content = base64.b64decode(item["content_base64"], validate=True)
+        except ValueError:
+            raise ApiError(400, f"{path}: content_base64 isn't base64") from None
+        if len(content) > MAX_VISUAL:
+            raise ApiError(400, f"{path} is larger than {MAX_VISUAL // 2 ** 20} MB")
+        total += len(content)
+        sha = hashlib.sha256(content).hexdigest()
+        out[path] = {"path": path, "caption": item.get("caption", "").strip(), "content_type": ctype, "sha256": sha,
+                     "size": len(content)}
+        files[sha] = (ctype, content)
+    if total > MAX_VISUALS:
+        raise ApiError(400, f"{what} add up to more than {MAX_VISUALS // 2 ** 20} MB")
+    return list(out.values()), files
 
 
 def _line_diff(was: str, now: str) -> str:
@@ -623,6 +690,16 @@ def proof_changes(was: dict, now: dict) -> list[dict]:
     diff?}], with `what` named as in `proof.changed` events."""
     parts = [{"what": k, "change": "changed", "diff": _line_diff(str(was[k]), str(now[k]))}
              for k in ("success", "command", "cwd", "machine", "timeout") if was[k] != now[k]]
+    yes = lambda p: "yes" if p.get("judged") else "no"
+    if yes(was) != yes(now):
+        parts.append({"what": "judged", "change": "changed", "diff": _line_diff(yes(was), yes(now))})
+    old, new = ({v["path"]: v for v in p.get("visuals") or []} for p in (was, now))
+    for path in dict.fromkeys([*old, *new]):
+        if path not in old or path not in new:
+            parts.append({"what": f"visual {path}", "change": "added" if path in new else "removed",
+                          "visual": new.get(path) or old[path]})
+        elif (old[path]["sha256"], old[path]["caption"]) != (new[path]["sha256"], new[path]["caption"]):
+            parts.append({"what": f"visual {path}", "change": "changed", "was": old[path], "now": new[path]})
     old, new = ({s["path"]: s for s in p["scripts"]} for p in (was, now))
     for path in dict.fromkeys([*old, *new]):
         if path not in old or path not in new:
@@ -633,8 +710,10 @@ def proof_changes(was: dict, now: dict) -> list[dict]:
     return parts
 
 
-def _proof(body: dict) -> dict:
-    """`proof`: {success, command, machine, cwd?, timeout?, scripts?: [{path, content}]}."""
+def _proof(body: dict) -> tuple[dict, dict]:
+    """`proof`: {success, command, machine, cwd?, timeout?, scripts?: [{path, content}], visuals?, judged?}, and the
+    visuals' files to store. A judged proof ends with the user's verdict on the result, so it needn't have a
+    command: then the agent's own visuals, when it flags the goal ready, are what's judged."""
     timeout = _opt_type(body, "timeout", (int, float), PROOF_TIMEOUT)
     if isinstance(timeout, bool) or timeout <= 0:
         raise ApiError(400, "timeout must be a positive number of seconds")
@@ -647,10 +726,15 @@ def _proof(body: dict) -> dict:
             raise ApiError(400, f"{item['path']} is larger than {MAX_PROOF_SCRIPT // 1024} KB")
         scripts[item["path"]] = {"path": item["path"], "sha256": script_hash(item["content"].encode()),
                                  "content": item["content"]}
-    proof = {"success": _req_str(body, "success"), "command": _req_str(body, "command"),
+    judged = _opt_type(body, "judged", bool, False)
+    command = (_opt_type(body, "command", str, "") or "").strip()
+    if not command.strip() and not judged:
+        raise ApiError(400, "command is required: only a judged proof can do without one")
+    shown, files = visuals(body.get("visuals"))
+    proof = {"success": _req_str(body, "success"), "command": command,
              "machine": _req_str(body, "machine"), "cwd": _opt_type(body, "cwd", str, ""), "timeout": timeout,
-             "scripts": list(scripts.values())}
-    return proof | {"hash": proof_hash(proof)}
+             "scripts": list(scripts.values()), "visuals": shown, "judged": judged}
+    return proof | {"hash": proof_hash(proof)}, files
 
 
 def _resume(value) -> dict | None:
@@ -1567,6 +1651,10 @@ class Store:
                     "proof": (p := self._proof_view(row["id"], row)) and {
                         "agreed": bool(p["agreed"]), "ready": bool(p["ready"]), "proposed_at": p["proposed_at"],
                         "ready_at": p["ready"] and p["ready"]["at"], "busy": p["busy"],
+                        "judged": p["judged"], "awaiting_verdict": p["awaiting_verdict"], "wrong_proof": p["wrong_proof"],
+                        # Since when it's been waiting for the user's verdict.
+                        "verdict_since": (p["run"]["since"] if p["run"] and p["run"]["status"] == "ran"
+                                          else p["ready"]["at"]) if p["awaiting_verdict"] else None,
                         # A run of an earlier version says nothing about this one.
                         "proved": bool(p["run"] and p["run"]["status"] == "passed" and p["run"]["hash"] == p["hash"]),
                         "run": p["run"] and p["run"]["status"],
@@ -1630,12 +1718,14 @@ class Store:
             return None
         run = {"status": "requested", "seq": req["seq"], "hash": json.loads(req["data"])["hash"],
                "requested_by": req["actor"], "requested_at": req["ts"], "since": req["ts"], "detail": {}}
-        ev = self.conn.execute(
-            f"SELECT * FROM events WHERE goal_id=? AND seq>? AND type IN ({','.join('?' * len(PROOF_RUN_EVENTS))}) "
-            "ORDER BY seq DESC LIMIT 1", (gid, req["seq"], *(f"proof.{k}" for k in PROOF_RUN_EVENTS))).fetchone()
-        if ev:
+        for ev in self.conn.execute(
+                f"SELECT * FROM events WHERE goal_id=? AND seq>? AND type IN ({','.join('?' * len(PROOF_RUN_EVENTS))}) "
+                "ORDER BY seq", (gid, req["seq"], *(f"proof.{k}" for k in PROOF_RUN_EVENTS))).fetchall():
             run |= {"status": ev["type"].split(".", 1)[1], "since": ev["ts"], "detail": json.loads(ev["data"]),
                     "event_seq": ev["seq"]}
+            # A judged proof's result (output, and the visuals it made), kept through the verdict that follows.
+            if run["status"] == "ran":
+                run["ran"] = {"seq": ev["seq"], "at": ev["ts"], "by": ev["actor"], "detail": run["detail"]}
         return run
 
     def _proof_failures(self, gid: str) -> int:
@@ -1707,12 +1797,21 @@ class Store:
     def _proof_view(self, gid: str, row) -> dict | None:
         if not row["proof"]:
             return None
-        proof = json.loads(row["proof"])
+        # Proofs from before visuals have neither.
+        proof = {"visuals": [], "judged": False} | json.loads(row["proof"])
         run = self._proof_run(gid)
         waited = run and (datetime.now(timezone.utc) - parse_ts(run["since"])).total_seconds()
         # Asked for and not reported back yet. Past its timeout it's given up on: the resumer died or is offline.
         busy = bool(run and run["status"] in ("requested", "started") and waited <= proof["timeout"] + PROOF_GRACE)
-        return proof | {"run": run, "busy": busy, "resume_command": manual_command(proof.get("resume")),
+        # The user's to judge: a judged proof's command passed, or, without a command, the agent flagged it ready.
+        verdict = bool(proof["judged"] and row["status"] == "active" and (
+            (run and run["status"] == "ran" and run["hash"] == proof["hash"])
+            or (not proof["command"] and proof["agreed"] and proof["ready"] and not busy)))
+        # The user failed its result because what was agreed on is wrong: the agent's to propose it anew.
+        wrong = bool(not proof["agreed"] and run and run["status"] == "failed" and run["hash"] == proof["hash"]
+                     and run["detail"].get("wrong_proof"))
+        return proof | {"run": run, "busy": busy, "awaiting_verdict": verdict, "wrong_proof": wrong,
+                        "resume_command": manual_command(proof.get("resume")),
                         "resume_state": self._proof_resume_state(gid, proof, run),
                         "changes": self._proof_changes(gid, proof)}
 
@@ -1724,7 +1823,9 @@ class Store:
         return row, view
 
     def _write_proof(self, gid: str, proof: dict | None):
-        stored = proof and {k: v for k, v in proof.items() if k not in ("run", "busy", "resume_command", "resume_state", "changes")}
+        stored = proof and {k: v for k, v in proof.items()
+                            if k not in ("run", "busy", "awaiting_verdict", "wrong_proof", "resume_command", "resume_state",
+                                         "changes")}
         self.conn.execute("UPDATE goals SET proof=?, updated_at=? WHERE id=?",
                           (canonical(stored) if stored else None, now_iso(), gid))
 
@@ -1733,9 +1834,10 @@ class Store:
         has to be agreed on again. `resume` (as on a decision) is the session to wake with the result; it isn't
         part of what's agreed on, and is kept when left out."""
         gid = norm_goal_id(raw_id)
-        proof = _proof(body)
+        proof, files = _proof(body)
         with self.tx():
             row = self._goal_row(gid, scope)
+            self._store_files(files)
             old = self._proof_view(gid, row)
             resume = _resume(body["resume"]) if "resume" in body else old and old.get("resume")
             if old and old["hash"] == proof["hash"]:
@@ -1768,6 +1870,28 @@ class Store:
             self._event(None, "proof.removed", actor, {"hash": proof["hash"]}, goal_id=gid)
             return self._goal_dict(gid)
 
+    def _store_files(self, files: dict[str, tuple[str, bytes]]):
+        """Keep visuals' files (see `visuals`). One that's there already is the same file."""
+        ts = now_iso()
+        for sha, (ctype, content) in files.items():
+            self.conn.execute("INSERT OR IGNORE INTO files (sha256, content_type, size, content, created_at) "
+                              "VALUES (?,?,?,?,?)", (sha, ctype, len(content), content, ts))
+
+    def goal_file(self, raw_id: str, sha: str, scope: Scope = ALL) -> tuple[str, bytes]:
+        """A file the goal's proof shows or showed (a visual agreed on, or a result): its type and bytes. Only
+        through a goal that has it, so a space's files stay in it."""
+        gid = norm_goal_id(raw_id)
+        if not re.fullmatch(r"[0-9a-f]{64}", sha):
+            raise ApiError(404, "not found")
+        with self.lock:
+            row = self._goal_row(gid, scope)
+            known = sha in (row["proof"] or "") or self.conn.execute(
+                "SELECT 1 FROM events WHERE goal_id=? AND instr(data, ?) > 0 LIMIT 1", (gid, sha)).fetchone()
+            f = known and self.conn.execute("SELECT content_type, content FROM files WHERE sha256=?", (sha,)).fetchone()
+        if not f:
+            raise ApiError(404, f"{gid} has no file {sha[:12]}")
+        return f["content_type"], f["content"]
+
     @staticmethod
     def _not_proposer(proof: dict, actor: str, what: str):
         if actor == proof["proposed_by"]:
@@ -1794,14 +1918,18 @@ class Store:
         gid = norm_goal_id(raw_id)
         ready = _opt_type(body, "ready", bool, True)
         note = _opt_type(body, "note", str, "")
+        # What the agent shows of the result: what's judged when a judged proof has no command.
+        shown, files = visuals(body.get("visuals")) if ready else ([], {})
         with self.tx():
             _, proof = self._proof_row(gid, scope)
+            self._store_files(files)
             retarget = {"resume": _resume(body["resume"])} if "resume" in body and ready else {}
             if ready or proof["ready"]:
                 self._write_proof(gid, proof | retarget | {
-                    "ready": {"by": actor, "at": now_iso(), "note": note} if ready else None})
-                self._event(None, "proof.ready" if ready else "proof.not_ready", actor, {"note": note} | retarget,
-                            goal_id=gid)
+                    "ready": {"by": actor, "at": now_iso(), "note": note} | ({"visuals": shown} if shown else {})
+                    if ready else None})
+                self._event(None, "proof.ready" if ready else "proof.not_ready", actor,
+                            {"note": note} | ({"visuals": shown} if shown else {}) | retarget, goal_id=gid)
             return self._goal_dict(gid)
 
     def request_proof(self, raw_id: str, actor: str, scope: Scope = ALL) -> dict:
@@ -1816,9 +1944,18 @@ class Store:
                 raise ApiError(409, f"{gid} hasn't been flagged as ready to prove")
             if proof["busy"]:
                 raise ApiError(409, f"{gid}'s proof is already running")
-            self._event(None, "proof.requested", actor, {"hash": proof["hash"], "machine": proof["machine"]},
-                        goal_id=gid)
+            self._request(gid, proof, actor)
             return self._goal_dict(gid)
+
+    def _request(self, gid: str, proof: dict, actor: str):
+        """Log `proof.requested`. A judged proof without a command has nothing to run: what the agent showed when it
+        flagged the goal ready is the result to judge, at once (`proof.ran`)."""
+        seq = self._event(None, "proof.requested", actor, {"hash": proof["hash"], "machine": proof["machine"]},
+                          goal_id=gid)
+        if proof["judged"] and not proof["command"]:
+            ready = proof["ready"] or {}
+            self._event(None, "proof.ran", actor, {"request_seq": seq, "note": ready.get("note", ""),
+                                                   "visuals": ready.get("visuals", [])}, goal_id=gid)
 
     def proof_event(self, raw_id: str, body: dict, actor: str, scope: Scope = ALL) -> dict:
         """The resumer reports on a run: `started`, then `passed` or `failed`. Passing achieves the goal;
@@ -1827,21 +1964,65 @@ class Store:
         kind = body.get("status")
         if kind not in PROOF_RUN_EVENTS:
             raise ApiError(400, f"status must be one of {', '.join(PROOF_RUN_EVENTS)}")
+        # What the command made for the user to look at (screenshots of the result), in $PROOF_VISUALS.
+        shown, files = visuals(body.get("visuals"))
         with self.tx():
             row, proof = self._proof_row(gid, scope)
             run = proof["run"]
             if not run or run["seq"] != body.get("request_seq") or run["status"] not in ("requested", "started"):
                 raise ApiError(409, f"{gid} has no run in progress for request {body.get('request_seq')!r}")
-            self._event(None, f"proof.{kind}", actor, {k: v for k, v in body.items() if k != "status"}, goal_id=gid)
-            if kind == "failed":
-                self._write_proof(gid, proof | {"ready": None})
-            # A run of a version that was since replaced proves nothing about what's agreed on now.
-            elif kind == "passed" and row["status"] == "active" and run["hash"] == proof["hash"]:
-                ts, note = now_iso(), f"Proved: {proof['success'].splitlines()[0]}"
-                self.conn.execute("UPDATE goals SET status='achieved', status_note=?, closed_at=?, updated_at=? "
-                                  "WHERE id=?", (note, ts, ts, gid))
-                self._event(None, GOAL_EVENTS["achieved"], actor,
-                            {"note": note, "previous_status": row["status"], "proof": proof["hash"]}, goal_id=gid)
+            # Whether it's judged is part of the version that was asked for.
+            if kind == "passed" and proof["judged"]:
+                raise ApiError(409, f"{gid}'s proof is judged by the user: report `ran`, and they give the verdict")
+            if kind == "ran" and not proof["judged"]:
+                raise ApiError(409, f"{gid}'s proof isn't judged: report `passed` or `failed`")
+            self._store_files(files)
+            data = {k: v for k, v in body.items() if k not in ("status", "visuals")} | ({"visuals": shown} if shown else {})
+            self._settle(gid, row, proof, run, kind, actor, data)
+            return self._goal_dict(gid)
+
+    def _settle(self, gid: str, row, proof: dict, run: dict, kind: str, actor: str, data: dict):
+        """Log how a run went. Failing takes back the claim that the goal is ready (and, when the user says the
+        proof itself was wrong, the agreement too); passing achieves the goal."""
+        self._event(None, f"proof.{kind}", actor, data, goal_id=gid)
+        if kind == "failed":
+            self._write_proof(gid, proof | {"ready": None} | ({"agreed": None} if data.get("wrong_proof") else {}))
+        # A run of a version that was since replaced proves nothing about what's agreed on now.
+        elif kind == "passed" and row["status"] == "active" and run["hash"] == proof["hash"]:
+            ts, note = now_iso(), f"Proved: {proof['success'].splitlines()[0]}"
+            self.conn.execute("UPDATE goals SET status='achieved', status_note=?, closed_at=?, updated_at=? "
+                              "WHERE id=?", (note, ts, ts, gid))
+            self._event(None, GOAL_EVENTS["achieved"], actor,
+                        {"note": note, "previous_status": row["status"], "proof": proof["hash"]}, goal_id=gid)
+
+    def judge_proof(self, raw_id: str, body: dict, actor: str, scope: Scope = ALL) -> dict:
+        """The user's verdict on a judged proof's result: `{hash, passed, reason?, wrong_proof?}`. Failing needs a
+        reason, which the agent is told. `wrong_proof`: the result may be what was agreed on, but that wasn't what
+        the user wants, so the agreement is taken back and the agent proposes a proof anew."""
+        gid = norm_goal_id(raw_id)
+        passed = body.get("passed")
+        if not isinstance(passed, bool):
+            raise ApiError(400, "passed must be true or false")
+        reason = (_opt_type(body, "reason", str, "") or "").strip()
+        wrong = _opt_type(body, "wrong_proof", bool, False)
+        if not passed and not reason:
+            raise ApiError(400, "say why it fails: the agent works from your reason")
+        if passed and wrong:
+            raise ApiError(400, "a proof that was wrong can't pass")
+        with self.tx():
+            row, proof = self._proof_row(gid, scope)
+            if body.get("hash") != proof["hash"]:
+                raise ApiError(409, f"{gid}'s proof changed (now {proof['hash'][:12]}); look at it again before judging")
+            self._not_proposer(proof, actor, "judge it")
+            if not proof["awaiting_verdict"]:
+                raise ApiError(409, f"{gid} has no result waiting for a verdict" + (
+                    "" if proof["judged"] else ": its proof isn't judged by the user"))
+            if not (proof["run"] and proof["run"]["status"] == "ran"):
+                self._request(gid, proof, actor)
+            run = self._proof_run(gid)
+            data = {"request_seq": run["seq"], "ran_seq": run["ran"]["seq"], "judged": True, "reason": reason} \
+                | ({"wrong_proof": True} if wrong else {})
+            self._settle(gid, row, proof, run, "passed" if passed else "failed", actor, data)
             return self._goal_dict(gid)
 
     # ------------------------------------------------------------------ the map: goals and decisions as a graph

@@ -17,6 +17,8 @@ from .webhooks import Dispatcher
 
 STATIC = Path(__file__).parent / "static"
 MAX_WAIT = 300.0
+# Proofs carry their visuals (base64) in the body: up to 20 MB of files.
+MAX_BODY = 32 * 1024 * 1024
 ROUTES: list[tuple[str, re.Pattern, str]] = []
 
 
@@ -60,6 +62,8 @@ class Handler(BaseHTTPRequestHandler):
         length = int(self.headers.get("Content-Length") or 0)
         if not length:
             return {}
+        if length > MAX_BODY:
+            raise ApiError(413, f"the body is larger than {MAX_BODY // 2 ** 20} MB")
         try:
             return json.loads(self.rfile.read(length))
         except json.JSONDecodeError as exc:
@@ -406,6 +410,20 @@ class Handler(BaseHTTPRequestHandler):
     @route("POST", "/api/goals/([^/]+)/proof/run")
     def request_proof(self, gid):
         return 201, self.store.request_proof(gid, self.actor, self.scope)
+
+    @route("POST", "/api/goals/([^/]+)/proof/verdict")
+    def judge_proof(self, gid):
+        return 201, self.store.judge_proof(gid, self._body(), self.actor, self.scope)
+
+    @route("GET", "/api/goals/([^/]+)/files/([^/]+)")
+    def goal_file(self, gid, sha):
+        """A visual of the goal's proof. Agents write these, so they never run as the GUI: served sandboxed, with
+        nothing to load from elsewhere. The GUI shows HTML in a sandboxed frame."""
+        ctype, content = self.store.goal_file(gid, sha, self.scope)
+        self._send(200, content, ctype + ("; charset=utf-8" if ctype == "text/html" else ""), {
+            "Content-Security-Policy": "sandbox allow-scripts; default-src 'none'; img-src data: blob:; "
+                                       "style-src 'unsafe-inline'; script-src 'unsafe-inline'; font-src data:",
+            "X-Content-Type-Options": "nosniff", "Cache-Control": "private, max-age=31536000, immutable"})
 
     @route("POST", "/api/goals/([^/]+)/proof/events")
     def proof_event(self, gid):

@@ -261,6 +261,32 @@ a.chip:hover { border-color: var(--border-strong); color: var(--text); text-deco
 .proof .context { margin-top: 14px; }
 .proof .kv { margin-top: 12px; }
 .proof-script { margin-top: 10px; }
+/* Visuals: what a proof shows (mockups, diagrams, screenshots), agents' files in sandboxed frames. */
+.visuals { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 12px; margin-top: 14px; }
+.visual { margin: 0; min-width: 0; display: flex; flex-direction: column; gap: 6px; }
+.visual .v-frame { display: block; width: 100%; height: 200px; padding: 0; border: 1px solid var(--border); border-radius: 8px; background: var(--sunken); overflow: hidden; cursor: zoom-in; position: relative; }
+.visual .v-frame:hover { border-color: var(--border-strong); }
+.visual .v-frame:empty::after { content: ""; position: absolute; inset: 0; background: linear-gradient(90deg, transparent, var(--panel), transparent); opacity: .5; }
+.visual img.v-media { width: 100%; height: 100%; object-fit: contain; display: block; background: #fff; }
+/* A page shown at desktop width, scaled down to the thumbnail; clicks open it larger. */
+.visual iframe.v-media { width: 300%; height: 300%; border: 0; transform: scale(calc(1 / 3)); transform-origin: 0 0; pointer-events: none; background: #fff; }
+.visual figcaption { font-size: 12.5px; color: var(--text); overflow-wrap: anywhere; }
+.compare { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; margin-top: 14px; }
+.compare > div { min-width: 0; }
+.compare h3 { font-size: 12px; font-weight: 600; text-transform: uppercase; letter-spacing: .04em; color: var(--muted); margin: 0; }
+.compare .visuals { grid-template-columns: 1fr; margin-top: 8px; }
+.compare details { margin-top: 8px; font-size: 13px; }
+.compare details pre { background: var(--sunken); border: 1px solid var(--border); padding: 8px; border-radius: 6px; max-height: 200px; overflow: auto; white-space: pre-wrap; }
+details.result { margin-top: 14px; }
+details.result > summary { cursor: pointer; font-size: 13.5px; width: fit-content; }
+@media (max-width: 700px) { .compare { grid-template-columns: 1fr; } }
+.dialog.viewer { width: min(1400px, calc(100vw - 32px)); height: calc(100vh - 48px); max-height: none; }
+.dialog.viewer[open] { display: flex; flex-direction: column; }
+.viewer-head { display: flex; align-items: center; gap: 10px; padding: 10px 12px 10px 16px; border-bottom: 1px solid var(--border); font-size: 14px; }
+.viewer-body { flex: 1; min-height: 0; overflow: auto; background: var(--sunken); display: flex; justify-content: center; }
+.viewer-body img.v-media { max-width: 100%; max-height: 100%; object-fit: contain; margin: auto; background: #fff; }
+.viewer-body iframe.v-media { width: 100%; height: 100%; border: 0; background: #fff; max-width: 100%; transition: width .15s; }
+@media (max-width: 700px) { .viewer-head .seg { display: none; } }
 .proof-script summary { cursor: pointer; font-size: 12.5px; width: fit-content; }
 .proof-changes { margin-top: 14px; }
 .proof-changes summary { cursor: pointer; font-size: 13.5px; width: fit-content; }

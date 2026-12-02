@@ -62,7 +62,7 @@ To revisit an earlier decision, **reopen and re-decide it** rather than creating
 
 ### Proving a goal is achieved
 
-When you take on a goal whose outcome can be checked by a command, agree with the user up front on what success looks like, then let them verify it with one click:
+When you take on a goal whose outcome can be checked, agree with the user up front on what success looks like, then let them verify it with one click (by a command, or by looking at the result: see "Show it, and let the user judge it" below):
 
 1. **Propose the proof early**, before doing the work, from the project directory on the machine where it should run:
    ```sh
@@ -76,6 +76,14 @@ When you take on a goal whose outcome can be checked by a command, agree with th
 5. **You hear the result either way.** `decide goal proof` and `decide goal ready` record your session (as `decide create` does), so when the proof has run, the user's resumer resumes you with the result, the same way it does for a decision; a session in `decide goal wait` hears it there instead. `proof.passed` → the goal is marked achieved; continue with the next piece of work the user asked for, or end your turn. `proof.failed` → the output is printed: fix the work (not the proof, unless it was wrong, and then say so), run the command yourself, and `decide goal ready G-7` again. Then end your turn: you'll be resumed with the next result. You're resumed for at most 3 failures in a row (the prompt counts them); after that, until the proof passes or is proposed anew, the user has to come to you.
 
 The proof runs on this machine through the user's resumer, so check `decide resumer status`. Don't weaken a proof to make it pass.
+
+#### Show it, and let the user judge it
+
+Words that sound right can describe something the user doesn't want, and they only find out when they see it. **Whenever the user will judge the result by looking at it** (a UI, a layout, a report, a chart, an architecture, a flow), show what you mean before they agree, and let them give the verdict:
+
+- **Attach visuals to the proof:** `--visual PATH[=CAPTION]` (repeatable) with an image (png, jpg, gif, webp, svg) or a self-contained HTML page. A wireframe when the layout is what's being decided, a realistic mockup when the look is, a diagram for an architecture or flow, a chart of the expected shape of the numbers. Render diagrams and charts to SVG or HTML yourself. HTML runs sandboxed and can't load anything from the network, so inline its CSS, scripts, fonts and images. Visuals are part of what's agreed on: changing one means agreeing again, with the old and new shown side by side. Left out, `decide goal proof` reads them again; `--no-visuals` drops them.
+- **`--judged`**: the proof ends with the user's verdict, not the exit code. The command (if any) checks what can be checked and saves pictures of the real result (screenshots, a rendered page) in `$PROOF_VISUALS`. When it exits 0, the goal's page shows what was agreed on next to that result, and the user passes or fails it. Without `--command`, there's nothing to run: attach pictures of the result with `decide goal ready G-7 --visual shot.png`, and they're what's judged.
+- **When the user fails it**, you're resumed with their reason. Either the result doesn't match what was agreed on: fix the work and `decide goal ready` again. Or they say **the proof itself was wrong** (what you agreed on isn't what they want): their agreement is taken back. Don't carry on toward the old proof: work out what they want from their reason, make new visuals that show it, propose the proof anew with `decide goal proof G-7 --visual …`, say what changed, and end your turn until they agree.
 
 ### Breaking a goal down
 

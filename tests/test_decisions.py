@@ -992,7 +992,8 @@ class DecisionsTest(unittest.TestCase):
         self.assertEqual((p["ready"]["by"], p["ready"]["note"]), ("agent", "released 1.4"))
         self.assertEqual(self.call("GET", "/api/goals?status=all")["goals"][0]["proof"],
                          {"agreed": True, "ready": True, "proposed_at": p["proposed_at"], "ready_at": p["ready"]["at"],
-                          "busy": False, "proved": False, "run": None, "resume": None})
+                          "busy": False, "judged": False, "awaiting_verdict": False, "wrong_proof": False, "verdict_since": None,
+                          "proved": False, "run": None, "resume": None})
 
         run(actor="agent", expect=403)
         p = run(expect=201)["proof"]
@@ -1123,6 +1124,251 @@ class DecisionsTest(unittest.TestCase):
         heard, g = prove("passed")
         self.assertEqual((g["status"], g["proof"]["run"]["status"]), ("achieved", "passed"))
         self.assertIn("passed", decide("goal", "get", gid).stdout)
+
+    def visual(self, path, content: bytes, caption=""):
+        import base64
+        return {"path": path, "caption": caption, "content_base64": base64.b64encode(content).decode()}
+
+    def fetch_file(self, gid, sha):
+        try:
+            with urllib.request.urlopen(f"{self.base}/api/goals/{gid}/files/{sha}", timeout=15) as r:
+                return r.status, dict(r.headers), r.read()
+        except urllib.error.HTTPError as e:
+            return e.code, dict(e.headers), e.read()
+
+    def test_a_proof_shows_visuals_agreed_on_with_the_rest(self):
+        import hashlib
+        from decisions.store import proof_hash
+        gid = self.goal("Settings page")["id"]
+        png, page = b"\x89PNG\r\n\x1a\nfake", b"<!doctype html><h1>Settings</h1><script>steal()</script>"
+        spec = {"success": "A settings page like the mockup", "command": "./prove.sh", "machine": "mb", "cwd": "/w"}
+        # A proof without visuals hashes as it did before visuals existed: agreed proofs stay agreed.
+        p = self.call("PUT", f"/api/goals/{gid}/proof", spec, expect=200)["proof"]
+        self.assertEqual((p["visuals"], p["judged"]), ([], False))
+        before = hashlib.sha256(json.dumps({k: p[k] for k in ("success", "command", "cwd", "machine", "timeout")}
+                                           | {"scripts": []}, sort_keys=True, separators=(",", ":"),
+                                           ensure_ascii=False).encode()).hexdigest()
+        self.assertEqual((p["hash"], proof_hash(p)), (before, before))
+        self.call("POST", f"/api/goals/{gid}/proof/agree", {"hash": p["hash"]}, actor="me", expect=200)
+
+        bad = lambda visuals, msg: self.assertIn(msg, self.call("PUT", f"/api/goals/{gid}/proof", spec | {"visuals": visuals}, expect=400)["error"])
+        bad([self.visual("notes.txt", b"x")], "an image")
+        bad([{"path": "a.png", "content_base64": "not base64!"}], "isn't base64")
+        bad("a.png", "must be a list")
+        self.assertIn("only a judged proof", self.call("PUT", f"/api/goals/{gid}/proof", spec | {"command": ""}, expect=400)["error"])
+
+        shown = [self.visual("mock/settings.png", png, "The page"), self.visual("mock/flow.html", page)]
+        p = self.call("PUT", f"/api/goals/{gid}/proof", spec | {"visuals": shown}, expect=200)["proof"]
+        self.assertIsNone(p["agreed"])  # visuals are part of what's agreed on
+        self.assertEqual(p["visuals"], [
+            {"path": "mock/settings.png", "caption": "The page", "content_type": "image/png",
+             "sha256": hashlib.sha256(png).hexdigest(), "size": len(png)},
+            {"path": "mock/flow.html", "caption": "", "content_type": "text/html",
+             "sha256": hashlib.sha256(page).hexdigest(), "size": len(page)}])
+        self.assertEqual([(c["what"], c["change"]) for c in p["changes"]["parts"]],
+                         [("visual mock/settings.png", "added"), ("visual mock/flow.html", "added")])
+        ev = self.call("GET", f"/api/goals/{gid}/events")["events"][-1]
+        self.assertNotIn("content_base64", json.dumps(ev["data"]))  # the log has the hashes, not the bytes
+
+        # Each file is served only through a goal that has it, sandboxed, with nothing to load from elsewhere.
+        status, headers, body = self.fetch_file(gid, p["visuals"][1]["sha256"])
+        self.assertEqual((status, body, headers["Content-Type"]), (200, page, "text/html; charset=utf-8"))
+        self.assertTrue(headers["Content-Security-Policy"].startswith("sandbox allow-scripts; default-src 'none'"))
+        self.assertEqual(headers["X-Content-Type-Options"], "nosniff")
+        other = self.goal("Elsewhere")["id"]
+        self.assertEqual(self.fetch_file(other, p["visuals"][1]["sha256"])[0], 404)
+        self.assertEqual(self.fetch_file(gid, "0" * 64)[0], 404)
+        self.assertEqual(self.fetch_file(gid, "../etc")[0], 404)
+
+        # A changed mockup is shown next to the one before it; a new caption is a change too.
+        newer = b"\x89PNG\r\n\x1a\nnewer"
+        p = self.call("PUT", f"/api/goals/{gid}/proof", spec | {"visuals": [
+            self.visual("mock/settings.png", newer, "The page"), self.visual("mock/flow.html", page, "The flow")]}, expect=200)["proof"]
+        parts = self.call("GET", f"/api/goals/{gid}")["proof"]["changes"]["parts"]
+        self.assertEqual([(c["what"], c["change"]) for c in parts],
+                         [("visual mock/settings.png", "added"), ("visual mock/flow.html", "added")])  # against what was agreed
+        self.call("POST", f"/api/goals/{gid}/proof/agree", {"hash": p["hash"]}, actor="me", expect=200)
+        p = self.call("PUT", f"/api/goals/{gid}/proof", spec | {"visuals": [self.visual("mock/settings.png", png, "The page")]}, expect=200)["proof"]
+        parts = p["changes"]["parts"]
+        self.assertEqual([(c["what"], c["change"]) for c in parts],
+                         [("visual mock/settings.png", "changed"), ("visual mock/flow.html", "removed")])
+        self.assertEqual((parts[0]["was"]["sha256"], parts[0]["now"]["sha256"]),
+                         (hashlib.sha256(newer).hexdigest(), hashlib.sha256(png).hexdigest()))
+        # Both versions stay reachable, for that comparison.
+        self.assertEqual(self.fetch_file(gid, hashlib.sha256(newer).hexdigest())[2], newer)
+
+        # Too much in one body is refused before it's read.
+        from unittest import mock
+        with mock.patch("decisions.server.MAX_BODY", 1000):
+            self.assertIn("larger than", self.call("PUT", f"/api/goals/{gid}/proof", spec | {"visuals": [
+                self.visual("big.png", b"x" * 2000)]}, expect=413)["error"])
+        self.assertTrue(self.call("GET", "/api/events/verify")["ok"])
+
+    def test_a_judged_proof_waits_for_the_users_verdict(self):
+        import hashlib
+        gid = self.goal("Settings page")["id"]
+        mock_png, shot = b"\x89PNG\r\n\x1a\nmockup", b"<svg xmlns='http://www.w3.org/2000/svg'/>"
+        spec = {"success": "Looks like the mockup", "command": "./prove.sh", "machine": "mb", "cwd": "/w",
+                "judged": True, "visuals": [self.visual("mock.png", mock_png)]}
+        p = self.call("PUT", f"/api/goals/{gid}/proof", spec, expect=200)["proof"]
+        unjudged = self.call("PUT", f"/api/goals/{self.goal('x')['id']}/proof", spec | {"judged": False}, expect=200)["proof"]
+        self.assertNotEqual(p["hash"], unjudged["hash"])
+        agree = lambda: self.call("POST", f"/api/goals/{gid}/proof/agree", {"hash": self.call("GET", f"/api/goals/{gid}")["proof"]["hash"]}, actor="me", expect=200)
+        agree()
+        verdict = lambda body, expect, actor="me": self.call("POST", f"/api/goals/{gid}/proof/verdict",
+                                                             {"hash": p["hash"]} | body, actor=actor, expect=expect)
+        verdict({"passed": True}, 409)  # nothing to judge yet
+
+        def ran():
+            self.call("POST", f"/api/goals/{gid}/proof/ready", {}, expect=200)
+            seq = self.call("POST", f"/api/goals/{gid}/proof/run", actor="me", expect=201)["proof"]["run"]["seq"]
+            report = lambda body, expect: self.call("POST", f"/api/goals/{gid}/proof/events", {"request_seq": seq} | body,
+                                                    actor="resumer", expect=expect)
+            report({"status": "passed", "exit_code": 0}, 409)  # the user gives the verdict, not the exit code
+            return report({"status": "ran", "exit_code": 0, "output_tail": "ok",
+                           "visuals": [self.visual("result.svg", shot, "result")]}, 201)
+
+        g = ran()
+        p = g["proof"]
+        self.assertEqual((g["status"], p["awaiting_verdict"], p["busy"], p["run"]["status"]), ("active", True, False, "ran"))
+        self.assertEqual(p["run"]["ran"]["detail"]["visuals"][0]["sha256"], hashlib.sha256(shot).hexdigest())
+        self.assertEqual(self.fetch_file(gid, hashlib.sha256(shot).hexdigest())[2], shot)
+        listed = next(x for x in self.call("GET", "/api/goals")["goals"] if x["id"] == gid)["proof"]
+        self.assertEqual((listed["awaiting_verdict"], listed["judged"], listed["verdict_since"], listed["run"]),
+                         (True, True, p["run"]["since"], "ran"))
+        self.call("POST", f"/api/goals/{gid}/proof/run", actor="me", expect=201)  # it can be run again meanwhile
+        g = self.call("GET", f"/api/goals/{gid}")
+        self.assertFalse(g["proof"]["awaiting_verdict"])
+        seq = g["proof"]["run"]["seq"]
+        self.call("POST", f"/api/goals/{gid}/proof/events", {"request_seq": seq, "status": "ran", "exit_code": 0},
+                  actor="resumer", expect=201)
+
+        # The verdict is the user's: not the proposer's, on the version they looked at, and a fail says why.
+        verdict({"passed": True}, 403, actor="agent")
+        verdict({"passed": True, "hash": "0" * 64}, 409)
+        verdict({"passed": False}, 400)
+        verdict({"passed": True, "wrong_proof": True}, 400)
+        g = verdict({"passed": False, "reason": "The save button is missing"}, 201)
+        p = g["proof"]
+        self.assertEqual((g["status"], p["ready"], bool(p["agreed"]), p["awaiting_verdict"], p["run"]["status"]),
+                         ("active", None, True, False, "failed"))
+        self.assertEqual({k: p["run"]["detail"][k] for k in ("judged", "reason", "request_seq")},
+                         {"judged": True, "reason": "The save button is missing", "request_seq": seq})
+        self.assertEqual(p["run"]["ran"]["seq"], p["run"]["detail"]["ran_seq"])  # the result it judged stays with it
+
+        # "We agreed on the wrong thing": the agreement is taken back, so the agent proposes anew.
+        ran()
+        g = verdict({"passed": False, "reason": "I want tabs, not one long page", "wrong_proof": True}, 201)
+        self.assertEqual((g["proof"]["agreed"], g["proof"]["ready"], g["proof"]["run"]["detail"]["wrong_proof"]), (None, None, True))
+        self.assertTrue(g["proof"]["wrong_proof"])  # the agent's turn: it isn't waiting on the user to agree
+        self.assertTrue(next(x for x in self.call("GET", "/api/goals")["goals"] if x["id"] == gid)["proof"]["wrong_proof"])
+        self.call("POST", f"/api/goals/{gid}/proof/run", actor="me", expect=409)
+
+        agree()
+        self.assertFalse(self.call("GET", f"/api/goals/{gid}")["proof"]["wrong_proof"])
+        ran()
+        g = verdict({"passed": True, "reason": "Spot on"}, 201)
+        self.assertEqual((g["status"], g["proof"]["run"]["status"], g["proof"]["awaiting_verdict"]), ("achieved", "passed", False))
+        types = [e["type"] for e in self.call("GET", f"/api/goals/{gid}/events")["events"]]
+        self.assertEqual(types[-4:], ["proof.requested", "proof.ran", "proof.passed", "goal.achieved"])
+        self.assertTrue(self.call("GET", "/api/events/verify")["ok"])
+
+    def test_a_judged_proof_without_a_command_judges_what_the_agent_shows(self):
+        import hashlib
+        gid = self.goal("Logo")["id"]
+        p = self.call("PUT", f"/api/goals/{gid}/proof", {"success": "A logo I like", "machine": "mb", "judged": True,
+                                                        "visuals": [self.visual("sketch.svg", b"<svg/>")]}, expect=200)["proof"]
+        self.assertEqual(p["command"], "")
+        self.call("POST", f"/api/goals/{gid}/proof/agree", {"hash": p["hash"]}, actor="me", expect=200)
+        final = b"<svg><circle/></svg>"
+        p = self.call("POST", f"/api/goals/{gid}/proof/ready", {"note": "drawn", "visuals": [self.visual("logo.svg", final, "Final")]},
+                      expect=200)["proof"]
+        self.assertEqual((p["awaiting_verdict"], p["ready"]["visuals"][0]["sha256"]), (True, hashlib.sha256(final).hexdigest()))
+        self.assertEqual(self.fetch_file(gid, hashlib.sha256(final).hexdigest())[2], final)
+        g = self.call("POST", f"/api/goals/{gid}/proof/verdict", {"hash": p["hash"], "passed": True}, actor="me", expect=201)
+        self.assertEqual(g["status"], "achieved")
+        ev = self.call("GET", f"/api/goals/{gid}/events")["events"]
+        self.assertEqual([e["type"] for e in ev[-4:]], ["proof.requested", "proof.ran", "proof.passed", "goal.achieved"])
+        self.assertEqual((ev[-3]["data"]["note"], ev[-3]["data"]["visuals"][0]["path"]), ("drawn", "logo.svg"))
+        self.assertEqual(g["proof"]["run"]["ran"]["detail"]["visuals"][0]["caption"], "Final")
+        self.assertTrue(self.call("GET", "/api/events/verify")["ok"])
+
+    def test_the_agent_hears_the_users_verdict_and_reason(self):
+        from decisions.cli import _goal_resume_prompt
+        gid = self.goal("Settings page")["id"]
+        session = {"session_id": "sess-1", "cwd": "/w", "agent": "claude-code", "machine": "mb"}
+        p = self.call("PUT", f"/api/goals/{gid}/proof", {"success": "Like the mockup", "command": "./prove.sh", "machine": "mb",
+                                                        "judged": True, "resume": session}, expect=200)["proof"]
+        self.call("POST", f"/api/goals/{gid}/proof/agree", {"hash": p["hash"]}, actor="me", expect=200)
+
+        def judged(body):
+            self.call("POST", f"/api/goals/{gid}/proof/ready", {}, expect=200)
+            seq = self.call("POST", f"/api/goals/{gid}/proof/run", actor="me", expect=201)["proof"]["run"]["seq"]
+            g = self.call("POST", f"/api/goals/{gid}/proof/events", {"request_seq": seq, "status": "ran", "exit_code": 0},
+                          actor="resumer", expect=201)
+            self.assertEqual(g["proof"]["resume_state"], {"status": "armed"})  # nothing to tell until the verdict
+            g = self.call("POST", f"/api/goals/{gid}/proof/verdict", {"hash": p["hash"]} | body, actor="me", expect=201)
+            self.assertEqual((g["proof"]["resume_state"]["status"], g["proof"]["resume_state"]["trigger"]),
+                             ("pending", f"proof.{'passed' if body['passed'] else 'failed'}"))
+            return _goal_resume_prompt(g)
+
+        text = judged({"passed": False, "reason": "The save button is missing"})
+        for s in ("failed it: it doesn't match what was agreed on", '"The save button is missing"', "failure 1 of 3",
+                  "fix the work, not the proof", f"decide goal ready {gid}"):
+            self.assertIn(s, text)
+        text = judged({"passed": False, "reason": "Tabs, not one page", "wrong_proof": True})
+        for s in ("the proof itself was wrong", '"Tabs, not one page"', "agreement is taken back",
+                  f"decide goal proof {gid} --visual"):
+            self.assertIn(s, text)
+        self.call("POST", f"/api/goals/{gid}/proof/agree", {"hash": p["hash"]}, actor="me", expect=200)
+        text = judged({"passed": True, "reason": "Spot on"})
+        self.assertIn("is achieved: the user looked at the result", text)
+        self.assertIn('"Spot on"', text)
+
+    def test_resumer_sends_what_a_judged_proof_saved_as_its_result(self):
+        import hashlib
+        work = os.path.join(self.tmp, "work")
+        os.makedirs(os.path.join(work, "mock"))
+        env = os.environ | {"DECISIONS_URL": self.base, "PYTHONPATH": ROOT, "DECISIONS_MACHINE": "mb",
+                            "DECISIONS_STATE_DIR": os.path.join(self.tmp, "state"), "DECISIONS_ACTOR": "claude-code"}
+        decide = lambda *a: subprocess.run([sys.executable, "-m", "decisions", *a], env=env, cwd=work,
+                                           capture_output=True, text=True)
+        with open(os.path.join(work, "mock", "page.html"), "w") as fh:
+            fh.write("<h1>Mock</h1>")
+        with open(os.path.join(work, "prove.sh"), "w") as fh:
+            fh.write('printf "<svg/>" > "$PROOF_VISUALS/the-result.svg"; echo log > "$PROOF_VISUALS/notes.txt"\n')
+        gid = decide("goal", "create", "Ship it", "-q").stdout.strip()
+        out = decide("goal", "proof", gid, "--command", "sh prove.sh", "--success", "Like the mock", "--script", "prove.sh",
+                     "--visual", "mock/page.html=The page", "--judged")
+        self.assertIn("1 visual, judged by the user", out.stdout, out.stderr)
+        self.assertIn("error", decide("goal", "proof", gid, "--visual", "prove.sh").stderr)
+        # Left out, visuals are read again, captions and all; `--no-judged` takes the verdict back.
+        p = self.call("GET", f"/api/goals/{gid}")["proof"]
+        self.assertEqual(decide("goal", "proof", gid).returncode, 0)
+        self.assertEqual(self.call("GET", f"/api/goals/{gid}")["proof"]["hash"], p["hash"])
+        self.assertEqual((p["visuals"][0]["path"], p["visuals"][0]["caption"]), ("mock/page.html", "The page"))
+        self.assertIn("shows mock/page.html: The page", decide("goal", "get", gid).stdout)
+        self.call("POST", f"/api/goals/{gid}/proof/agree", {"hash": p["hash"]}, actor="me", expect=200)
+        decide("goal", "ready", gid)
+
+        resumer = subprocess.Popen([sys.executable, "-m", "decisions", "resumer", "run"], env=env | {"DECISIONS_ACTOR": "resumer"},
+                                   stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        self.addCleanup(lambda: (resumer.terminate(), resumer.wait(), resumer.stdout.close()))
+        self.assertEqual(resumer.stdout.readline()[:10], "[resumer] ")
+        time.sleep(0.3)
+        self.call("POST", f"/api/goals/{gid}/proof/run", actor="me", expect=201)
+        for _ in range(100):
+            g = self.call("GET", f"/api/goals/{gid}")
+            if g["proof"]["run"]["status"] == "ran":
+                break
+            time.sleep(0.1)
+        p = g["proof"]
+        self.assertTrue(p["awaiting_verdict"], p["run"])
+        shown = p["run"]["ran"]["detail"]["visuals"]
+        self.assertEqual([(v["path"], v["caption"], v["sha256"]) for v in shown],
+                         [("the-result.svg", "the result", hashlib.sha256(b"<svg/>").hexdigest())])
+        self.assertIn("notes.txt (not an image or HTML page)", p["run"]["detail"]["output_tail"])
+        self.assertIn("waiting for the user's verdict", decide("goal", "get", gid).stdout)
 
     def test_proof_result_arms_the_goals_session_for_resumption(self):
         gid = self.goal("Ship it")["id"]
@@ -3033,6 +3279,7 @@ class SchemaTest(unittest.TestCase):
     @staticmethod
     def before_feedback(conn):
         """Take a database back to before version 3."""
+        SchemaTest.before_files(conn)
         conn.execute("ALTER TABLE tokens DROP COLUMN feedback")
         conn.execute("DROP TABLE feedback")
         conn.execute("DROP TABLE feedback_asks")
@@ -3080,6 +3327,7 @@ class SchemaTest(unittest.TestCase):
     @staticmethod
     def before_uids(conn):
         """Take a database back to before version 5."""
+        SchemaTest.before_files(conn)
         conn.execute("DROP INDEX feedback_by_uid")
         conn.execute("ALTER TABLE feedback DROP COLUMN uid")
 
@@ -3107,6 +3355,41 @@ class SchemaTest(unittest.TestCase):
         fresh.executescript(st.SCHEMA)
         self.assertEqual(st.schema_differences(st.schema_structure(store.conn), st.schema_structure(fresh)), [])
         self.assertEqual(store.send_feedback({"kind": "bug", "title": "x"}, "agent")["id"], "F-4")
+
+    @staticmethod
+    def before_files(conn):
+        """Take a database back to before version 6."""
+        conn.execute("DROP TABLE files")
+
+    def test_version_6_adds_files_and_keeps_proofs_agreed(self):
+        from decisions import store as st
+        store = self.open()
+        gid = store.create_goal({"title": "Keep me"}, "me")["id"]
+        p = store.set_proof(gid, {"success": "it works", "command": "./prove.sh", "machine": "mb"}, "agent")["proof"]
+        store.agree_proof(gid, {"hash": p["hash"]}, "me")
+        # A proof stored before visuals has neither visuals nor `judged`.
+        with store.tx():
+            old = {k: v for k, v in json.loads(store.conn.execute("SELECT proof FROM goals").fetchone()[0]).items()
+                   if k not in ("visuals", "judged")}
+            store.conn.execute("UPDATE goals SET proof=?", (json.dumps(old),))
+        self.before_files(store.conn)
+        store.conn.execute("PRAGMA user_version=5")
+        store.conn.close()
+        store = self.open()
+        self.assertEqual((store.schema_was, self.version()), (5, st.SCHEMA_VERSION))
+        kept = store.get_goal(gid)["proof"]
+        self.assertEqual((kept["hash"], kept["agreed"]["by"], kept["visuals"], kept["judged"]), (p["hash"], "me", [], False))
+        # Proposing it again unchanged keeps the agreement: the hash is the same.
+        again = store.set_proof(gid, {"success": "it works", "command": "./prove.sh", "machine": "mb"}, "agent")["proof"]
+        self.assertEqual((again["hash"], again["agreed"]["by"]), (p["hash"], "me"))
+        self.assertTrue(store.verify_chain()["ok"])
+        fresh = sqlite3.connect(":memory:")
+        fresh.executescript(st.SCHEMA)
+        self.assertEqual(st.schema_differences(st.schema_structure(store.conn), st.schema_structure(fresh)), [])
+        import base64
+        shown = store.set_proof(gid, {"success": "it works", "command": "./prove.sh", "machine": "mb", "visuals": [
+            {"path": "a.png", "content_base64": base64.b64encode(b"png").decode()}]}, "agent")["proof"]["visuals"]
+        self.assertEqual(store.goal_file(gid, shown[0]["sha256"]), ("image/png", b"png"))
 
     def test_a_migration_that_misses_the_schema_changes_nothing(self):
         from decisions.store import SCHEMA_VERSION, SchemaError

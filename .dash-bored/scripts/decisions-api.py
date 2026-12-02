@@ -208,7 +208,8 @@ def goals_list():
             bits.append("%s %s" % (g["status"], ago(g.get("closed_at"))))
         if g.get("proof"):
             p = g["proof"]
-            bits.append("proof " + (p["run"] if p["run"] in ("passed", "failed") else "running" if p["run"]
+            bits.append("proof " + ("waiting for your verdict" if p.get("awaiting_verdict")
+                                    else p["run"] if p["run"] in ("passed", "failed") else "running" if p["run"]
                                     else "ready" if p["agreed"] and p["ready"] else "agreed" if p["agreed"]
                                     else "to agree on"))
             if p.get("resume") and p["resume"] != "armed":
