@@ -1572,11 +1572,25 @@ def _restart_service(label: str):
         raise Failed(f"`{' '.join(cmd)}` failed: {(done.stderr or done.stdout).strip() or done.returncode}.")
 
 
+def _lasting_dir(d: str) -> str | None:
+    """A PATH directory that outlives the shell it's from. fnm puts each shell's node on PATH through a
+    per-shell symlink (…/fnm_multishells/<pid>_<time>/bin) that's removed later: use what the link points to
+    (fnm's alias, e.g. …/fnm/aliases/default, which follows `fnm default`), or nothing if it's gone already."""
+    link = os.path.dirname(d)
+    if os.path.basename(os.path.dirname(link)) != "fnm_multishells":
+        return d
+    try:
+        target = os.readlink(link)
+    except OSError:
+        return None
+    return os.path.join(os.path.dirname(link), target, os.path.basename(d))
+
+
 def _service_env(*tools: str | None, path: str = "") -> dict:
     """PATH for the service, plus explicitly set DECISIONS_* env (the client config file covers the rest). The
     PATH has the tools' directories, then `path`'s absolute ones, then the system's."""
     dirs = [os.path.dirname(t) for t in tools if t]
-    dirs += [d for d in path.split(os.pathsep) if os.path.isabs(d)]
+    dirs += [d for d in map(_lasting_dir, path.split(os.pathsep)) if d and os.path.isabs(d)]
     dirs += ["/usr/local/bin", "/opt/homebrew/bin", "/usr/bin", "/bin"]
     env = {"PATH": ":".join(dict.fromkeys(dirs))}
     for k in ("DECISIONS_URL", "DECISIONS_TOKEN", "DECISIONS_MACHINE", "DECISIONS_CONFIG", "DECISIONS_CLIENT_CONFIG"):

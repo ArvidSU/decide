@@ -545,6 +545,14 @@ class DecisionsTest(unittest.TestCase):
         from decisions.cli import _service_env
         env = _service_env("/x/bin/decide", None, path="/home/u/.docker/bin:relative::/usr/bin")
         self.assertEqual(env["PATH"], "/x/bin:/home/u/.docker/bin:/usr/bin:/usr/local/bin:/opt/homebrew/bin:/bin")
+        # fnm's per-shell directory is swapped for the alias it links to, and dropped once it's gone.
+        shells = os.path.join(self.tmp, "fnm_multishells")
+        alias = os.path.join(self.tmp, "fnm", "aliases", "default")
+        os.makedirs(os.path.join(alias, "bin"))
+        os.makedirs(shells)
+        os.symlink(alias, os.path.join(shells, "123_456"))
+        env = _service_env(path=f"{shells}/123_456/bin:{shells}/999_1/bin:/usr/bin")
+        self.assertEqual(env["PATH"].split(":")[:2], [os.path.join(alias, "bin"), "/usr/bin"])
 
     def test_resume_targets_for_any_agent(self):
         state = os.path.join(self.tmp, "state")
