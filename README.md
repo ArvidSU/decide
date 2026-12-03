@@ -214,7 +214,7 @@ On a machine that's opted in, it **asks sessions about the commands that failed 
 
 For apps, and agents without resumable sessions, webhooks (`decide watch`, `decide listen`) remain the push mechanism.
 
-The skill (`decisions/skill/SKILL.md`) teaches agents all of this. It's a plain `SKILL.md`, so any agent that supports skills can use it. `decide skill install` writes it to `~/.agents/skills/decisions/` (the shared location) and to the skills directory of each agent it finds (`~/.claude/skills/` for Claude Code); `--agent NAME` or `--dir DIR` to choose. For agents without skills, `decide skill show` prints it so you can paste it into their instructions (e.g. `AGENTS.md`).
+The skill (`decisions/skill/SKILL.md`) teaches agents all of this. It's a plain `SKILL.md`, so any agent that supports skills can use it. `decide skill install` writes it to `~/.agents/skills/decisions/` (the shared location) and to the skills directory of each agent it finds (`~/.claude/skills/` for Claude Code); `--agent NAME` or `--dir DIR` to choose. A `SKILL.md` that's a symlink, say to your checkout's skill while you work on Decisions, is left as it is (`--force` replaces it), unless it leads nowhere: then the agent has no skill, so it's replaced. For agents without skills, `decide skill show` prints it so you can paste it into their instructions (e.g. `AGENTS.md`).
 
 ## Running it on another machine
 

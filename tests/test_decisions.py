@@ -2336,6 +2336,29 @@ class RemoteTest(unittest.TestCase):
             self.assertTrue(os.path.exists(os.path.join(home, d, "decisions", "SKILL.md")), d)
         self.assertFalse(os.path.exists(os.path.join(home, ".codex")))
 
+    def test_skill_install_keeps_a_symlink_to_a_checkout_and_replaces_a_broken_one(self):
+        env = os.environ | {"PYTHONPATH": ROOT}
+        install = lambda *a: subprocess.run([sys.executable, "-m", "decisions", "skill", "install", *a],
+                                            capture_output=True, text=True, env=env, cwd=self.tmp)
+        checkout = os.path.join(self.tmp, "checkout-SKILL.md")
+        with open(checkout, "w") as fh:
+            fh.write("my working copy")
+        skill_dir = os.path.join(self.tmp, "skills", "decisions")
+        os.makedirs(skill_dir)
+        target = os.path.join(skill_dir, "SKILL.md")
+        os.symlink(checkout, target)
+        r = install("--dir", skill_dir)
+        self.assertIn("leaving it", r.stdout)
+        self.assertTrue(os.path.islink(target))
+        self.assertEqual(open(target).read(), "my working copy")
+        # The checkout moved: the link leads nowhere, so the agent has no skill. It's replaced with the real one.
+        os.remove(checkout)
+        r = install("--dir", skill_dir)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("doesn't exist; replacing it", r.stdout)
+        self.assertFalse(os.path.islink(target))
+        self.assertIn("name: decisions", open(target).read())
+
     def test_server_install_writes_config_with_token_and_service(self):
         """Service managers are mocked: this checks what would be installed, without installing it."""
         import plistlib

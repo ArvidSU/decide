@@ -277,9 +277,13 @@ def cmd_skill_install(args):
     for dest in _skill_dirs(args):
         dest = os.path.expanduser(dest)
         target = os.path.join(dest, "SKILL.md")
+        # A link to a checkout's skill is a developer's choice: keep it. One that leads nowhere (the checkout
+        # moved) leaves the agent without the skill, so it's replaced.
         if os.path.islink(target) and not args.force:
-            print(f"{target} is a symlink to {os.path.realpath(target)}; leaving it (use --force to replace)")
-            continue
+            if os.path.exists(target):
+                print(f"{target} is a symlink to {os.path.realpath(target)}; leaving it (use --force to replace)")
+                continue
+            print(f"{target} was a symlink to {os.readlink(target)}, which doesn't exist; replacing it")
         os.makedirs(dest, exist_ok=True)
         if os.path.lexists(target):
             os.remove(target)
