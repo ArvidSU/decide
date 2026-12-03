@@ -305,8 +305,10 @@ def cmd_create(args):
         body["title"] = args.title
     if args.context:
         body["context"] = args.context
-    if args.option:
-        body.setdefault("options", []).extend({"label": o} for o in args.option)
+    if args.options_spec:
+        body.setdefault("options", []).extend(args.options_spec)
+    for key, field in ((k, f) for f in ("unit", "better", "label") for k in (getattr(args, f"attr_{f}") or {})):
+        body.setdefault("attributes", {}).setdefault(key, {})[field] = getattr(args, f"attr_{field}")[key]
     if args.multi:
         body["max_select"] = None
     if args.source:
@@ -334,6 +336,79 @@ def cmd_create(args):
         print(d["id"])
     else:
         _print(d)
+
+
+class _OptionPart(argparse.Action):
+    """Builds options from flags, in the order given: --option starts one (its label in `decide create`, its id in
+    `decide fill`), and the flags after it, up to the next --option, describe it. For agents that can't pass JSON:
+    a heredoc or inline JSON is often refused by an agent's permission check."""
+
+    def __call__(self, parser, ns, value, option_string=None):
+        items = ns.options_spec
+        if self.dest == "option":
+            items.append({self.const: value})
+            return
+        if not items:
+            parser.error(f"{option_string} describes an option: put it after the --option it belongs to")
+        item = items[-1]
+        if self.dest in ("describe", "url", "option_id"):
+            item[{"describe": "description", "option_id": "id"}.get(self.dest, self.dest)] = value
+            return
+        key, sep, raw = value.partition("=")
+        if not key or (not sep and self.dest != "unknown"):
+            parser.error(f"{option_string} takes KEY=VALUE, not {value!r}")
+        if self.dest == "unknown":
+            item.setdefault("attribute_meta", {})[key] = {"unknown": True, **({"note": raw} if raw else {})}
+            return
+        item.setdefault("attributes", {})[key] = _flag_value(raw)
+        if self.dest == "estimate":
+            item.setdefault("attribute_meta", {})[key] = {"estimate": True}
+
+
+def _flag_value(raw: str):
+    """An attribute value from a flag: a number or true/false as such, anything else as the text it is."""
+    try:
+        v = json.loads(raw)
+    except ValueError:
+        return raw
+    return v if isinstance(v, (int, float, bool)) else raw
+
+
+class _KeyValue(argparse.Action):
+    """KEY=VALUE, repeatable, into a dict."""
+
+    def __call__(self, parser, ns, value, option_string=None):
+        key, sep, val = value.partition("=")
+        if not key or not sep:
+            parser.error(f"{option_string} takes KEY=VALUE, not {value!r}")
+        if self.choices_ and val not in self.choices_:
+            parser.error(f"{option_string} {key}= must be one of {', '.join(self.choices_)}")
+        setattr(ns, self.dest, (getattr(ns, self.dest) or {}) | {key: val})
+
+    def __init__(self, *a, values=None, **kw):
+        self.choices_ = values
+        super().__init__(*a, **kw)
+
+
+def _option_flags(s, start: str):
+    """The flags that build options one by one; `start` is what --option names ("label" or "id")."""
+    s.set_defaults(options_spec=[])
+    if start == "label":
+        s.add_argument("--option", "-o", action=_OptionPart, const="label", metavar="LABEL",
+                       help="start an option (repeatable); the flags below, up to the next --option, describe it")
+        s.add_argument("--id", dest="option_id", action=_OptionPart, metavar="ID",
+                       help="the option's id (default: 1, 2, 3, …)")
+    else:
+        s.add_argument("--option", "-o", action=_OptionPart, const="id", metavar="ID",
+                       help="the option to change (repeatable); the flags below, up to the next --option, change it")
+    s.add_argument("--describe", action=_OptionPart, metavar="TEXT", help="the option's description (markdown)")
+    s.add_argument("--url", action=_OptionPart, help="the option's link")
+    s.add_argument("--attr", action=_OptionPart, metavar="KEY=VALUE",
+                   help="an attribute of the option (repeatable). Numbers and true/false are kept as such")
+    s.add_argument("--estimate", action=_OptionPart, metavar="KEY=VALUE",
+                   help="like --attr, for a value you estimated rather than looked up")
+    s.add_argument("--unknown", action=_OptionPart, metavar="KEY[=NOTE]",
+                   help="an attribute you can't determine for the option, and why")
 
 
 def _resume_target(args) -> dict | None:
@@ -900,9 +975,15 @@ def cmd_watch(args):
 
 
 def cmd_fill(args):
-    """Bulk-patch options from JSON: [{"id": "1", "attributes": {...}}, ...]."""
-    raw = sys.stdin.read() if args.json == "-" else open(args.json).read()
-    d = Client().call("PATCH", f"/api/decisions/{args.id}/options", json.loads(raw))
+    """Patch options, from flags (--option ID --attr KEY=VALUE …) or JSON: [{"id": "1", "attributes": {...}}, ...]."""
+    if args.options_spec and args.json:
+        sys.exit("error: give the options as flags or with --json, not both")
+    if args.options_spec:
+        patch = args.options_spec
+    else:
+        raw = sys.stdin.read() if args.json in (None, "-") else open(args.json).read()
+        patch = json.loads(raw)
+    d = Client().call("PATCH", f"/api/decisions/{args.id}/options", patch)
     print(_summary(d))
 
 
@@ -2024,7 +2105,13 @@ def _main(argv):
     s = sub.add_parser("create", help="create a decision (flags, or full JSON body via --json FILE|-)")
     s.add_argument("--title")
     s.add_argument("--context")
-    s.add_argument("--option", "-o", action="append", help="option label (repeatable)")
+    _option_flags(s, "label")
+    s.add_argument("--unit", dest="attr_unit", action=_KeyValue, metavar="KEY=UNIT",
+                   help="the unit of an attribute, e.g. price=SEK (repeatable)")
+    s.add_argument("--better", dest="attr_better", action=_KeyValue, values=("lower", "higher"),
+                   metavar="KEY=lower|higher", help="which way an attribute is better, to highlight the best (repeatable)")
+    s.add_argument("--attr-label", dest="attr_label", action=_KeyValue, metavar="KEY=LABEL",
+                   help="an attribute's column heading (repeatable)")
     s.add_argument("--multi", action="store_true", help="allow selecting any number of options")
     s.add_argument("--source")
     s.add_argument("--space", help="space to create it in (default: the token's space, or DECISIONS_SPACE)")
@@ -2208,7 +2295,9 @@ def _main(argv):
 
     s = sub.add_parser("fill", help="set option attributes, e.g. answering an attribute request")
     s.add_argument("id")
-    s.add_argument("--json", default="-", help='file or - (stdin) with [{"id": ..., "attributes": {...}}]')
+    _option_flags(s, "id")
+    s.add_argument("--json", help='instead of the flags: a file, or - for stdin, with [{"id": ..., "attributes": {...}}] '
+                                  "(the default without flags)")
     s.set_defaults(fn=cmd_fill)
 
     s = sub.add_parser("feedback", help="feedback on Decisions itself: bugs, improvements and feature requests")

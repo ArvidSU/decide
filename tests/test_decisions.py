@@ -385,6 +385,37 @@ class DecisionsTest(unittest.TestCase):
         self.call("POST", "/api/resumer/heartbeat", {"machine": "laptop", "pid": 1}, actor="resumer")
         self.assertEqual(status().returncode, 0)
 
+    def test_cli_create_and_fill_options_from_flags(self):
+        env = os.environ | {"DECISIONS_URL": self.base, "PYTHONPATH": ROOT}
+        env.pop("CLAUDE_CODE_SESSION_ID", None)
+        env.pop("CODEX_THREAD_ID", None)
+        run = lambda *a: subprocess.run([sys.executable, "-m", "decisions", *a], env=env, capture_output=True,
+                                        text=True, timeout=30)
+        p = run("create", "-q", "--title", "Which jacket?",
+                "-o", "Wool coat", "--describe", "Warmest", "--attr", "price=2400", "--attr", "color=navy",
+                "-o", "Rain shell", "--id", "rain", "--url", "https://example.com/rain", "--estimate", "price=900",
+                "--attr", "hood=true", "--unknown", "weight=no spec sheet",
+                "--unit", "price=SEK", "--better", "price=lower", "--attr-label", "price=Price")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        d = self.call("GET", f"/api/decisions/{p.stdout.strip()}")
+        wool, rain = d["options"]
+        self.assertEqual((wool["id"], wool["label"], wool["description"]), ("1", "Wool coat", "Warmest"))
+        self.assertEqual(wool["attributes"], {"price": 2400, "color": "navy"})
+        self.assertEqual((rain["id"], rain["url"]), ("rain", "https://example.com/rain"))
+        self.assertEqual(rain["attributes"], {"price": 900, "hood": True})
+        self.assertEqual(rain["attribute_meta"], {"price": {"estimate": True},
+                                                  "weight": {"unknown": True, "note": "no spec sheet"}})
+        self.assertEqual(d["attribute_defs"]["price"], {"unit": "SEK", "better": "lower", "label": "Price"})
+        # The same flags answer an attribute request.
+        p = run("fill", d["id"], "-o", "1", "--attr", "weight=1.4", "-o", "rain", "--attr", "weight=0.3")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        d = self.call("GET", f"/api/decisions/{d['id']}")
+        self.assertEqual([o["attributes"]["weight"] for o in d["options"]], [1.4, 0.3])
+        # A flag that describes an option needs one to describe.
+        p = run("create", "--title", "T", "--attr", "price=1")
+        self.assertEqual(p.returncode, 2)
+        self.assertIn("put it after the --option", p.stderr)
+
     def test_late_webhook_is_replayed(self):
         rx = Receiver()
         d = self.create()

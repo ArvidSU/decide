@@ -312,7 +312,9 @@ refire_interval = 300
 
 Spaces and machine tokens live in the database, not here: manage them in Settings or with `decide space` / `decide token` (admin token). A space can set its own `deadline_days` and `color`. Decision IDs stay global (D-12), so they never collide across spaces. With several spaces, the admin token has to name the `space` of what it creates (400 otherwise): in the body, or with `decide create --space` / `DECISIONS_SPACE` from the CLI. With one space, it goes there. A webhook created without a decision (`POST /api/webhooks`) covers the creating token's space. If the admin token creates one without a `space`, it covers every space. If there's no admin token, auth is off and anyone sees everything, but a machine token still routes new decisions to its space.
 
-Answer attribute requests from the CLI with `decide fill D-12 < patches.json` (`[{"id", "attributes"}]`).
+Answer attribute requests from the CLI with `decide fill D-12 < patches.json` (`[{"id", "attributes"}]`), or with flags: `decide fill D-12 -o redis --attr risk=medium -o http --estimate risk=low`.
+
+Without JSON, `decide create` builds options from flags, in order: `--option LABEL` starts one, and the flags after it describe it, up to the next `--option`: `--id`, `--describe TEXT`, `--url`, `--attr KEY=VALUE` (numbers and `true`/`false` are kept as such), `--estimate KEY=VALUE` (an estimate rather than a looked-up fact) and `--unknown KEY[=NOTE]`. `--unit KEY=UNIT`, `--better KEY=lower|higher` and `--attr-label KEY=LABEL` define an attribute for every option. For example: `decide create --title "Which jacket?" -o "Wool coat" --describe "Warmest" --attr price=2400 -o "Rain shell" --estimate price=900 --unit price=SEK --better price=lower`. `decide fill` takes the same option flags, with `--option ID` naming the option to change.
 
 Change a decision after it's created with `decide edit D-12`: `--due 9d` (or an ISO timestamp) moves the deadline, `--title` and `--context` reword it, and `--cwd`, `--session` and `--no-resume` change its resume target.
 

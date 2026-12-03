@@ -48,6 +48,17 @@ Make it easy to decide:
 - **Deadline:** an undecided decision **expires** after 4 days by default (the server's `deadline_days`). Expired means the user didn't consider it important enough to answer. If the question is really time-bound, set `"due_at"` (ISO 8601) or `decide create --due 36h`. Don't set long deadlines just to avoid expiry. If you learn afterwards that the user needs longer (a meeting next week, say), move it with `decide edit D-12 --due 9d`; `decide edit` also changes `--title` and `--context`.
 - **Images and links:** options can have `url` and `image`. With images, the GUI shows a card view.
 
+**If you can't pass JSON** (no file you may write, and a heredoc or `--json -` is refused, as it often is in a resumed or sandboxed session), use flags, which can say everything the options need. `--option` starts an option, and the flags after it describe it, up to the next `--option`:
+
+```sh
+decide create -q --title "Which caching strategy for /search?" --context "p95 is 1.8s …" --goal G-7 \
+  -o "Redis read-through" --id redis --describe "…" --attr effort_days=2 --estimate p95_ms=120 --attr new_infra=true \
+  -o "HTTP cache headers + CDN" --id http --describe "…" --attr effort_days=0.5 --estimate p95_ms=300 --attr new_infra=false \
+  --unit effort_days=days --better effort_days=lower --unit p95_ms=ms --better p95_ms=lower --attr-label p95_ms="Est. p95"
+```
+
+`--estimate` marks a value as estimated, `--unknown KEY=why` one you can't determine, and `--url` gives an option its link. Don't squeeze trade-offs into labels ("… (recommended)") or the context because flags seemed too limited: each option's description and attributes are what the user compares.
+
 Then tell the user the ID and link in one line, and don't also ask the question in chat.
 
 ### Goals: why you're asking
@@ -145,7 +156,7 @@ When you're resumed, your prompt starts with `[decisions] D-12 "…" was resolve
 decide fill D-12 --json fill.json
 ```
 
-where `fill.json` contains `[{"id": "redis", "attributes": {"risk": "medium"}}, {"id": "http", "attributes": {"risk": "low"}}]`.
+where `fill.json` contains `[{"id": "redis", "attributes": {"risk": "medium"}}, {"id": "http", "attributes": {"risk": "low"}}]`. Without a file, the same with flags: `decide fill D-12 -o redis --attr risk=medium -o http --attr risk=low` (`--estimate`, `--unknown`, `--describe` and `--url` work here too).
 
 Use the same value conventions as in step 1. **Mark values you estimated or inferred** with `attribute_meta`, so the GUI shows them as "≈ value" and the user knows what to double-check: `{"id": "redis", "attributes": {"price_sek": 11990}, "attribute_meta": {"price_sek": {"estimate": true, "source": "from memory, Nov 2026"}}}`. You can also set `attribute_meta` when creating options. If you genuinely can't determine a value, don't guess: mark it `"attribute_meta": {"<key>": {"unknown": true, "note": "why"}}`, so the user isn't left waiting for it.
 
