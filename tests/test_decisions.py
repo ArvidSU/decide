@@ -331,6 +331,60 @@ class DecisionsTest(unittest.TestCase):
         [dl] = self.call("GET", f"/api/deliveries?decision={d['id']}")["deliveries"]
         self.assertEqual(dl["status"], "acked")
 
+    def test_cli_wait_reconnects_when_the_server_restarts(self):
+        env = os.environ | {"DECISIONS_URL": self.base, "PYTHONPATH": ROOT}
+        d = self.create()
+        cursor = self.call("GET", "/api/config")["cursor"]
+        # The server goes away while the session waits...
+        self.dispatcher.stop()
+        self.httpd.shutdown()
+        self.httpd.server_close()
+        waiter = subprocess.Popen([sys.executable, "-m", "decisions", "wait", d["id"], "--after", str(cursor),
+                                   "--reconnect", "30"], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                  text=True)
+        time.sleep(1.5)
+        # ...and comes back on the same port with the same database, where the decision is resolved.
+        self.httpd, self.store, self.dispatcher = make_server(self.cfg)
+        self.dispatcher.start()
+        threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
+        self.call("POST", f"/api/decisions/{d['id']}/resolve", {"selected": ["2"]}, actor="me")
+        out, err = waiter.communicate(timeout=30)
+        self.assertEqual(waiter.returncode, 0, err)
+        self.assertIn("reconnecting", err)
+        self.assertIn("reconnected", err)
+        self.assertEqual(out.splitlines()[0], "event: decision.resolved")
+
+    def test_cli_wait_that_gives_up_says_how_to_carry_on(self):
+        import socket
+        with socket.socket() as s:  # a port nobody listens on
+            s.bind(("127.0.0.1", 0))
+            dead = f"http://127.0.0.1:{s.getsockname()[1]}"
+        env = os.environ | {"DECISIONS_URL": dead, "PYTHONPATH": ROOT}
+        p = subprocess.run([sys.executable, "-m", "decisions", "wait", "D-4", "--on", "decision.resolved",
+                            "--after", "17", "--reconnect", "1"], env=env, capture_output=True, text=True, timeout=30)
+        self.assertEqual(p.returncode, 1)
+        self.assertIn("Stopped waiting", p.stderr)
+        self.assertIn("D-4 is unaffected", p.stderr)
+        self.assertIn("to wait again: decide wait D-4 --on decision.resolved --after 17", p.stderr)
+        p = subprocess.run([sys.executable, "-m", "decisions", "goal", "wait", "G-1", "--after", "3",
+                            "--reconnect", "1"], env=env, capture_output=True, text=True, timeout=30)
+        self.assertNotEqual(p.returncode, 0)  # can't even look the goal up: that fails at once
+
+    def test_resumer_status_tells_a_restart_from_being_down(self):
+        env = os.environ | {"DECISIONS_URL": self.base, "PYTHONPATH": ROOT, "DECISIONS_MACHINE": "laptop"}
+        status = lambda: subprocess.run([sys.executable, "-m", "decisions", "resumer", "status"], env=env,
+                                        capture_output=True, text=True, timeout=30)
+        self.assertLess(self.call("GET", "/api/resumer")["server_uptime"], 60)
+        p = status()  # the server just started: not known to be down
+        self.assertEqual(p.returncode, 2, p.stdout)
+        self.assertIn("not reconnected yet", p.stdout)
+        self.store.started -= 1000
+        p = status()
+        self.assertEqual(p.returncode, 1, p.stdout)
+        self.assertIn("not seen since the server started", p.stdout)
+        self.call("POST", "/api/resumer/heartbeat", {"machine": "laptop", "pid": 1}, actor="resumer")
+        self.assertEqual(status().returncode, 0)
+
     def test_late_webhook_is_replayed(self):
         rx = Receiver()
         d = self.create()

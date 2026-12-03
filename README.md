@@ -173,7 +173,7 @@ Decisions are async. There are three ways to act when one is made:
 decide wait D-12 --timeout 3600   # exit 0 when a watched event happens (first line names it) · 124 timeout · 1 error
 decide wait D-12 --on decision.resolved,decision.expired,attributes.requested,options.suggested   # also wake to fill values in
 ```
-Agents that can run commands in the background (e.g. Claude Code's `run_in_background`) are re-invoked when it exits, so they can keep working meanwhile.
+Agents that can run commands in the background (e.g. Claude Code's `run_in_background`) are re-invoked when it exits, so they can keep working meanwhile. When the server restarts or can't be reached, `decide wait` (and `decide goal wait`) reconnects with backoff for up to 10 minutes (`--reconnect SECONDS`) and carries on from its cursor, so nothing that happened meanwhile is missed. If it gives up, it says the decision is unaffected, whether this machine's resumer will still resume the session, and the command to wait again.
 
 **2. Wait for a webhook, with zero setup:**
 ```sh
@@ -197,7 +197,7 @@ The agents live in one table, `decisions/agents.py`; adding one there is a few l
 You install the **resumer** once:
 ```sh
 decide resumer install     # launchd (macOS) / systemd --user (Linux): starts at login, restarted if it dies
-decide resumer status      # online? (exit 1 if not)
+decide resumer status      # online? exit 0 online · 1 offline · 2 not reconnected yet since the server restarted (90s)
 ```
 When a decision with a resume target is resolved, or expires undecided, the resumer runs that agent's resume command (above) in the session's `cwd`. While it's open, it also resumes the session when you add your own option or ask for an attribute, to fill the values in (`--no-fill` turns this off). The prompt tells the agent to fill them in and stop, not act yet. If a session is still waiting on the decision with `decide wait`, it hears the request itself, so the resumer leaves it alone (`resume.skipped`). Replace or add one with `--agent-command NAME='…'` (repeatable), or use a single `--command` for every agent. Commands get `RESUME_SESSION_ID`, `RESUME_PROMPT`, `RESUME_CWD`, `RESUME_AGENT` and the `DECISION_*` env vars. An expired decision's prompt tells the agent nobody decided in time, so it should carry on with its own judgement or drop that part (`--no-expired` on `resumer run`/`install` turns this off). A decision whose agent has no command is marked `resume.failed`, so the GUI shows it wasn't resumed. The session can't prompt for permissions, so you decide here, not the agent, what a resumed session is allowed to do. Each step is logged as `resume.started` / `resume.finished` / `resume.failed`, and the output is kept in `~/.local/state/decisions/resume-logs/`.
 

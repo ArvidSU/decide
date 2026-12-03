@@ -1423,6 +1423,13 @@ function outdatedHtml(d) {
 }
 
 // Sessions are resumed by the resumer on the machine they ran on.
+// The server forgets resumers when it restarts: one it hasn't heard from since may just not have checked in yet.
+const RESUMER_GRACE = 90;
+function resumerState(rs, prefix) {
+  if (rs.online) return `<span class="live on" style="display:inline-block"></span> ${prefix}online`;
+  if (!rs.last_seen && rs.server_uptime < RESUMER_GRACE) return `<span class="live" style="display:inline-block"></span> ${prefix}not reconnected yet since the server restarted`;
+  return `<span class="live off" style="display:inline-block"></span> ${prefix}offline${rs.last_seen ? `, last seen ${ago(rs.last_seen)}` : ""}`;
+}
 const resumerPath = (d) => "/api/resumer" + (d?.resume?.machine ? `?machine=${encodeURIComponent(d.resume.machine)}` : "");
 
 // Is the requesting agent going to be picked back up? One status line, one recovery action, details folded away.
@@ -1458,7 +1465,7 @@ function resumeHtml(d) {
     case "manual": cls = "ok"; ic = "check-circle"; title = "Resumed manually"; text = `Marked by ${esc(st.actor)} ${ago(st.since)}.`; break;
     default: title = "Agent session attached"; text = `${agent}${where}`;
   }
-  const online = rs.online ? `<span class="live on" style="display:inline-block"></span> online` : `<span class="live off" style="display:inline-block"></span> offline${rs.last_seen ? `, last seen ${ago(rs.last_seen)}` : ""}`;
+  const online = resumerState(rs, "");
   return `<div class="callout resume ${cls}">${icon(ic, 18)}
     <div class="callout-main"><div><strong class="c-title">${title}</strong> <span class="muted">· ${text}</span></div>
       <details><summary>Session details</summary><dl class="kv">
@@ -2286,7 +2293,7 @@ function proofHtml(g) {
   if (p.command) action += `<button class="btn small ${can ? "primary" : ""}" data-action="proof-run" ${can ? "" : `disabled title="${esc(why)}"`}>${icon("play", 14)}${run?.status === "passed" ? "Prove again" : "Prove it"}</button>`;
   const told = proofResumeHtml(p);
   if (told) text += ` ${told}`;
-  const online = rs.online ? `<span class="live on" style="display:inline-block"></span> resumer online` : `<span class="live off" style="display:inline-block"></span> resumer offline${rs.last_seen ? `, last seen ${ago(rs.last_seen)}` : ""}`;
+  const online = resumerState(rs, "resumer ");
   return `<section class="block proof"><div class="block-head"><h2>Proof</h2><span class="count" title="${esc(p.hash)}: identifies exactly what was agreed on">sha256 ${esc(p.hash.slice(0, 12))}</span><span class="spacer"></span>
       <button class="btn small ghost danger" data-action="proof-remove" ${p.busy ? "disabled" : ""}>Remove</button></div>
     <div class="callout ${cls}" style="margin-top:0">${icon(ic, 18)}

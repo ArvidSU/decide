@@ -61,6 +61,14 @@ class Client:
         self.actor = actor or os.environ.get("DECISIONS_ACTOR") or agents.detect_agent() or ""
 
     def call(self, method, path, body=None, timeout=30, raw=False):
+        try:
+            return self.request(method, path, body, timeout, raw)
+        except Unreachable as exc:
+            sys.exit(f"error: {exc}")
+
+    def request(self, method, path, body=None, timeout=30, raw=False):
+        """Like call, but raises Unreachable when the server can't be reached or drops the connection, so the
+        caller can try again."""
         headers = {"Content-Type": "application/json"}
         if self.token:
             headers["Authorization"] = f"Bearer {self.token}"
@@ -72,6 +80,8 @@ class Client:
             with urllib.request.urlopen(req, timeout=timeout) as resp:
                 text = resp.read().decode()
         except urllib.error.HTTPError as exc:
+            if exc.code in (502, 503, 504):  # a proxy in front of a server that's restarting
+                raise Unreachable(f"{self.url} answered {exc.code} {exc.reason}") from None
             msg = exc.read().decode()
             try:
                 msg = json.loads(msg)["error"]
@@ -81,10 +91,56 @@ class Client:
                 msg += " (run `decide connect <url> --token <token>`, or set DECISIONS_TOKEN)"
             sys.exit(f"error: {exc.code} {msg}")
         except urllib.error.URLError as exc:
-            sys.exit(f"error: cannot reach {self.url} ({exc.reason}). Is `decide serve` running?")
+            raise Unreachable(f"cannot reach {self.url} ({exc.reason}). Is `decide serve` running?") from None
         except (http.client.HTTPException, ConnectionError, TimeoutError) as exc:  # e.g. server restarted mid-request
-            sys.exit(f"error: lost connection to {self.url} ({type(exc).__name__}: {exc})")
+            raise Unreachable(f"lost connection to {self.url} ({type(exc).__name__}: {exc})") from None
         return text if raw else json.loads(text)
+
+
+class Unreachable(Exception):
+    """The server can't be reached, or dropped the connection (it restarted, say)."""
+
+
+def _long_poll(c: Client, path: str, chunk: float, reconnect: float, quiet: bool, gave_up):
+    """GET a long-poll that outlives a server restart. When the connection drops or the server can't be reached,
+    tries again with backoff for up to `reconnect` seconds; a wait re-reads from its cursor, so nothing happened
+    meanwhile is missed. After that it calls gave_up(reason), which exits."""
+    down_since, delay = None, 1.0
+    while True:
+        try:
+            res = c.request("GET", path, timeout=chunk + 30)
+        except Unreachable as exc:
+            now = time.monotonic()
+            if down_since is None:
+                down_since = now
+                if not quiet:
+                    print(f"{exc}; reconnecting for up to {reconnect:.0f}s", file=sys.stderr, flush=True)
+            if now - down_since >= reconnect:
+                gave_up(exc)
+            time.sleep(min(delay, max(0.0, down_since + reconnect - now)))
+            delay = min(delay * 2, 15.0)
+            continue
+        if down_since is not None and not quiet:
+            print(f"reconnected to {c.url}", file=sys.stderr, flush=True)
+        return res
+
+
+def _gave_up(c: Client, subject: str, again: str, resumes: bool):
+    """Exits a wait that lost the server for good, saying what that means and how to carry on."""
+    def gave_up(exc):
+        installed = os.path.exists(_service_path(RESUMER_SERVICE))
+        print(f"error: {exc}. Stopped waiting.\n"
+              f"{subject} is unaffected: it's kept on the server, and nothing that happens to it meanwhile is missed "
+              f"by waiting again from the same cursor.", file=sys.stderr)
+        if resumes and installed:
+            print("This machine's resumer service is installed. It catches up from where it left off once the server "
+                  "is back, so this session is still resumed when it happens.", file=sys.stderr)
+        elif resumes:
+            print("No resumer service is installed on this machine, so nothing resumes this session by itself.",
+                  file=sys.stderr)
+        print(f"to wait again: {again}", file=sys.stderr)
+        sys.exit(1)
+    return gave_up
 
 
 def _print(obj):
@@ -535,11 +591,14 @@ def cmd_goal_wait(args):
     line names it), 124 on timeout, 1 on error."""
     c = Client()
     after = args.after if args.after is not None else c.call("GET", "/api/config")["cursor"]
+    g = c.call("GET", f"/api/goals/{args.id}")
+    gave_up = _gave_up(c, g["id"], f"decide goal wait {g['id']} --on {args.on} --after {after}",
+                       bool((g["proof"] or {}).get("resume")))
     deadline = time.monotonic() + args.timeout if args.timeout else None
     while True:
         chunk = 60.0 if deadline is None else max(0.0, min(60.0, deadline - time.monotonic()))
-        res = c.call("GET", f"/api/events?goal={args.id}&types={args.on}&after={after}&wait={chunk}&limit=1",
-                     timeout=chunk + 30)
+        res = _long_poll(c, f"/api/events?goal={args.id}&types={args.on}&after={after}&wait={chunk}&limit=1",
+                         chunk, args.reconnect, False, gave_up)
         if res["events"]:
             break
         if deadline is not None and time.monotonic() >= deadline:
@@ -624,14 +683,24 @@ def cmd_wait(args):
     c = Client()
     types = args.on.split(",")
     deadline = time.monotonic() + args.timeout if args.timeout else None
-    after = args.after
+    after, chunk = args.after, 0.0  # the first poll returns at once, with a cursor to wait (and reconnect) from
+    state = {}
+
+    def gave_up(exc):
+        d = state.get("decision") or {"id": args.id}
+        _gave_up(c, d["id"], f"decide wait {d['id']} --on {args.on} --after {after}", bool(d.get("resume")))(exc)
+
     while True:
-        chunk = 60.0 if deadline is None else max(0.0, min(60.0, deadline - time.monotonic()))
         q = f"types={','.join(types)}&timeout={chunk}" + (f"&after={after}" if after is not None else "")
-        res = c.call("GET", f"/api/decisions/{args.id}/wait?{q}", timeout=chunk + 30)
+        if after is None:
+            res = c.call("GET", f"/api/decisions/{args.id}/wait?{q}")
+        else:
+            res = _long_poll(c, f"/api/decisions/{args.id}/wait?{q}", chunk, args.reconnect, args.quiet, gave_up)
+        state["decision"] = res["decision"]
         if not res["timed_out"]:
             break
         after = res["cursor"]
+        chunk = 60.0 if deadline is None else max(0.0, min(60.0, deadline - time.monotonic()))
         if deadline is not None and time.monotonic() >= deadline:
             if not args.quiet:
                 print(f"timed out waiting for {args.id}", file=sys.stderr)
@@ -928,6 +997,7 @@ def cmd_feedback_set(args):
 # ---------------------------------------------------------------------------- resumer
 
 RESUMER_SERVICE = "com.decisions.resumer"
+RESUMER_GRACE = 90  # seconds after the server starts in which an unseen resumer may just not have reconnected yet
 SERVER_SERVICE = "com.decisions.server"
 UPDATE_SERVICE = "com.decisions.server-update"
 # A `decide goal wait` that disconnected this recently (seconds) is taken to have heard the result itself.
@@ -1388,7 +1458,8 @@ def cmd_resumer_run(args):
             res = client.call("GET", f"/api/events?after={cursor}&wait=25&types={types}", timeout=60)
         except SystemExit as exc:
             print(f"[resumer] {exc}", flush=True)
-            time.sleep(10)
+            last_beat = 0.0  # say we're here as soon as the server is back: it forgets resumers when it restarts
+            time.sleep(5)
             continue
         for ev in res["events"]:
             age = time.time() - datetime.fromisoformat(ev["ts"].replace("Z", "+00:00")).timestamp()
@@ -1637,16 +1708,25 @@ def cmd_resumer_uninstall(args):
 def cmd_resumer_status(args):
     me = machine_name()
     st = Client().call("GET", f"/api/resumer?machine={urllib.parse.quote(me)}")
+    # The server only remembers heartbeats since it started; a running resumer's next one comes within a minute
+    # (sooner when it notices the server is back). Until then, it's unknown, not down.
+    reconnecting = not st["online"] and not st["last_seen"] and st["server_uptime"] < RESUMER_GRACE
     if st["online"]:
         print(f"online on this machine ({me}): pid {st['pid']}, last seen {st['last_seen']}")
+    elif reconnecting:
+        print(f"not reconnected yet on this machine ({me}): the server restarted {st['server_uptime']}s ago, and a "
+              f"running resumer checks in within a minute of that. Run this again in "
+              f"{RESUMER_GRACE - st['server_uptime']}s; until then, it isn't known to be down.")
+    elif st["last_seen"]:
+        print(f"OFFLINE on this machine ({me}): last seen {st['last_seen']} ({_until(st['last_seen'])})")
     else:
-        print(f"OFFLINE on this machine ({me}) (last seen: {st['last_seen'] or 'never since server start'})")
+        print(f"OFFLINE on this machine ({me}): not seen since the server started {_until(st['server_started'])}")
     for r in st["resumers"]:
         if r["machine"] != me:
             print(f"  other machine {r['machine']}: {'online' if r['online'] else 'offline'}, last seen {r['last_seen']}")
     path = _service_path(RESUMER_SERVICE)
     print(f"service: {'installed' if os.path.exists(path) else 'not installed'} ({path})")
-    sys.exit(0 if st["online"] else 1)
+    sys.exit(0 if st["online"] else 2 if reconnecting else 1)
 
 
 def cmd_server_install(args):
@@ -2072,6 +2152,8 @@ def _main(argv):
                    help="comma-separated event types to wake on")
     r.add_argument("--after", type=int, help="only events after this sequence number (default: from now)")
     r.add_argument("--timeout", type=float, default=0, help="seconds (default: no limit)")
+    r.add_argument("--reconnect", type=float, default=600, metavar="SECONDS",
+                   help="keep reconnecting this long when the server restarts or can't be reached (default 600)")
     r.set_defaults(fn=cmd_goal_wait)
 
     s = sub.add_parser("map", help="goals and decisions as a graph: what serves what")
@@ -2095,6 +2177,8 @@ def _main(argv):
                    help="comma-separated event types to wake on, e.g. add attributes.requested,options.suggested")
     s.add_argument("--after", type=int, help="only events after this cursor (from a previous wait)")
     s.add_argument("--timeout", type=float, default=0, help="seconds; 0 = wait forever")
+    s.add_argument("--reconnect", type=float, default=600, metavar="SECONDS",
+                   help="keep reconnecting this long when the server restarts or can't be reached (default 600)")
     s.add_argument("--json", action="store_true")
     s.add_argument("--ack", action="store_true", help="ack the decision's pending webhook deliveries")
     s.add_argument("--quiet", "-q", action="store_true")

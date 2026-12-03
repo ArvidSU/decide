@@ -766,8 +766,10 @@ class Store:
         self.conn.execute("PRAGMA foreign_keys=ON")
         if self.schema_was is None:
             self.conn.execute("INSERT INTO spaces (name, created_at) VALUES (?, ?)", (FIRST_SPACE, now_iso()))
-        # Last heartbeat per machine from resumer daemons (`decide resumer run`). In memory only.
+        # Last heartbeat per machine from resumer daemons (`decide resumer run`). In memory only, so they're
+        # all unseen for a moment after the server starts, until each one's next heartbeat.
         self.resumers: dict[str, dict] = {}
+        self.started = time.time()
         # Who is long-polling which decision right now: (decision, actor, types) -> info. In memory only.
         self.waiters: dict[tuple, dict] = {}
 
@@ -2293,7 +2295,9 @@ class Store:
         else:
             main = next((r for r in everyone if r["online"]), everyone[0] if everyone else
                         {"online": False, "last_seen": None})
-        return main | {"resumers": everyone}
+        started = datetime.fromtimestamp(self.started, timezone.utc).isoformat(timespec="seconds")
+        return main | {"resumers": everyone, "server_started": started.replace("+00:00", "Z"),
+                       "server_uptime": round(time.time() - self.started)}
 
     def forget_resumer(self, machine: str, scope: Scope = ALL) -> dict:
         """Drop a machine from the resumers seen. One that's still running is back at its next heartbeat."""

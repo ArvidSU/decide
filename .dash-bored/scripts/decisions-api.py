@@ -67,8 +67,11 @@ def server():
 def resumer():
     r = get("/resumer")
     everyone = r.get("resumers") or ([r] if r.get("last_seen") else [])
+    if not everyone and r.get("server_uptime", 999) < 90:
+        out({"state": "unknown", "detail": "The server restarted %ss ago; resumers haven't checked in again yet." % r["server_uptime"]})
+        return
     if not everyone:
-        out({"state": "warning", "detail": "No resumer has ever checked in. Resolved decisions won't resume sessions automatically."})
+        out({"state": "warning", "detail": "No resumer has checked in since the server started. Resolved decisions won't resume sessions automatically."})
         return
     online = [x for x in everyone if x.get("online")]
     parts = ["%s %s (seen %s)" % (x.get("machine") or x.get("name"), "online" if x.get("online") else "offline",
