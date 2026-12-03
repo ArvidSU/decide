@@ -418,8 +418,25 @@ def _resume_target(args) -> dict | None:
         else agents.detect_session()
     if not detected or args.no_resume:
         return None
-    return {"session_id": detected[1], "cwd": _resume_cwd(getattr(args, "cwd", None)), "agent": detected[0],
-            "machine": machine_name()}
+    target = {"session_id": detected[1], "cwd": _resume_cwd(getattr(args, "cwd", None)), "agent": detected[0],
+              "machine": machine_name()}
+    return target | ({"add_dirs": dirs} if (dirs := _add_dirs(getattr(args, "add_dir", None))) else {})
+
+
+def _keep_dirs(target: dict, old: dict | None) -> dict:
+    """The same session recorded again without --add-dir keeps the directories it was given before."""
+    if old and "add_dirs" not in target and old.get("add_dirs") and old.get("session_id") == target["session_id"]:
+        return target | {"add_dirs": old["add_dirs"]}
+    return target
+
+
+def _add_dirs(raw: list[str] | None) -> list[str]:
+    """--add-dir: directories besides cwd that the resumed session may reach."""
+    dirs = [os.path.abspath(d) for d in raw or []]
+    for d in dirs:
+        if not os.path.isdir(d):
+            sys.exit(f"error: --add-dir {d} is not a directory on this machine")
+    return dirs
 
 
 def _resume_cwd(raw: str | None) -> str:
@@ -455,16 +472,22 @@ def cmd_edit(args):
         body["resume"] = None
     elif args.session:
         body["resume"] = _resume_target(args)
-    elif args.cwd:
-        # Only the directory changes: the session that asked is still the one to resume, on its own machine.
+    elif args.cwd or args.add_dir or args.no_add_dirs:
+        # Only the directories change: the session that asked is still the one to resume, on its own machine.
         target = c.call("GET", path).get("resume") or _resume_target(args)
         if not target:
             sys.exit(f"error: {args.id} has no session to resume; name one with --session (and --agent)")
         if target["machine"] != machine_name():
             sys.exit(f"error: {args.id} resumes a session on {target['machine']}; run this there")
-        body["resume"] = target | {"cwd": _resume_cwd(args.cwd)}
+        if args.cwd:
+            target = target | {"cwd": _resume_cwd(args.cwd)}
+        if args.add_dir or args.no_add_dirs:
+            target = {k: v for k, v in target.items() if k != "add_dirs"} | (
+                {"add_dirs": _add_dirs(args.add_dir)} if args.add_dir else {})
+        body["resume"] = target
     if not body:
-        sys.exit("error: nothing to change; give --title, --context, --due, --cwd, --session or --no-resume")
+        sys.exit("error: nothing to change; give --title, --context, --due, --cwd, --add-dir, --no-add-dirs, --session "
+                 "or --no-resume")
     print(_summary(c.call("PATCH", path, body)))
 
 
@@ -643,7 +666,7 @@ def cmd_goal_proof(args):
             "timeout": args.timeout or old.get("timeout"), "visuals": shown, "judged": judged}
     # Inside an agent session: that session hears that the proof was agreed to, and how it went, through the resumer.
     if target := _resume_target(args):
-        body["resume"] = target
+        body["resume"] = _keep_dirs(target, old.get("resume"))
     g = c.call("PUT", f"/api/goals/{args.id}/proof", {k: v for k, v in body.items() if v is not None}, timeout=180)
     if args.json:
         return _print(g)
@@ -655,9 +678,11 @@ def cmd_goal_ready(args):
     if args.visual and not args.no:
         body["visuals"] = _read_visuals(args.visual, os.getcwd())
     # The session that claims the work done is the one to wake with the result.
+    c = Client()
     if not args.no and (target := _resume_target(args)):
-        body["resume"] = target
-    g = Client().call("POST", f"/api/goals/{args.id}/proof/ready", body, timeout=180)
+        old = None if "add_dirs" in target else (c.call("GET", f"/api/goals/{args.id}")["proof"] or {}).get("resume")
+        body["resume"] = _keep_dirs(target, old)
+    g = c.call("POST", f"/api/goals/{args.id}/proof/ready", body, timeout=180)
     print(f"{g['id']}  {_proof_line(g['proof'])}\n  {g['url']}")
 
 
@@ -1243,7 +1268,7 @@ def _resume_one(client: Client, w: dict, command: str | None, log_dir: str):
     log = os.path.join(log_dir, f"{w['id']}-{seq}.log")
     env = os.environ | w["env"] | {
         "RESUME_SESSION_ID": w["resume"]["session_id"], "RESUME_CWD": cwd, "RESUME_AGENT": agent,
-        "RESUME_PROMPT": w["prompt"]}
+        "RESUME_PROMPT": w["prompt"], "RESUME_ADD_DIRS": os.pathsep.join(w.get("dirs", []))}
     with open(log, "w") as fh:
         proc = subprocess.Popen(command, shell=True, cwd=cwd, env=env, stdout=fh, stderr=subprocess.STDOUT,
                                 stdin=subprocess.DEVNULL)
@@ -1255,6 +1280,28 @@ def _resume_one(client: Client, w: dict, command: str | None, log_dir: str):
         tail = fh.read()[-1500:]
     report("finished" if code == 0 else "failed", exit_code=code, log=log, output_tail=tail)
     print(f"[resumer] {w['id']}: exited {code}", flush=True)
+
+
+def _resume_dirs(resume: dict) -> list[str]:
+    """The directories besides its cwd that a resumed session may reach: the ones recorded with --add-dir, and the
+    other git worktrees of the cwd's repository, since agents work in worktrees next to the main checkout. Only
+    those that exist on this machine."""
+    cwd = resume.get("cwd") or ""
+    dirs = list(resume.get("add_dirs") or [])
+    try:
+        out = subprocess.run(["git", "-C", cwd, "worktree", "list", "--porcelain"], capture_output=True, text=True,
+                             timeout=10).stdout if cwd else ""
+    except (OSError, subprocess.SubprocessError):
+        out = ""
+    dirs += [line[len("worktree "):] for line in out.splitlines() if line.startswith("worktree ")]
+    here = os.path.realpath(cwd) if cwd else None
+    seen, keep = {here}, []
+    for d in dirs:
+        real = os.path.realpath(d)
+        if real not in seen and os.path.isdir(real):
+            seen.add(real)
+            keep.append(d)
+    return keep[:20]
 
 
 def _prove_one(client: Client, g: dict, seq: int, log_dir: str):
@@ -1578,8 +1625,9 @@ def cmd_resumer_run(args):
                                 {"status": "skipped", "trigger_seq": ev["seq"], "reason": skip})
                     print(f"[resumer] {wake['id']}: not resuming, {skip}", flush=True)
                 else:
-                    command = args.command or agents.resume_command(wake["resume"]["agent"], overrides)
-                    start(_resume_one, client, wake, command, log_dir)
+                    dirs = _resume_dirs(wake["resume"])
+                    command = args.command or agents.resume_command(wake["resume"]["agent"], overrides, dirs)
+                    start(_resume_one, client, wake | {"dirs": dirs}, command, log_dir)
             cursor = ev["seq"]
             _save_cursor(cursor_file, cursor, log)
         if not res["events"] and res["cursor"] > cursor:
@@ -1997,6 +2045,9 @@ def _resume_flags(parser, when: str):
     parser.add_argument("--session", help=f"agent session to resume {when} (default: detected, or DECISIONS_SESSION_ID)")
     parser.add_argument("--agent", help=f"which agent --session belongs to ({', '.join(agents.AGENTS)}, or any name "
                                         "the resumer has an --agent-command for)")
+    parser.add_argument("--add-dir", action="append", metavar="DIR",
+                        help="a directory besides the cwd that the resumed session may reach (repeatable). The cwd's "
+                             "git worktrees are added by themselves")
 
 
 class _Parser(argparse.ArgumentParser):
@@ -2138,6 +2189,10 @@ def _main(argv):
     s.add_argument("--context")
     s.add_argument("--due", help="new deadline: 36h, 2d, 1w from now, or an ISO timestamp")
     s.add_argument("--cwd", metavar="DIR", help="directory to resume the session in")
+    s.add_argument("--add-dir", action="append", metavar="DIR",
+                   help="directories besides the cwd that the resumed session may reach (repeatable): replaces the "
+                        "ones recorded. The cwd's git worktrees are added by themselves")
+    s.add_argument("--no-add-dirs", action="store_true", help="forget the directories recorded with --add-dir")
     s.add_argument("--no-resume", action="store_true", help="resume no session when it's decided")
     s.add_argument("--session", help="agent session to resume when decided, instead of the one recorded")
     s.add_argument("--agent", help=f"which agent --session belongs to ({', '.join(agents.AGENTS)}, or any name "

@@ -747,7 +747,13 @@ def _resume(value) -> dict | None:
     for k in ("cwd", "prompt"):
         if k in value and not isinstance(value[k], str):
             raise ApiError(400, f"resume.{k} must be a string")
-    return {k: value[k] for k in ("session_id", "cwd", "agent", "prompt", "machine") if k in value}
+    dirs = value.get("add_dirs")
+    if dirs is not None and (not isinstance(dirs, list) or len(dirs) > 20
+                             or not all(isinstance(d, str) and d.strip() for d in dirs)):
+        raise ApiError(400, "resume.add_dirs must be a list of up to 20 directories")
+    # add_dirs: directories besides cwd that the resumed session may reach (e.g. a git worktree of the project).
+    out = {k: value[k] for k in ("session_id", "cwd", "agent", "prompt", "machine") if k in value}
+    return out | ({"add_dirs": list(dict.fromkeys(dirs))} if dirs else {})
 
 
 class Store:

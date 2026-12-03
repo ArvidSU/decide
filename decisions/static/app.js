@@ -1472,6 +1472,7 @@ function resumeHtml(d) {
         <dt>Agent</dt><dd>${agent}</dd>
         <dt>Session</dt><dd><code>${esc(r.session_id)}</code></dd>
         ${r.cwd ? `<dt>Directory</dt><dd><code>${esc(r.cwd.replace(/^\/(Users|home)\/[^/]+/, "~"))}</code></dd>` : ""}
+        ${r.add_dirs?.length ? `<dt>Also reaches</dt><dd>${r.add_dirs.map((x) => `<code>${esc(x.replace(/^\/(Users|home)\/[^/]+/, "~"))}</code>`).join(", ")}, and the directory's git worktrees</dd>` : ""}
         <dt>Resumer</dt><dd>${r.machine ? esc(r.machine) + " · " : ""}${online}</dd></dl>
         ${st?.detail?.output_tail ? `<pre class="small">${esc(st.detail.output_tail)}</pre>` : ""}</details></div>
     ${actions ? `<div class="callout-actions">${actions}</div>` : ""}

@@ -639,6 +639,72 @@ class DecisionsTest(unittest.TestCase):
         env = _service_env(path=f"{shells}/123_456/bin:{shells}/999_1/bin:/usr/bin")
         self.assertEqual(env["PATH"].split(":")[:2], [os.path.join(alias, "bin"), "/usr/bin"])
 
+    def test_a_resumed_session_reaches_its_worktrees_and_added_directories(self):
+        from decisions import agents
+        from decisions.cli import _resume_dirs
+        proj, tree, notes = (os.path.join(os.path.realpath(self.tmp), n) for n in ("proj", "proj-wt", "notes"))
+        os.makedirs(proj)
+        os.makedirs(notes)
+        git = lambda *a: subprocess.run(["git", "-C", proj, *a], check=True, capture_output=True)
+        git("init", "-q")
+        git("-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q", "--allow-empty", "-m", "first")
+        git("worktree", "add", "-q", tree)
+        state, out = os.path.join(self.tmp, "state"), os.path.join(self.tmp, "dirs.txt")
+        env = {k: v for k, v in os.environ.items() if k not in ("CODEX_THREAD_ID", "DECISIONS_SESSION_ID")}
+        env |= {"DECISIONS_URL": self.base, "PYTHONPATH": ROOT, "DECISIONS_STATE_DIR": state,
+                "CLAUDE_CODE_SESSION_ID": "sess-w"}
+        run = lambda *a: subprocess.run([sys.executable, "-m", "decisions", *a], env=env, cwd=proj,
+                                        capture_output=True, text=True)
+        p = run("create", "--title", "Which?", "-o", "A", "-o", "B", "-q", "--add-dir", "../notes")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        did = p.stdout.strip()
+        d = self.call("GET", f"/api/decisions/{did}")
+        self.assertEqual(d["resume"]["add_dirs"], [notes])
+        self.assertIn(f"--add-dir {notes}", d["resume_command"])  # the GUI's "Copy resume command"
+        # The resumer adds the project's other worktrees to what was recorded, and leaves out the cwd itself.
+        real = os.path.realpath
+        self.assertEqual([real(x) for x in _resume_dirs(d["resume"])], [real(notes), real(tree)])
+        cmd = agents.resume_command("claude-code", None, [notes, "/a b"])
+        self.assertTrue(cmd.endswith(f"--allowedTools \"Bash(decide:*)\" --add-dir {notes} --add-dir '/a b'"), cmd)
+        codex = agents.resume_command("codex", None, ["/x"])
+        self.assertIn("""-c 'sandbox_workspace_write.writable_roots=["/x"]' "$RESUME_SESSION_ID\"""", codex)
+        self.assertNotIn("{dirs}", agents.resume_command("claude-code"))
+        # A custom command gets them in $RESUME_ADD_DIRS.
+        resumer = subprocess.Popen([sys.executable, "-m", "decisions", "resumer", "run", "--command",
+                                    f'echo "$RESUME_ADD_DIRS" > {out}'], env=env, stdout=subprocess.PIPE,
+                                   stderr=subprocess.STDOUT, text=True)
+        try:
+            resumer.stdout.readline()
+            time.sleep(0.3)
+            self.call("POST", f"/api/decisions/{did}/resolve", {"selected": ["1"]}, actor="me")
+            for _ in range(100):
+                if self.call("GET", f"/api/decisions/{did}")["resume_state"]["status"] == "finished":
+                    break
+                time.sleep(0.1)
+            with open(out) as fh:
+                self.assertEqual([real(x) for x in fh.read().strip().split(os.pathsep)], [real(notes), real(tree)])
+        finally:
+            resumer.terminate()
+            resumer.wait(10)
+        # decide edit replaces or forgets them; a bad list is refused.
+        other = run("create", "--title", "Next?", "-o", "A", "-q").stdout.strip()
+        self.assertNotIn("add_dirs", self.call("GET", f"/api/decisions/{other}")["resume"])
+        self.assertEqual(run("edit", other, "--add-dir", tree).returncode, 0)
+        self.assertEqual(self.call("GET", f"/api/decisions/{other}")["resume"]["add_dirs"], [tree])
+        self.assertEqual(run("edit", other, "--no-add-dirs").returncode, 0)
+        self.assertNotIn("add_dirs", self.call("GET", f"/api/decisions/{other}")["resume"])
+        self.call("PATCH", f"/api/decisions/{other}", {"resume": {"session_id": "s", "agent": "claude-code",
+                                                                   "machine": "m", "add_dirs": "/x"}}, expect=400)
+        # A goal's proof: flagging it ready from the same session keeps the directories given with the proof.
+        gid = self.call("POST", "/api/goals", {"title": "Ship it"}, expect=201)["id"]
+        p = run("goal", "proof", gid, "--command", "true", "--success", "it ships", "--add-dir", notes)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        proof = self.call("GET", f"/api/goals/{gid}")["proof"]
+        self.call("POST", f"/api/goals/{gid}/proof/agree", {"hash": proof["hash"]}, actor="me", expect=200)
+        p = run("goal", "ready", gid, "--note", "done")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(self.call("GET", f"/api/goals/{gid}")["proof"]["resume"]["add_dirs"], [notes])
+
     def test_resume_targets_for_any_agent(self):
         state = os.path.join(self.tmp, "state")
         out = os.path.join(self.tmp, "resumed.txt")
