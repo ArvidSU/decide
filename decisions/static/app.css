@@ -396,6 +396,8 @@ table.opts { width: 100%; border-collapse: collapse; font-size: 14px; }
 .opts th.num { text-align: right; }
 /* Long attribute names wrap in their header, so they never squeeze the option's own column. */
 .opts th.label, .opts td.label { min-width: 220px; width: 40%; }
+/* With no attribute columns the option takes the whole row, next to the pick column. */
+.opts.bare th.label, .opts.bare td.label { width: auto; }
 .opts th.label { white-space: nowrap; }
 .opts th .sortb { display: inline-flex; align-items: center; text-align: left; gap: 4px; border: 0; background: none; padding: 4px 6px; margin: 0 -6px; border-radius: 6px; color: inherit; font: inherit; cursor: pointer; }
 .opts th .sortb:hover { background: var(--hover); color: var(--text); }

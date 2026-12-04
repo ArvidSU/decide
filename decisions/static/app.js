@@ -1291,7 +1291,7 @@ function closedOptionsHtml(d) {
         ${metas.length ? `<dl>${metas.map((m) => `<dt>${esc(m.label)}</dt><dd class="${o.attributes[m.key] == null ? "missing" : ""}">${cellHtml(o.attributes[m.key], m, o.attribute_meta[m.key])}</dd>`).join("")}</dl>` : ""}</div>
     </div>`).join("")}</div>`;
   return `${head}
-    <div class="table-wrap"><table class="opts readonly">
+    <div class="table-wrap"><table class="opts readonly${metas.length ? "" : " bare"}">
       <thead><tr><th class="check"><span class="sr-only">Picked</span></th><th class="label">Option</th>${metas.map((m) => `<th class="${m.type === "number" ? "num" : ""}" title="${esc(m.def.description || "")}">${esc(m.label)}</th>`).join("")}</tr></thead>
       <tbody>${opts.map((o) => `
         <tr class="${chosen.has(o.id) ? "selected" : ""} ${o.excluded ? "excluded" : ""}">
@@ -1557,7 +1557,7 @@ const bestTag = (m) => `<span class="best-tag">${m.better === "lower" ? "lowest"
 function tableHtml({ metas, visible, best }, single) {
   if (!visible.length) return S.d.options.length ? `<div class="panel muted" style="margin-top:12px">No options match the filters. <button class="btn small ghost" data-action="clear-all-filters">Reset filters</button></div>` : "";
   const cols = metas.filter((m) => m.type !== "image");
-  return `<div class="table-wrap"><table class="opts">
+  return `<div class="table-wrap"><table class="opts${cols.length ? "" : " bare"}">
     <thead><tr><th class="check"><span class="sr-only">Select</span></th><th class="label" aria-sort="${sortState("__label")}">${sortHead("__label", "Option")}</th>
       ${cols.map((m) => `<th class="${m.type === "number" ? "num" : ""}" aria-sort="${sortState(m.key)}" title="${esc([m.def.description, m.requested && "Requested from the agent"].filter(Boolean).join(" · "))}">${sortHead(m.key, esc(m.label),
         (m.requested ? ` <span class="req" aria-label="requested"></span>` : "") + (m.better ? ` <span class="better">${m.better} better</span>` : ""))}</th>`).join("")}
