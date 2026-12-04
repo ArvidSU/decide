@@ -8,8 +8,10 @@ DECISIONS_SESSION_ID (or pass --agent/--session), and give the resumer a command
 """
 from __future__ import annotations
 
+import glob
 import json
 import os
+import re
 import shlex
 from dataclasses import dataclass
 
@@ -24,21 +26,22 @@ class Agent:
     manual_command: str     # what a person pastes into a terminal; {session} is shell-quoted
     skills_dir: str
     dirs_option: str = ""   # how to give a session directories besides its cwd, in place of {dirs} in the commands
+    permissions: str = ""   # what a resumed session may do when the session's own permissions aren't known ({mode})
+    mode_option: str = ""   # how to give a session its permissions, in place of {mode} in the commands
 
 
 AGENTS = {a.name: a for a in [
     Agent("claude-code", "claude", "CLAUDE_CODE_SESSION_ID",
-          'claude --resume "$RESUME_SESSION_ID" -p "$RESUME_PROMPT" '
-          '--permission-mode acceptEdits --allowedTools "Bash(decide:*)"{dirs}',
+          'claude --resume "$RESUME_SESSION_ID" -p "$RESUME_PROMPT"{mode} --allowedTools "Bash(decide:*)"{dirs}',
           'claude --resume "$RESUME_SESSION_ID" --fork-session -p "$RESUME_PROMPT" --allowedTools "Bash(decide:*)"',
-          "claude --resume {session}{dirs}", "~/.claude/skills", "claude"),
-    # Workspace-write sandbox, plus network so `decide` can reach the server.
+          "claude --resume {session}{mode}{dirs}", "~/.claude/skills", "claude", "acceptEdits", "claude"),
+    # The session's sandbox (workspace-write if unknown), plus network so `decide` can reach the server.
     Agent("codex", "codex", "CODEX_THREAD_ID",
-          'codex exec resume -c sandbox_mode=workspace-write -c sandbox_workspace_write.network_access=true{dirs} '
+          'codex exec resume{mode} -c sandbox_workspace_write.network_access=true{dirs} '
           '"$RESUME_SESSION_ID" "$RESUME_PROMPT"',
           'codex exec fork -c sandbox_mode=workspace-write -c sandbox_workspace_write.network_access=true '
           '"$RESUME_SESSION_ID" "$RESUME_PROMPT"',
-          "codex resume{dirs} {session}", "~/.agents/skills", "codex"),
+          "codex resume{mode}{dirs} {session}", "~/.agents/skills", "codex", "workspace-write", "codex"),
 ]}
 
 # The cross-agent skills location, for agents not listed above.
@@ -70,12 +73,71 @@ def dir_args(agent: Agent, dirs: list[str]) -> str:
     return ""
 
 
-def resume_command(agent: str, overrides: dict[str, str] | None = None, dirs: list[str] | None = None) -> str | None:
-    """The headless resume command. An --agent-command override gets the directories in $RESUME_ADD_DIRS instead."""
+PERMISSIONS = re.compile(r"[A-Za-z][\w-]{0,39}")  # a permission mode or sandbox mode, safe in a shell command
+
+
+def mode_args(agent: Agent, mode: str | None) -> str:
+    """The options that give a session of `agent` the permissions `mode` (its default if None), with a leading space."""
+    mode = mode or agent.permissions
+    if not mode or not PERMISSIONS.fullmatch(mode):
+        return ""
+    if agent.mode_option == "claude":
+        return f" --permission-mode {mode}"
+    if agent.mode_option == "codex":
+        return f" -c sandbox_mode={mode}"
+    return ""
+
+
+def detect_permissions(agent: str, session_id: str) -> str | None:
+    """What the session may do right now, as the agent records it in the session's transcript: Claude Code's
+    permission mode (default, acceptEdits, auto, plan, bypassPermissions, …), Codex's sandbox mode (read-only,
+    workspace-write, danger-full-access). None if the transcript isn't on this machine or doesn't say."""
+    if not session_id or "/" in session_id or session_id.startswith("."):
+        return None
+    if agent == "claude-code":
+        home = os.environ.get("CLAUDE_CONFIG_DIR") or os.path.expanduser("~/.claude")
+        files = glob.glob(os.path.join(glob.escape(home), "projects", "*", glob.escape(session_id) + ".jsonl"))
+        found = _last(files, re.compile(rb'"permissionMode"\s*:\s*"([^"]+)"'))
+    elif agent == "codex":
+        home = os.environ.get("CODEX_HOME") or os.path.expanduser("~/.codex")
+        files = glob.glob(os.path.join(glob.escape(home), "sessions", "*", "*", "*", f"*{glob.escape(session_id)}.jsonl"))
+        # Older Codex writes the sandbox policy; newer a permission profile (":workspace", …).
+        found = _last(files, re.compile(rb'"(?:sandbox_policy"\s*:\s*\{\s*"type"|active_permission_profile"\s*:\s*'
+                                        rb'\{\s*"id")\s*:\s*"([^"]+)"'))
+        found = {":workspace": "workspace-write"}.get(found, found and found.lstrip(":"))
+        found = found if found in ("read-only", "workspace-write", "danger-full-access") else None
+    else:
+        return None
+    return found if found and PERMISSIONS.fullmatch(found) else None
+
+
+def _last(files: list[str], pattern: re.Pattern) -> str | None:
+    """The last match of `pattern`'s group in the newest of `files`: from the end of the file, where the session's
+    latest turns are, and the whole file if it isn't there."""
+    if not files:
+        return None
+    path = max(files, key=os.path.getmtime)
+    try:
+        with open(path, "rb") as fh:
+            size = fh.seek(0, os.SEEK_END)
+            for start in ((max(0, size - (4 << 20)), 0) if size > 4 << 20 else (0,)):
+                fh.seek(start)
+                if found := pattern.findall(fh.read()):
+                    return found[-1].decode("utf-8", "replace")
+    except OSError:
+        pass
+    return None
+
+
+def resume_command(agent: str, overrides: dict[str, str] | None = None, dirs: list[str] | None = None,
+                   permissions: str | None = None) -> str | None:
+    """The headless resume command, with the session's own permissions. An --agent-command override gets the
+    directories in $RESUME_ADD_DIRS and the permissions in $RESUME_PERMISSIONS instead."""
     if overrides and agent in overrides:
         return overrides[agent]
     a = AGENTS.get(agent)
-    return a.resume_command.replace("{dirs}", dir_args(a, dirs or [])) if a else None
+    return a.resume_command.replace("{dirs}", dir_args(a, dirs or [])).replace("{mode}", mode_args(a, permissions)) \
+        if a else None
 
 
 def feedback_command(agent: str, overrides: dict[str, str] | None = None) -> str | None:
@@ -92,5 +154,6 @@ def manual_command(resume: dict | None) -> str | None:
     if not a:
         return None
     cmd = a.manual_command.format(session=shlex.quote(resume["session_id"]),
+                                  mode=mode_args(a, resume.get("permissions")) if resume.get("permissions") else "",
                                   dirs=dir_args(a, resume.get("add_dirs", [])))
     return f"cd {shlex.quote(resume['cwd'])} && {cmd}" if resume.get("cwd") else cmd

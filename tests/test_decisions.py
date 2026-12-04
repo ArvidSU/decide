@@ -21,6 +21,9 @@ os.environ["DECISIONS_CLIENT_CONFIG"] = os.path.join(tempfile.gettempdir(), "dec
 os.environ.pop("DECISIONS_TOKEN", None)
 # Nor let `decide` commands that fail in tests be noted as this machine's sessions' (see cli._record_bump).
 os.environ["DECISIONS_STATE_DIR"] = tempfile.mkdtemp()
+# Nor the transcripts of this machine's agent sessions, which `decide` reads a session's permissions from.
+os.environ["CLAUDE_CONFIG_DIR"] = tempfile.mkdtemp()
+os.environ["CODEX_HOME"] = tempfile.mkdtemp()
 
 from decisions.config import Config  # noqa: E402
 from decisions.server import make_server  # noqa: E402
@@ -704,6 +707,45 @@ class DecisionsTest(unittest.TestCase):
         p = run("goal", "ready", gid, "--note", "done")
         self.assertEqual(p.returncode, 0, p.stderr)
         self.assertEqual(self.call("GET", f"/api/goals/{gid}")["proof"]["resume"]["add_dirs"], [notes])
+
+    def test_a_resumed_session_has_the_permissions_it_had(self):
+        from decisions import agents
+        claude, codex = os.path.join(self.tmp, "claude"), os.path.join(self.tmp, "codex")
+        os.makedirs(os.path.join(claude, "projects", "-proj"))
+        with open(os.path.join(claude, "projects", "-proj", "sess-p.jsonl"), "w") as fh:
+            fh.write('{"type":"user","permissionMode":"default"}\n{"type":"assistant"}\n'
+                     '{"type":"user","permissionMode":"bypassPermissions"}\n{"type":"assistant"}\n')
+        os.makedirs(os.path.join(codex, "sessions", "2026", "12", "01"))
+        with open(os.path.join(codex, "sessions", "2026", "12", "01", "rollout-2026-12-01T08-00-00-thr-p.jsonl"),
+                  "w") as fh:
+            fh.write('{"type":"turn_context","payload":{"sandbox_policy":{"type":"danger-full-access"}}}\n')
+        env = {k: v for k, v in os.environ.items()
+               if k not in ("CLAUDE_CODE_SESSION_ID", "CODEX_THREAD_ID", "DECISIONS_SESSION_ID", "DECISIONS_AGENT")}
+        env |= {"DECISIONS_URL": self.base, "PYTHONPATH": ROOT, "DECISIONS_STATE_DIR": os.path.join(self.tmp, "s"),
+                "CLAUDE_CONFIG_DIR": claude, "CODEX_HOME": codex}
+        decide = lambda extra, *a: subprocess.run([sys.executable, "-m", "decisions", *a], env=env | extra,
+                                                  cwd=self.tmp, capture_output=True, text=True).stdout.strip()
+        get = lambda i: self.call("GET", f"/api/decisions/{i}")
+        # Claude Code: the latest permission mode in the session's transcript.
+        d = get(decide({"CLAUDE_CODE_SESSION_ID": "sess-p"}, "create", "--title", "P", "-o", "A", "-q"))
+        self.assertEqual(d["resume"]["permissions"], "bypassPermissions")
+        self.assertIn("claude --resume sess-p --permission-mode bypassPermissions", d["resume_command"])
+        cmd = agents.resume_command("claude-code", None, None, d["resume"]["permissions"])
+        self.assertIn('-p "$RESUME_PROMPT" --permission-mode bypassPermissions --allowedTools', cmd)
+        # Codex: the session's sandbox.
+        d = get(decide({"CODEX_THREAD_ID": "thr-p"}, "create", "--title", "P", "-o", "A", "-q"))
+        self.assertEqual(d["resume"]["permissions"], "danger-full-access")
+        self.assertIn("-c sandbox_mode=danger-full-access", agents.resume_command("codex", None, None, "danger-full-access"))
+        # A session whose transcript isn't here gets what it used to: acceptEdits / workspace-write.
+        d = get(decide({"CLAUDE_CODE_SESSION_ID": "elsewhere"}, "create", "--title", "P", "-o", "A", "-q"))
+        self.assertNotIn("permissions", d["resume"])
+        self.assertNotIn("--permission-mode", d["resume_command"])
+        self.assertIn("--permission-mode acceptEdits", agents.resume_command("claude-code"))
+        self.assertIn("-c sandbox_mode=workspace-write", agents.resume_command("codex"))
+        # A custom command gets them in $RESUME_PERMISSIONS; anything that isn't a mode is refused.
+        self.assertIsNone(agents.detect_permissions("claude-code", "../sess-p"))
+        self.call("PATCH", f"/api/decisions/{d['id']}", {"resume": d["resume"] | {"permissions": "x; rm -rf ~"}},
+                  expect=400)
 
     def test_resume_targets_for_any_agent(self):
         state = os.path.join(self.tmp, "state")

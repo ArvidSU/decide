@@ -22,7 +22,7 @@ from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 
-from .agents import manual_command
+from .agents import PERMISSIONS, manual_command
 from .config import Config
 
 SCHEMA = """
@@ -751,8 +751,12 @@ def _resume(value) -> dict | None:
     if dirs is not None and (not isinstance(dirs, list) or len(dirs) > 20
                              or not all(isinstance(d, str) and d.strip() for d in dirs)):
         raise ApiError(400, "resume.add_dirs must be a list of up to 20 directories")
+    # permissions: what the session may do (its permission or sandbox mode), so it's resumed with the same.
+    if "permissions" in value and not (isinstance(value["permissions"], str)
+                                       and PERMISSIONS.fullmatch(value["permissions"])):
+        raise ApiError(400, "resume.permissions must be a permission mode, like acceptEdits or workspace-write")
     # add_dirs: directories besides cwd that the resumed session may reach (e.g. a git worktree of the project).
-    out = {k: value[k] for k in ("session_id", "cwd", "agent", "prompt", "machine") if k in value}
+    out = {k: value[k] for k in ("session_id", "cwd", "agent", "prompt", "machine", "permissions") if k in value}
     return out | ({"add_dirs": list(dict.fromkeys(dirs))} if dirs else {})
 
 

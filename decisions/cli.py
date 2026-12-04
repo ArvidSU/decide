@@ -424,6 +424,9 @@ def _resume_target(args) -> dict | None:
         return None
     target = {"session_id": detected[1], "cwd": _resume_cwd(getattr(args, "cwd", None)), "agent": detected[0],
               "machine": machine_name()}
+    # Resumed with the permissions it has now, so a session the user let run freely isn't resumed on a shorter leash.
+    if mode := agents.detect_permissions(detected[0], detected[1]):
+        target["permissions"] = mode
     return target | ({"add_dirs": dirs} if (dirs := _add_dirs(getattr(args, "add_dir", None))) else {})
 
 
@@ -1272,7 +1275,8 @@ def _resume_one(client: Client, w: dict, command: str | None, log_dir: str):
     log = os.path.join(log_dir, f"{w['id']}-{seq}.log")
     env = os.environ | w["env"] | {
         "RESUME_SESSION_ID": w["resume"]["session_id"], "RESUME_CWD": cwd, "RESUME_AGENT": agent,
-        "RESUME_PROMPT": w["prompt"], "RESUME_ADD_DIRS": os.pathsep.join(w.get("dirs", []))}
+        "RESUME_PROMPT": w["prompt"], "RESUME_ADD_DIRS": os.pathsep.join(w.get("dirs", [])),
+        "RESUME_PERMISSIONS": w["resume"].get("permissions", "")}
     with open(log, "w") as fh:
         proc = subprocess.Popen(command, shell=True, cwd=cwd, env=env, stdout=fh, stderr=subprocess.STDOUT,
                                 stdin=subprocess.DEVNULL)
@@ -1630,7 +1634,8 @@ def cmd_resumer_run(args):
                     print(f"[resumer] {wake['id']}: not resuming, {skip}", flush=True)
                 else:
                     dirs = _resume_dirs(wake["resume"])
-                    command = args.command or agents.resume_command(wake["resume"]["agent"], overrides, dirs)
+                    command = args.command or agents.resume_command(wake["resume"]["agent"], overrides, dirs,
+                                                                      wake["resume"].get("permissions"))
                     start(_resume_one, client, wake | {"dirs": dirs}, command, log_dir)
             cursor = ev["seq"]
             _save_cursor(cursor_file, cursor, log)
