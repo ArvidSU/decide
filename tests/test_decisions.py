@@ -954,6 +954,179 @@ class DecisionsTest(unittest.TestCase):
         self.call("POST", f"/api/decisions/{did}/reopen", {})
         self.assertEqual(settled(), {"status": "armed"})
 
+    # ---------------------------------------------------------------- comments
+
+    def test_a_comment_reaches_the_agent_unless_it_is_kept_quiet(self):
+        resume = {"session_id": "sess-c", "agent": "claude-code", "machine": "mb", "cwd": self.tmp}
+        did = self.create(resume=resume)["id"]
+        everything = Receiver()
+        self.call("POST", "/api/webhooks", {"url": everything.url, "events": ["*"]}, expect=201)
+        start = self.call("GET", "/api/config")["cursor"]
+        state = lambda: self.call("GET", f"/api/decisions/{did}")["resume_state"]
+        self.assertEqual(state(), {"status": "armed"})
+
+        # Sent to the agent (the default): its session is to be woken with it.
+        told = self.call("POST", f"/api/decisions/{did}/comments", {"text": "Less text, please"}, actor="me", expect=201)
+        self.assertEqual(told["type"], "decision.told")
+        st = state()
+        self.assertEqual((st["status"], st["trigger"], st["trigger_seq"]), ("pending", "decision.told", told["seq"]))
+        self.assertEqual([(c["actor"], c["text"]) for c in st["comments"]], [("me", "Less text, please")])
+        self.assertNotIn("also", st)
+
+        # Kept quiet: it's logged and on the page, and nobody is told.
+        quiet = self.call("POST", f"/api/decisions/{did}/comments", {"text": "note to self", "quiet": True},
+                          actor="me", expect=201)
+        self.assertEqual(quiet["type"], "decision.commented")
+        self.assertEqual(state()["trigger_seq"], told["seq"])
+        feed = lambda types: [e["type"] for e in self.call("GET", f"/api/events?after={start}&types={types}")["events"]]
+        self.assertEqual(feed("*"), ["decision.told"])
+        self.assertEqual(feed("decision.*"), ["decision.told"])
+        self.assertEqual(feed("decision.commented"), ["decision.commented"])  # unless asked for by name
+        self.assertIn("decision.commented", [e["type"] for e in self.call("GET", f"/api/decisions/{did}/events")["events"]])
+        self.assertTrue(everything.wait_for(1))
+        time.sleep(0.5)
+        self.assertEqual([json.loads(b)["event"]["type"] for _, b in everything.received], ["decision.told"])
+        # A live wait wakes on a comment for the agent by default, not on a quiet one.
+        cursor = told["seq"]
+        res = self.call("GET", f"/api/decisions/{did}/wait?timeout=0.5&after={cursor}")
+        self.assertTrue(res["timed_out"])
+        again = self.call("POST", f"/api/decisions/{did}/comments", {"text": "And a diagram"}, actor="me", expect=201)
+        res = self.call("GET", f"/api/decisions/{did}/wait?timeout=2&after={cursor}")
+        self.assertEqual((res["event"]["type"], res["event"]["data"]["text"]), ("decision.told", "And a diagram"))
+
+        # Once the session was woken with the first, the next wake-up tells it only what came after.
+        self.call("POST", f"/api/decisions/{did}/resume-events", {"status": "started", "trigger_seq": again["seq"]},
+                  actor="resumer", expect=201)
+        self.call("POST", f"/api/decisions/{did}/resume-events", {"status": "finished", "trigger_seq": again["seq"]},
+                  actor="resumer", expect=201)
+        self.assertNotIn("comments", state())  # what it was woken with is no longer news
+        self.assertEqual(state()["status"], "finished")
+        last = self.call("POST", f"/api/decisions/{did}/comments", {"text": "Bigger font"}, actor="me", expect=201)
+        self.assertEqual([c["text"] for c in state()["comments"]], ["Bigger font"])
+
+        # Decided before the session heard that comment: one wake-up, with the comment and the outcome.
+        self.call("POST", f"/api/decisions/{did}/resolve", {"selected": ["1"]}, actor="me")
+        st = state()
+        self.assertEqual((st["status"], st["trigger"]), ("pending", "decision.resolved"))
+        self.assertEqual([c["text"] for c in st["comments"]], ["Bigger font"])
+        after = self.call("POST", f"/api/decisions/{did}/comments", {"text": "Ship it today"}, actor="me", expect=201)
+        st = state()
+        self.assertEqual((st["trigger"], st["trigger_seq"]), ("decision.told", after["seq"]))
+        self.assertEqual(st["also"]["trigger"], "decision.resolved")
+        self.assertEqual([c["text"] for c in st["comments"]], ["Bigger font", "Ship it today"])
+        # A report on an earlier wake-up doesn't count for this one.
+        self.call("POST", f"/api/decisions/{did}/resume-events", {"status": "finished", "trigger_seq": last["seq"]},
+                  actor="resumer", expect=201)
+        self.assertEqual(state()["status"], "pending")
+        self.assertTrue(self.call("GET", "/api/events/verify")["ok"])
+        self.call("POST", f"/api/decisions/{did}/comments", {"text": " "}, expect=400)
+        self.call("POST", f"/api/decisions/{did}/comments", {"text": "x", "quiet": "yes"}, expect=400)
+
+    def test_resumer_tells_the_agent_your_comment_unless_it_hears_it_live(self):
+        out = os.path.join(self.tmp, "resumed.txt")
+        env = os.environ | {"DECISIONS_URL": self.base, "PYTHONPATH": ROOT, "DECISIONS_MACHINE": "mb",
+                            "DECISIONS_STATE_DIR": os.path.join(self.tmp, "state"), "CLAUDE_CODE_SESSION_ID": "sess-t"}
+        decide = lambda *a: subprocess.run([sys.executable, "-m", "decisions", *a], env=env, cwd=self.tmp,
+                                           capture_output=True, text=True)
+        did = decide("create", "--title", "Which layout?", "-o", "Cards", "-o", "Table", "-q").stdout.strip()
+        state = lambda: self.call("GET", f"/api/decisions/{did}")["resume_state"]
+        def until(*statuses):
+            for _ in range(150):
+                if state()["status"] in statuses:
+                    break
+                time.sleep(0.1)
+            return state()
+        def records():
+            if not os.path.exists(out):
+                return []
+            with open(out) as fh:
+                return fh.read().split("<<END>>\n")[:-1]
+        resumer = subprocess.Popen(
+            [sys.executable, "-m", "decisions", "resumer", "run", "--command",
+             f'echo "$DECISION_EVENT|$RESUME_PROMPT" >> {out}; echo "<<END>>" >> {out}'],
+            env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        try:
+            resumer.stdout.readline()
+            time.sleep(0.3)
+            # Kept quiet: nobody is woken. An agent's own comment is always quiet.
+            self.call("POST", f"/api/decisions/{did}/comments", {"text": "hmm", "quiet": True}, actor="me", expect=201)
+            self.assertEqual(decide("comment", did, "Added a table option").returncode, 0)
+            time.sleep(1)
+            self.assertEqual((records(), state()), ([], {"status": "armed"}))
+            # Sent to the agent: its session is resumed with the comment, told it's still open.
+            self.call("POST", f"/api/decisions/{did}/comments", {"text": "Less text, more pictures"}, actor="me",
+                      expect=201)
+            self.assertEqual(until("finished", "failed")["status"], "finished")
+            self.assertEqual(len(records()), 1)
+            prompt = records()[0]
+            self.assertTrue(prompt.startswith(f'decision.told|[decisions] {did} "Which layout?": the user commented'))
+            for part in ("- me: Less text, more pictures", "still open", "end your turn without waiting",
+                         f"decide comment {did}"):
+                self.assertIn(part, prompt)
+            self.assertNotIn("hmm", prompt)
+            # A session still in `decide wait` hears it there, and the resumer leaves it alone.
+            waiter = subprocess.Popen([sys.executable, "-m", "decisions", "wait", did], env=env,
+                                      stdout=subprocess.PIPE, text=True)
+            for _ in range(50):
+                if self.call("GET", f"/api/decisions/{did}/listeners")["listeners"]:
+                    break
+                time.sleep(0.1)
+            self.call("POST", f"/api/decisions/{did}/comments", {"text": "Bigger font"}, actor="me", expect=201)
+            heard = waiter.communicate(timeout=15)[0].splitlines()
+            self.assertEqual(heard[:2], ["event: decision.told", "me commented, for you: Bigger font"])
+            self.assertEqual(until("skipped")["status"], "skipped")
+            # Its wait long over, the session is woken again; then decided, it hears only the outcome.
+            time.sleep(5.5)
+            self.call("POST", f"/api/decisions/{did}/comments", {"text": "Prefer cards"}, actor="me", expect=201)
+            self.assertEqual(until("finished")["trigger"], "decision.told")
+            self.call("POST", f"/api/decisions/{did}/resolve", {"selected": ["1"], "note": "go"}, actor="me")
+            for _ in range(150):
+                if len(records()) == 3:
+                    break
+                time.sleep(0.1)
+            self.assertIn("- me: Prefer cards", records()[1])
+            self.assertNotIn("Bigger font", records()[1])  # heard live
+            self.assertTrue(records()[2].startswith("decision.resolved|"), records())
+            self.assertNotIn("Prefer cards", records()[2])  # heard already
+        finally:
+            resumer.terminate(); resumer.wait()
+
+    def test_a_comment_on_a_goal_reaches_the_session_that_owns_its_proof(self):
+        gid = self.goal("Ship the beta")["id"]
+        # Nobody owns it yet: the comment is logged, and there's nobody to wake.
+        early = self.call("POST", f"/api/goals/{gid}/comments", {"text": "Keep it small"}, actor="me", expect=201)
+        self.assertEqual(early["type"], "goal.told")
+        quiet = self.call("POST", f"/api/goals/{gid}/comments", {"text": "for me", "quiet": True}, actor="me", expect=201)
+        self.assertEqual(quiet["type"], "goal.commented")
+        types = [e["type"] for e in self.call("GET", f"/api/goals/{gid}/events")["events"]]
+        self.assertEqual(types[-2:], ["goal.told", "goal.commented"])
+        self.assertEqual([e["type"] for e in self.call("GET", f"/api/events?goal={gid}&types=goal.*")["events"]],
+                         ["goal.created", "goal.told"])
+        # Once a session owns its proof, what you send it from then on wakes it.
+        self.call("PUT", f"/api/goals/{gid}/proof", {
+            "success": "x", "command": "true", "machine": "mb", "cwd": self.tmp,
+            "resume": {"session_id": "sess-g", "cwd": self.tmp, "agent": "claude-code", "machine": "mb"}}, expect=200)
+        proof_state = lambda: self.call("GET", f"/api/goals/{gid}")["proof"]["resume_state"]
+        self.assertEqual(proof_state(), {"status": "armed"})
+        told = self.call("POST", f"/api/goals/{gid}/comments", {"text": "Also check the logs"}, actor="me", expect=201)
+        st = proof_state()
+        self.assertEqual((st["status"], st["trigger"], st["trigger_seq"]), ("pending", "goal.told", told["seq"]))
+        self.assertEqual([c["text"] for c in st["comments"]], ["Keep it small", "Also check the logs"])
+        # Agreeing after it: the agreement is the news, with the comments it hasn't heard.
+        hash_ = self.call("GET", f"/api/goals/{gid}")["proof"]["hash"]
+        self.call("POST", f"/api/goals/{gid}/proof/agree", {"hash": hash_}, actor="me", expect=200)
+        st = proof_state()
+        self.assertEqual(st["trigger"], "proof.agreed")
+        self.assertEqual(len(st["comments"]), 2)
+        # A comment after the agreement it hasn't heard: told together.
+        self.call("POST", f"/api/goals/{gid}/comments", {"text": "Use staging"}, actor="me", expect=201)
+        st = proof_state()
+        self.assertEqual((st["trigger"], st["also"]["trigger"]), ("goal.told", "proof.agreed"))
+        self.call("POST", f"/api/goals/{gid}/resume-events", {"status": "finished", "trigger_seq": st["trigger_seq"]},
+                  actor="resumer", expect=201)
+        self.assertEqual(proof_state()["status"], "finished")
+        self.call("POST", "/api/goals/G-99/comments", {"text": "x"}, expect=404)
+
     # ---------------------------------------------------------------- dependencies
 
     def caching(self):

@@ -311,7 +311,7 @@ class Handler(BaseHTTPRequestHandler):
         g = lambda k, d=None: self.qs.get(k, [d])[0]
         after = g("after")
         return self.store.wait_decision(
-            did, _types(self.qs, ["decision.resolved", "decision.cancelled", "decision.expired"]),
+            did, _types(self.qs, ["decision.resolved", "decision.cancelled", "decision.expired", "decision.told"]),
             int(after) if after not in (None, "") else None,
             min(float(g("timeout", 60)), MAX_WAIT), self.actor, self.scope)
 
@@ -434,6 +434,10 @@ class Handler(BaseHTTPRequestHandler):
     @route("POST", "/api/goals/([^/]+)/resume-events")
     def goal_resume_event(self, gid):
         return 201, self.store.goal_resume_event(gid, self._body(), self.actor, self.scope)
+
+    @route("POST", "/api/goals/([^/]+)/comments")
+    def goal_comment(self, gid):
+        return 201, self.store.comment_goal(gid, self._body(), self.actor, self.scope)
 
     @route("GET", "/api/goals/([^/]+)/listeners")
     def goal_listeners(self, gid):

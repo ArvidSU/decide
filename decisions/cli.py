@@ -29,7 +29,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from . import agents
 from .config import STATE_DIR, load_config
 from .markdown import FIELDS
-from .store import (FILL_TRIGGERS, MAX_VISUAL, MAX_VISUALS, PROOF_RESUME_TRIGGERS, SPACE_COLORS, VISUAL_TYPES, event_matches,
+from .store import (FILL_TRIGGERS, MAX_VISUAL, MAX_VISUALS, PROOF_RESUME_TRIGGERS, SPACE_COLORS, TOLD_EVENTS, VISUAL_TYPES, event_matches,
                     script_hash)
 from .webhooks import verify
 
@@ -693,6 +693,16 @@ def cmd_goal_ready(args):
     print(f"{g['id']}  {_proof_line(g['proof'])}\n  {g['url']}")
 
 
+def cmd_goal_comment(args):
+    c = Client().call("POST", f"/api/goals/{args.id}/comments", {"text": args.text, "quiet": True})
+    print(f"commented on {args.id.upper()} (#{c['seq']})")
+
+
+def cmd_comment(args):
+    c = Client().call("POST", f"/api/decisions/{args.id}/comments", {"text": args.text, "quiet": True})
+    print(f"commented on {args.id.upper()} (#{c['seq']})")
+
+
 def cmd_goal_wait(args):
     """Block until something happens to a goal's proof. Exit 0 when a watched event happened (the first output
     line names it), 124 on timeout, 1 on error."""
@@ -714,6 +724,8 @@ def cmd_goal_wait(args):
     ev = res["events"][0]
     g = c.call("GET", f"/api/goals/{args.id}")
     print(f"event: {ev['type']} by {ev['actor']}")
+    if ev["type"] == "goal.told":
+        print(f"{ev['actor']} commented, for you: {ev['data']['text']}")
     print(f"{g['id']}  [{g['status']}]  {g['title']}")
     if g["proof"]:
         print("  " + _proof_line(g["proof"]))
@@ -818,6 +830,8 @@ def cmd_wait(args):
         _print(res)
     elif not args.quiet:
         print(f"event: {etype}")
+        if etype == "decision.told":
+            print(f"{res['event']['actor']} commented, for you: {res['event']['data']['text']}")
         print(_summary(d))
         if d["status"] == "open":
             print(f"\nto keep waiting: decide wait {d['id']} --on {args.on} --after {res['cursor']}")
@@ -1117,7 +1131,40 @@ UPDATE_SERVICE = "com.decisions.server-update"
 LIVE_WAIT_GRACE = 5
 
 
+def _comment_lines(state: dict) -> str:
+    return "\n".join(f'- {c["actor"]}: {c["text"]}' for c in state.get("comments") or [])
+
+
 def _resume_prompt(d: dict) -> str:
+    """What the session that asked is told: the outcome, a request to fill values in, or comments the user sent
+    it, with whatever of the first two it hasn't heard yet."""
+    st = d["resume_state"]
+    if st["trigger"] != "decision.told":
+        news = _decision_news(d)
+        if st.get("comments"):
+            news += f"\n\nBefore that, the user sent you comments on it that you haven't heard yet:\n{_comment_lines(st)}"
+        return news
+    head = (f'[decisions] {d["id"]} "{d["title"]}": the user commented on the decision as a whole, for you:\n'
+            f'{_comment_lines(st)}\n\n')
+    if st.get("also"):
+        return head + "Do what it asks. There's also this, which you haven't heard yet:\n\n" + _decision_news(d)
+    reply = f'If it needs an answer in words, reply with `decide comment {d["id"]} "…"`.'
+    if d["status"] == "open":
+        return head + (f'It\'s still open. Do what the comment asks: change the decision (`decide edit`, `decide '
+                       f'fill`, its options or visuals) or the work behind it. {reply} Then end your turn without '
+                       f'waiting: you\'ll be resumed when it\'s decided, or with the next comment. Don\'t act on the '
+                       f'decision yet. Full details: `decide get {d["id"]} --json`.')
+    if d["status"] == "resolved":
+        r = d["resolution"]
+        labels = "; ".join(o["label"] for o in d["selected_options"]) or "(nothing)"
+        where = f'It was resolved by {r["resolved_by"]}: {labels}, and you heard that already.'
+    else:
+        where = f'It\'s {d["status"]}, and you heard that already.'
+    return head + (f'{where} Do what the comment asks, in the work that followed from it. {reply} '
+                   f'Full details: `decide get {d["id"]} --json`.')
+
+
+def _decision_news(d: dict) -> str:
     instruction = d["resume"].get("prompt") or "Continue the task that was waiting on this decision."
     if d["status"] == "open":
         asked = [f'their own option "{o["label"]}"' for o in d["options"] if o["suggested_by"] and not o["excluded"]
@@ -1141,9 +1188,41 @@ def _resume_prompt(d: dict) -> str:
 
 
 def _goal_resume_prompt(g: dict) -> str:
-    """What the session that owns a goal is told when its proof was agreed to or has run: what happened, and
-    what to do now."""
-    p, run, state = g["proof"], g["proof"]["run"], g["proof"]["resume_state"]
+    """What the session that owns a goal is told when its proof was agreed to or has run, or the user sent it
+    comments on the goal: what happened, and what to do now."""
+    p, state = g["proof"], g["proof"]["resume_state"]
+    if state["trigger"] != "goal.told":
+        news = _proof_news(g, state)
+        if state.get("comments"):
+            news += f"\n\nBefore that, the user sent you comments on the goal that you haven't heard yet:\n{_comment_lines(state)}"
+        return news
+    head = (f'[decisions] {g["id"]} "{g["title"]}": the user commented on the goal as a whole, for you:\n'
+            f'{_comment_lines(state)}\n\n')
+    if state.get("also"):
+        return head + ("Do what it asks. There's also this, which you haven't heard yet:\n\n"
+                       + _proof_news(g, state["also"]))
+    command = f' `{p["command"]}`' if p["command"] else ""
+    return head + (f'Do what the comment asks. If it changes the proof (its command, a script, what success looks '
+                   f'like), record that with `decide goal proof {g["id"]} …` and say why: the user has to agree to it '
+                   f'again. If it needs an answer in words, reply with `decide goal comment {g["id"]} "…"`. The goal '
+                   f'is {g["status"]}, and its proof{command} {_proof_state_words(p)}. '
+                   f'Then carry on as before: '
+                   f'when you believe the goal is achieved, run the command yourself, and when it passes run `decide '
+                   f'goal ready {g["id"]} --note "what you did"` and end your turn. Don\'t run `decide goal wait`. '
+                   f'Details: `decide goal get {g["id"]} --json`.')
+
+
+def _proof_state_words(p: dict) -> str:
+    run = p["run"] if p["run"] and p["run"]["hash"] == p["hash"] else None
+    if run and run["status"] in ("passed", "failed"):
+        return f'last {run["status"]}'
+    if p["ready"]:
+        return "is flagged ready, waiting for the user to ask for it"
+    return "is agreed on" if p["agreed"] else "waits for the user to agree to it"
+
+
+def _proof_news(g: dict, state: dict) -> str:
+    p, run = g["proof"], g["proof"]["run"]
     if state["trigger"] == "proof.agreed":
         return (f'[decisions] {g["id"]} "{g["title"]}": {p["agreed"]["by"]} agreed to its proof `{p["command"]}`. '
                 f'Do the work now. If you have to change the command or a script, record it with `decide goal proof '
@@ -1252,9 +1331,22 @@ def _goal_wakeup(g: dict) -> dict:
     payload = {"event": {"type": state["trigger"], "seq": state["trigger_seq"]}, "delivery": {"id": ""},
                "decision": None, "goal": g}
     env = _payload_env(payload, "") | {"GOAL_ID": g["id"], "GOAL_TITLE": g["title"], "GOAL_URL": g["url"],
-                                       "PROOF_HASH": p["hash"], "PROOF_RESULT": state["trigger"].split(".", 1)[1]}
+                                       "PROOF_HASH": p["hash"],
+                                       "PROOF_RESULT": state["trigger"].removeprefix("proof.") if
+                                       state["trigger"].startswith("proof.") else ""}
     return {"id": g["id"], "path": f"/api/goals/{g['id']}", "resume": p["resume"], "state": state,
             "prompt": _goal_resume_prompt(g), "env": env}
+
+
+def _resume_when_free(client: Client, w: dict, command: str | None, log_dir: str, lock: threading.Lock):
+    """Wake the session once it isn't being woken already, if that's still the thing to tell it: by then it may
+    have been resumed by hand, or have something newer to hear, which its own wake-up tells it along with this."""
+    with lock:
+        x, goal = client.call("GET", w["path"]), w["path"].startswith("/api/goals/")
+        state = ((x.get("proof") or {}).get("resume_state") if goal else x.get("resume_state")) or {}
+        if (state.get("status"), state.get("trigger_seq")) != ("pending", w["state"]["trigger_seq"]):
+            return
+        _resume_one(client, (_goal_wakeup(x) if goal else _decision_wakeup(x)) | {"dirs": w["dirs"]}, command, log_dir)
 
 
 def _resume_one(client: Client, w: dict, command: str | None, log_dir: str):
@@ -1431,12 +1523,14 @@ def _skip_fill(client: Client, d: dict) -> str | None:
     return f"{', '.join(polling)} is waiting on it live" if polling else None
 
 
-def _skip_proof_news(client: Client, g: dict, event_type: str) -> str | None:
-    """Why not to wake a goal's session with what happened to its proof: it's still alive, in a `decide goal
-    wait` for that event. That wait wakes on the same event we're acting on, so one that just disconnected
-    counts too; one that heard an earlier event and ended its turn doesn't, however recently."""
-    polling = [x["actor"] for x in client.call("GET", f"/api/goals/{g['id']}/listeners")["listeners"]
-               if (x["connected"] or x["idle"] < LIVE_WAIT_GRACE) and event_matches(x["events"], event_type)]
+def _skip_live(client: Client, path: str, event_type: str) -> str | None:
+    """Why not to wake a session with what happened to its goal's proof, or a comment the user sent it: it's
+    still alive, in a `decide goal wait` or `decide wait` for that event. That wait wakes on the same event we're
+    acting on, so one that just disconnected counts too; one that heard an earlier event and ended its turn
+    doesn't, however recently."""
+    polling = [x["actor"] for x in client.call("GET", f"{path}/listeners")["listeners"]
+               if x["kind"] == "long-poll" and (x["connected"] or x["idle"] < LIVE_WAIT_GRACE)
+               and event_matches(x["events"], event_type)]
     return f"{', '.join(polling)} is waiting on it live" if polling else None
 
 
@@ -1555,7 +1649,10 @@ def cmd_resumer_run(args):
                                           for a in dict.fromkeys([*agents.AGENTS, *overrides]))
     types = ",".join(["decision.resolved", *([] if args.no_expired else ["decision.expired"]),
                       *([] if args.no_fill else FILL_TRIGGERS), *([] if args.no_proofs else ["proof.requested"]),
-                      *PROOF_RESUME_TRIGGERS])
+                      *PROOF_RESUME_TRIGGERS, *TOLD_EVENTS])
+    # One wake-up per session at a time: a second (the user commented again) waits for the first to finish, and
+    # then tells it only what it hasn't heard.
+    session_locks: dict[str, threading.Lock] = {}
     print(f"[resumer] {me}: watching {client.url} from event {cursor} for {types}; commands: {described}", flush=True)
     last_beat, restart = 0.0, False
     while True:
@@ -1608,19 +1705,20 @@ def cmd_resumer_run(args):
                 if p.get("machine") == me and p["busy"] and p["run"]["status"] == "requested" \
                         and p["run"]["seq"] == ev["seq"]:
                     start(_prove_one, client, g, ev["seq"], log_dir)
-            elif ev["type"] in PROOF_RESUME_TRIGGERS:
+            elif ev["type"] in PROOF_RESUME_TRIGGERS or ev["type"] == "goal.told":
                 # The proof ran wherever its scripts live; the session is woken where it lives, by that
                 # machine's resumer. The state is `capped` after too many failures in a row: leave it be. It's
                 # `armed` again, with nothing to tell, when the proof has changed or moved on since the event.
                 g = client.call("GET", f"/api/goals/{ev['goal_id']}")
                 if ((g["proof"] or {}).get("resume_state") or {}).get("trigger"):
                     wake = _goal_wakeup(g)
-                    skip = _skip_proof_news(client, g, ev["type"])
+                    skip = _skip_live(client, wake["path"], ev["type"])
             else:
                 d = client.call("GET", f"/api/decisions/{ev['decision_id']}")
                 if d.get("resume_state"):
                     wake = _decision_wakeup(d)
-                    skip = _skip_fill(client, d) if ev["type"] in FILL_TRIGGERS else None
+                    skip = (_skip_fill(client, d) if ev["type"] in FILL_TRIGGERS else
+                            _skip_live(client, wake["path"], ev["type"]) if ev["type"] == "decision.told" else None)
             state = wake and wake["state"] or {}
             # Sessions live on one machine; leave other machines' sessions to their own resumer.
             mine = wake and wake["resume"].get("machine") == me
@@ -1636,7 +1734,8 @@ def cmd_resumer_run(args):
                     dirs = _resume_dirs(wake["resume"])
                     command = args.command or agents.resume_command(wake["resume"]["agent"], overrides, dirs,
                                                                       wake["resume"].get("permissions"))
-                    start(_resume_one, client, wake | {"dirs": dirs}, command, log_dir)
+                    lock = session_locks.setdefault(wake["resume"]["session_id"], threading.Lock())
+                    start(_resume_when_free, client, wake | {"dirs": dirs}, command, log_dir, lock)
             cursor = ev["seq"]
             _save_cursor(cursor_file, cursor, log)
         if not res["events"] and res["cursor"] > cursor:
@@ -2299,13 +2398,18 @@ def _main(argv):
     r.set_defaults(fn=cmd_goal_ready)
     r = gsub.add_parser("wait", help="block until something happens to a goal's proof")
     r.add_argument("id")
-    r.add_argument("--on", default="proof.agreed,proof.passed,proof.failed,proof.removed",
+    r.add_argument("--on", default="proof.agreed,proof.passed,proof.failed,proof.removed,goal.told",
                    help="comma-separated event types to wake on")
     r.add_argument("--after", type=int, help="only events after this sequence number (default: from now)")
     r.add_argument("--timeout", type=float, default=0, help="seconds (default: no limit)")
     r.add_argument("--reconnect", type=float, default=600, metavar="SECONDS",
                    help="keep reconnecting this long when the server restarts or can't be reached (default 600)")
     r.set_defaults(fn=cmd_goal_wait)
+    r = gsub.add_parser("comment", help="comment on a goal, on its page: an agent's answer to the user. Nobody is "
+                                        "told (the user's comments from the GUI are what wake agents)")
+    r.add_argument("id")
+    r.add_argument("text")
+    r.set_defaults(fn=cmd_goal_comment)
 
     s = sub.add_parser("map", help="goals and decisions as a graph: what serves what")
     s.add_argument("--focus", metavar="G-N|D-N", help="only what leads to it and what it leads to")
@@ -2324,7 +2428,7 @@ def _main(argv):
 
     s = sub.add_parser("wait", help="block until a decision is resolved (long-poll; no inbound port needed)")
     s.add_argument("id")
-    s.add_argument("--on", default="decision.resolved,decision.cancelled,decision.expired",
+    s.add_argument("--on", default="decision.resolved,decision.cancelled,decision.expired,decision.told",
                    help="comma-separated event types to wake on, e.g. add attributes.requested,options.suggested")
     s.add_argument("--after", type=int, help="only events after this cursor (from a previous wait)")
     s.add_argument("--timeout", type=float, default=0, help="seconds; 0 = wait forever")
@@ -2346,7 +2450,7 @@ def _main(argv):
 
     s = sub.add_parser("watch", help="wait for a decision via its own throwaway webhook; optionally run a command")
     s.add_argument("id")
-    s.add_argument("--on", default="decision.resolved,decision.cancelled,decision.expired",
+    s.add_argument("--on", default="decision.resolved,decision.cancelled,decision.expired,decision.told",
                    help="comma-separated event types, e.g. add attributes.requested,options.suggested")
     s.add_argument("--exec", help="shell command to run on the event; decision data is in DECISION_* env vars")
     s.add_argument("--forever", action="store_true", help="keep handling events instead of exiting after one")
@@ -2356,6 +2460,12 @@ def _main(argv):
     s.add_argument("--callback-url", help="URL the server should call, if not http://host:port/")
     s.add_argument("--json", action="store_true", help="print the full payload")
     s.set_defaults(fn=cmd_watch)
+
+    s = sub.add_parser("comment", help="comment on a decision, on its page: an agent's answer to the user. Nobody "
+                                       "is told (the user's comments from the GUI are what wake agents)")
+    s.add_argument("id")
+    s.add_argument("text")
+    s.set_defaults(fn=cmd_comment)
 
     s = sub.add_parser("fill", help="set option attributes, e.g. answering an attribute request")
     s.add_argument("id")

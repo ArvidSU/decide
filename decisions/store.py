@@ -343,6 +343,8 @@ DEFAULT_WEBHOOK_EVENTS = [
     "decision.expired",
     "attributes.requested",
     "options.suggested",
+    "decision.told",
+    "goal.told",
 ]
 STATUSES = ("open", "resolved", "cancelled", "expired")
 # The event that put a decision in each closed status. `expired` = nobody decided before due_at;
@@ -352,6 +354,12 @@ TERMINAL_EVENTS = {"resolved": "decision.resolved", "cancelled": "decision.cance
 # the user asking it to fill values in.
 RESUME_TRIGGERS = {"resolved": "decision.resolved", "expired": "decision.expired"}
 FILL_TRIGGERS = ("options.suggested", "attributes.requested")
+# A comment on a decision or goal as a whole. `told`: sent to the agent, which hears it like any outcome: the
+# resumer wakes its session, and waits and webhooks hear it. `commented`: kept on the page, and nobody is told:
+# only a listener that names it exactly hears it (`*` and `decision.*` don't). Comments from before this
+# distinction are all `decision.commented`, and nobody was told about them either.
+TOLD_EVENTS = ("decision.told", "goal.told")
+QUIET_EVENTS = ("decision.commented", "goal.commented")
 DEADLINE_ACTOR = "deadline"
 # Actor for what a decision's dependencies do to it: cancel it when it no longer applies, unlock it.
 DEPENDENCY_ACTOR = "dependency"
@@ -547,6 +555,8 @@ def _label_key(label: str) -> str:
 
 
 def event_matches(patterns: list[str], event_type: str) -> bool:
+    if event_type in QUIET_EVENTS:
+        return event_type in patterns
     for p in patterns:
         if p == "*" or p == event_type or (p.endswith(".*") and event_type.startswith(p[:-1])):
             return True
@@ -1162,30 +1172,69 @@ class Store:
                 self._unlock(did, upstream)
 
     def _resume_state(self, did: str, row) -> dict | None:
-        """Where the requester's resumption stands for the latest resolution (or expiry) or, while the decision
-        is open, the latest request to fill values in since it was (re)opened."""
+        """Where the requester's resumption stands for the latest thing to tell it: the resolution (or expiry) or,
+        while the decision is open, the latest request to fill values in since it was (re)opened; or a comment
+        sent to it after that (see `_with_comments`)."""
         if not row["resume"]:
             return None
         if row["status"] == "open":
+            start = self.conn.execute("SELECT COALESCE(MAX(seq), 0) FROM events WHERE decision_id=? AND "
+                                      "type='decision.reopened'", (did,)).fetchone()[0]
             res = self.conn.execute(
-                f"SELECT seq, ts, type FROM events WHERE decision_id=? AND type IN ({','.join('?' * len(FILL_TRIGGERS))}, "
-                "'decision.reopened') ORDER BY seq DESC LIMIT 1", (did, *FILL_TRIGGERS)).fetchone()
-            trigger = res and res["type"] in FILL_TRIGGERS and res["type"]
+                f"SELECT * FROM events WHERE decision_id=? AND type IN ({','.join('?' * len(FILL_TRIGGERS))}) "
+                "AND seq>? ORDER BY seq DESC LIMIT 1", (did, *FILL_TRIGGERS, start)).fetchone()
         else:
+            closed = self.conn.execute("SELECT MAX(seq) FROM events WHERE decision_id=? AND type=?",
+                                       (did, TERMINAL_EVENTS.get(row["status"]))).fetchone()[0]
+            start = closed or 0
             trigger = RESUME_TRIGGERS.get(row["status"])
             # A resolution that silenced the resumer doesn't count: the state is that of the one before.
             res = trigger and next((ev for ev in self.conn.execute(
-                "SELECT seq, ts, data FROM events WHERE decision_id=? AND type=? ORDER BY seq DESC", (did, trigger))
+                "SELECT * FROM events WHERE decision_id=? AND type=? ORDER BY seq DESC", (did, trigger))
                 if "resumer" not in json.loads(ev["data"]).get("silenced", ())), None)
-        if not trigger or not res:
-            return {"status": "armed"}
-        ev = self.conn.execute(
-            "SELECT * FROM events WHERE decision_id=? AND type LIKE 'resume.%' AND seq>? ORDER BY seq DESC LIMIT 1",
-            (did, res["seq"])).fetchone()
-        state = {"status": "pending", "trigger": trigger, "trigger_seq": res["seq"], "since": res["ts"]}
-        if ev:
+        state = self._wake_state("decision_id", did, res["type"], res["seq"], res["ts"]) if res else {"status": "armed"}
+        return self._with_comments("decision_id", did, state, start)
+
+    def _resumed(self, col: str, subject: str, trigger_seq: int):
+        """The latest report on waking the session for event `trigger_seq`: a `resume.*` after it that names it
+        (or names none: reports from before they did, and a person's)."""
+        for ev in self.conn.execute(f"SELECT * FROM events WHERE {col}=? AND type LIKE 'resume.%' AND seq>? "
+                                    "ORDER BY seq DESC", (subject, trigger_seq)).fetchall():
+            if json.loads(ev["data"]).get("trigger_seq", trigger_seq) == trigger_seq:
+                return ev
+        return None
+
+    def _wake_state(self, col: str, subject: str, trigger: str, seq: int, since: str) -> dict:
+        """`pending` until a `resume.*` reports on waking the session for the trigger event, then that report."""
+        state = {"status": "pending", "trigger": trigger, "trigger_seq": seq, "since": since}
+        if ev := self._resumed(col, subject, seq):
             state |= {"status": ev["type"].split(".", 1)[1], "since": ev["ts"], "actor": ev["actor"],
                       "detail": json.loads(ev["data"])}
+        return state
+
+    def _with_comments(self, col: str, subject: str, state: dict, after: int) -> dict:
+        """A comment sent to the agent (`*.told`) since `after`, and after what `state` is about, is the latest
+        thing to wake its session with. What it hadn't been woken with yet comes along (`also`), so one wake-up
+        tells it everything. `comments`: what was sent to it that it hasn't heard, since it was last woken (or
+        a live wait was left to hear it), while it's still to be woken."""
+        told = self.conn.execute(
+            f"SELECT * FROM events WHERE {col}=? AND type IN ('decision.told', 'goal.told') AND seq>? "
+            "ORDER BY seq DESC LIMIT 1", (subject, max(after, state.get("trigger_seq") or 0))).fetchone()
+        if told:
+            earlier = state
+            state = self._wake_state(col, subject, told["type"], told["seq"], told["ts"])
+            if earlier["status"] == "pending":
+                state["also"] = {k: earlier[k] for k in ("trigger", "trigger_seq", "failures", "max_failures")
+                                 if k in earlier}
+        if state["status"] == "pending":
+            heard = self.conn.execute(
+                f"SELECT COALESCE(MAX(seq), 0) FROM events WHERE {col}=? AND seq<? AND type IN "
+                "('resume.started', 'resume.manual', 'resume.skipped')", (subject, state["trigger_seq"])).fetchone()[0]
+            if comments := [{"seq": r["seq"], "ts": r["ts"], "actor": r["actor"], "text": json.loads(r["data"])["text"]}
+                            for r in self.conn.execute(
+                                f"SELECT * FROM events WHERE {col}=? AND type IN ('decision.told', 'goal.told') AND "
+                                "seq>? AND seq<=? ORDER BY seq", (subject, heard, state["trigger_seq"]))]:
+                state["comments"] = comments
         return state
 
     @staticmethod
@@ -1511,13 +1560,28 @@ class Store:
         return expired
 
     def comment(self, raw_id: str, body: dict, actor: str, scope: Scope = ALL) -> dict:
+        """A comment on the decision as a whole: sent to the agent (`decision.told`), or with `quiet`, kept here
+        and nobody told (`decision.commented`)."""
         did = norm_id(raw_id)
-        text = _req_str(body, "text")
+        text, quiet = _req_str(body, "text"), _opt_type(body, "quiet", bool, False)
+        etype = "decision.commented" if quiet else "decision.told"
         with self.tx():
             self._decision_row(did, scope)
             self._touch(did)
-            seq = self._event(did, "decision.commented", actor, {"text": text})
-        return {"seq": seq, "text": text, "actor": actor}
+            seq = self._event(did, etype, actor, {"text": text})
+        return {"seq": seq, "type": etype, "text": text, "actor": actor}
+
+    def comment_goal(self, raw_id: str, body: dict, actor: str, scope: Scope = ALL) -> dict:
+        """A comment on the goal as a whole, like `comment`: sent to the session that owns its proof, and to
+        whoever waits on the goal (`goal.told`), or kept quiet (`goal.commented`)."""
+        gid = norm_goal_id(raw_id)
+        text, quiet = _req_str(body, "text"), _opt_type(body, "quiet", bool, False)
+        etype = "goal.commented" if quiet else "goal.told"
+        with self.tx():
+            self._goal_row(gid, scope)
+            self.conn.execute("UPDATE goals SET updated_at=? WHERE id=?", (now_iso(), gid))
+            seq = self._event(None, etype, actor, {"text": text}, goal_id=gid)
+        return {"seq": seq, "type": etype, "text": text, "actor": actor}
 
     # ------------------------------------------------------------------ goals
 
@@ -1749,11 +1813,17 @@ class Store:
 
     def _proof_resume_state(self, gid: str, proof: dict, run: dict | None) -> dict | None:
         """Where the owning session's resumption stands for the latest thing it should hear about the current
-        proof: that the user agreed to it, or how its latest run went. Mirrors `_resume_state`: `pending` until
-        a `resume.*` event follows the trigger; `capped` when the proof has failed too many times in a row for
-        the agent to be woken again."""
+        proof: that the user agreed to it, or how its latest run went; or a comment sent to it after that (see
+        `_with_comments`). Mirrors `_resume_state`: `pending` until a `resume.*` event reports on the trigger;
+        `capped` when the proof has failed too many times in a row for the agent to be woken again."""
         if not proof.get("resume"):
             return None
+        # Comments count from when the session came to own the goal: before that there was nobody to tell.
+        owned = self.conn.execute("SELECT COALESCE(MAX(seq), 0) FROM events WHERE goal_id=? AND type IN "
+                                  "('proof.proposed', 'proof.retargeted')", (gid,)).fetchone()[0]
+        return self._with_comments("goal_id", gid, self._proof_news_state(gid, proof, run), owned)
+
+    def _proof_news_state(self, gid: str, proof: dict, run: dict | None) -> dict:
         agreed = proof.get("agreed") and self.conn.execute(
             "SELECT * FROM events WHERE goal_id=? AND type='proof.agreed' ORDER BY seq DESC LIMIT 1", (gid,)).fetchone()
         if agreed and json.loads(agreed["data"])["hash"] != proof["hash"]:
@@ -1767,17 +1837,11 @@ class Store:
         if trigger not in PROOF_RESUME_TRIGGERS:
             return {"status": "armed"}
         failures = self._proof_failures(gid) if trigger == "proof.failed" else 0
-        state = {"status": "pending", "trigger": trigger, "trigger_seq": seq, "since": since,
-                 "failures": failures, "max_failures": PROOF_RESUME_FAILURES}
-        ev = self.conn.execute(
-            "SELECT * FROM events WHERE goal_id=? AND type LIKE 'resume.%' AND seq>? ORDER BY seq DESC LIMIT 1",
-            (gid, seq)).fetchone()
-        if ev:
-            state |= {"status": ev["type"].split(".", 1)[1], "since": ev["ts"], "actor": ev["actor"],
-                      "detail": json.loads(ev["data"])}
-        elif failures > PROOF_RESUME_FAILURES:
+        state = self._wake_state("goal_id", gid, trigger, seq, since) | {
+            "failures": failures, "max_failures": PROOF_RESUME_FAILURES}
+        if state["status"] == "pending" and failures > PROOF_RESUME_FAILURES:
             state["status"] = "capped"
-        elif trigger == "proof.agreed" and proof.get("ready"):
+        elif state["status"] == "pending" and trigger == "proof.agreed" and proof.get("ready"):
             # It flagged the goal ready, so it knows: there's nothing left to tell it until the result.
             return {"status": "armed"}
         return state

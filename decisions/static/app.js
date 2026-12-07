@@ -879,10 +879,10 @@ function renderFeedback() {
 // Event types a global webhook can subscribe to, grouped and described.
 const HOOK_EVENTS = {
   "Outcome": { "decision.resolved": "Decided", "decision.expired": "Expired undecided", "decision.cancelled": "Cancelled", "decision.reopened": "Reopened" },
-  "Activity": { "decision.created": "Created", "decision.updated": "Edited or deadline moved", "decision.commented": "Commented", "attributes.requested": "Attributes requested" },
+  "Activity": { "decision.created": "Created", "decision.updated": "Edited or deadline moved", "decision.told": "Commented for the agent", "attributes.requested": "Attributes requested" },
   "Options": { "options.added": "Options added", "options.suggested": "Options suggested", "options.updated": "Options updated", "options.excluded": "Options ruled out" },
   "Dependencies": { "decision.unblocked": "Unlocked: what it waited on is settled", "dependency.changed": "Something it depends on changed" },
-  "Goals": { "goal.created": "Goal created", "goal.updated": "Goal edited", "goal.achieved": "Goal achieved", "goal.abandoned": "Goal abandoned", "goal.reactivated": "Goal active again" },
+  "Goals": { "goal.created": "Goal created", "goal.updated": "Goal edited", "goal.achieved": "Goal achieved", "goal.abandoned": "Goal abandoned", "goal.reactivated": "Goal active again", "goal.told": "Commented for the agent" },
   "Proof": { "proof.proposed": "Proof proposed", "proof.changed": "Proof changed", "proof.agreed": "Proof agreed on", "proof.ready": "Flagged ready to prove", "proof.requested": "Proof asked for", "proof.ran": "Result waiting for a verdict", "proof.passed": "Proof passed", "proof.failed": "Proof failed" },
 };
 
@@ -1207,7 +1207,7 @@ function renderClosed(d) {
   withFocus(() => {
     main.innerHTML = html;
     main.scrollTop = scroll;
-    bindComments(d);
+    bindComments(`/api/decisions/${d.id}`, act);
   });
   bindTagInput("decision");
 }
@@ -1449,10 +1449,12 @@ function resumeHtml(d) {
   const agent = esc(r.agent || "agent");
   const where = r.machine ? ` on ${esc(r.machine)}` : "";
   const stale = st && st.status === "pending" && (Date.now() - new Date(st.since).getTime() > 60000 || !rs.online);
-  const expired = st?.trigger === "decision.expired";
-  // While it's open, the resumer wakes the session to fill in what you asked for; it resumes again when you decide.
-  const fill = d.status === "open" && st?.trigger && st.trigger !== "decision.resolved";
-  const why = expired ? " to tell it this expired" : fill ? " to fill in what you asked for" : "";
+  const expired = st?.trigger === "decision.expired", told = st?.trigger === "decision.told";
+  // While it's open, the resumer wakes the session to fill in what you asked for, or with your comment; it resumes
+  // again when you decide.
+  const fill = d.status === "open" && ["options.suggested", "attributes.requested"].includes(st?.trigger);
+  const again = d.status === "open" && (fill || told);
+  const why = expired ? " to tell it this expired" : told ? " with your comment" : fill ? " to fill in what you asked for" : "";
   const copyBtn = (primary) => `<button class="btn small ${primary ? "primary" : ""}" data-action="copy-resume">${icon("terminal", 14)}${d.resume_command ? "Copy resume command" : "Copy session ID"}</button>`;
   let cls = "", ic = "play", title, text = "", actions = "";
   switch (st?.status === "skipped" ? "armed" : st?.status) {
@@ -1462,11 +1464,11 @@ function resumeHtml(d) {
       break;
     case "pending":
       if (stale) { cls = "bad"; ic = "help"; title = "Not resumed"; text = `The ${agent} session${where} hasn't been picked up${why}${rs.online ? "" : " because the resumer is offline"}.`; actions = copyBtn(true) + `<button class="btn small ghost" data-action="mark-resumed">Mark resumed</button>`; }
-      else { title = expired ? "Telling the agent it expired…" : fill ? "Asking the agent…" : "Resuming…"; text = `Starting the ${agent} session${where}${why}.`; }
+      else { title = expired ? "Telling the agent it expired…" : told ? "Sending your comment…" : fill ? "Asking the agent…" : "Resuming…"; text = `Starting the ${agent} session${where}${why}.`; }
       break;
-    case "started": title = fill ? "Agent filling in" : "Agent working"; text = `Resumed the ${agent} session ${ago(st.since)}${why}.`; break;
+    case "started": title = told ? "Agent working on your comment" : fill ? "Agent filling in" : "Agent working"; text = `Resumed the ${agent} session ${ago(st.since)}${why}.`; break;
     case "finished": cls = "ok"; ic = "check-circle"; title = "Agent resumed";
-      text = `The ${agent} session ran ${ago(st.since)}${expired ? " and heard this expired" : why} and finished.${fill ? " It resumes again when you decide." : ""}`; break;
+      text = `The ${agent} session ran ${ago(st.since)}${expired ? " and heard this expired" : why} and finished.${again ? " It resumes again when you decide." : ""}`; break;
     case "failed":
       cls = "bad"; ic = "ban"; title = "Resume failed";
       text = `${ago(st.since)}${st.detail?.exit_code != null ? `, exit ${st.detail.exit_code}` : ""}${st.detail?.error ? `: ${esc(st.detail.error)}` : ""}. Resume the session yourself.`;
@@ -1742,10 +1744,10 @@ const EYE_OFF = icon("eye-off", 15);
 
 const EVENT_ICONS = {
   "decision.created": "sparkle", "decision.updated": "pencil", "decision.resolved": "check", "decision.reopened": "rotate",
-  "decision.cancelled": "ban", "decision.expired": "clock", "decision.commented": "message", "options.added": "plus", "options.suggested": "plus", "options.updated": "pencil",
+  "decision.cancelled": "ban", "decision.expired": "clock", "decision.commented": "message", "decision.told": "send", "options.added": "plus", "options.suggested": "plus", "options.updated": "pencil",
   "option.removed": "minus", "options.excluded": "x", "options.included": "undo", "attributes.requested": "help",
   "attributes.request_cancelled": "ban", "webhook.acked": "check", "webhook.redelivered": "send",
-  "decision.unblocked": "unlock", "dependency.changed": "link",
+  "decision.unblocked": "unlock", "dependency.changed": "link", "resume.started": "play", "resume.finished": "check", "resume.failed": "ban", "resume.skipped": "play", "resume.manual": "check",
 };
 const EVENT_TONE = { "decision.resolved": "resolved", "decision.expired": "bad", "resume.failed": "bad" };
 
@@ -1777,6 +1779,7 @@ function eventText(e) {
     case "dependency.changed": return `noted that <strong>${esc(x.decision)}</strong> ${x.status === "open" ? "was reopened" : x.status === "resolved" ? "was decided" : `was ${esc(x.status)}`}`;
     case "decision.cancelled": return `cancelled it${x.note ? quote(x.note) : ""}`;
     case "decision.commented": return `commented<div class="comment">${esc(x.text)}</div>`;
+    case "decision.told": return `commented, for the agent<div class="comment">${esc(x.text)}</div>`;
     case "options.added": return `added ${x.options.map((o) => `<strong>${esc(o.label)}</strong>`).join(", ")}`;
     case "options.suggested": return `suggested ${x.options.map((o) => `<strong>${esc(o.label)}</strong>`).join(", ")} and asked for its details`;
     case "options.updated": {
@@ -1789,16 +1792,30 @@ function eventText(e) {
     case "options.included": return `restored <strong>${esc(x.option_ids.map(label).join(", "))}</strong>`;
     case "attributes.requested": return `asked for ${Object.entries(x.attributes).map(([k, v]) => `<strong>${esc(k)}</strong>${v.description ? ` (${esc(v.description)})` : ""}`).join(", ")}`;
     case "attributes.request_cancelled": return `withdrew the request for <strong>${esc(x.key)}</strong>`;
+    case "resume.started": return "started resuming the agent session";
+    case "resume.finished": return "resumed the agent session";
+    case "resume.failed": return `couldn't resume the agent session${x.error || x.exit_code != null ? quote(x.error || `exit ${x.exit_code}`) : ""}`;
+    case "resume.skipped": return `left it to the live session to hear${x.reason ? quote(x.reason) : ""}`;
+    case "resume.manual": return "resumed the agent session by hand";
     case "webhook.acked": return `acknowledged a webhook delivery`;
     case "webhook.redelivered": return `re-fired a webhook delivery`;
     default: return esc(e.type);
   }
 }
 
+// A comment on the decision or goal as a whole. Enter sends it to the agent: it's resumed with it, or a live wait
+// hears it. "Comment only" keeps it on this page, and nobody is told.
+function composerHtml(what, note = "") {
+  return `<form class="composer" id="comment-form"><label class="sr-only" for="comment">Comment on the ${what}</label>
+    <input id="comment" class="input" name="text" placeholder="Comment on the ${what} as a whole: less text, a visual, another approach…" autocomplete="off">
+    <button class="btn primary" title="The agent hears it: its session is resumed with it, or a live wait wakes up">${icon("send", 14)}Send to agent</button>
+    <button class="btn ghost" name="quiet" value="1" title="Keep it on this page: nobody is told">Comment only</button></form>${note}`;
+}
+
 function activityHtml(d) {
   const evs = [...S.events].reverse();
   return `<div class="block-head"><h2>Activity</h2><span class="count" title="Append-only, SHA-256 hash-chained">${S.events.length} event${S.events.length === 1 ? "" : "s"} · tamper-evident</span></div>
-    <form class="composer" id="comment-form"><label class="sr-only" for="comment">Comment</label><input id="comment" class="input" name="text" placeholder="Leave a comment…" autocomplete="off"><button class="btn">Comment</button></form>
+    ${composerHtml("decision")}
     <ul class="timeline">${evs.map((e) => `<li>
       <span class="ic ${EVENT_TONE[e.type] || ""}">${icon(EVENT_ICONS[e.type] || "sparkle", 14)}</span>
       <div class="ev"><span class="who">${esc(e.actor)}</span> <span class="what">${eventText(e)}</span><span class="when" title="${esc(fullTime(e.ts))}">${ago(e.ts)}</span>
@@ -2099,6 +2116,8 @@ function goalEventText(e) {
     case "goal.achieved": return `marked it achieved${quote(x.note)}`;
     case "goal.abandoned": return `abandoned it${quote(x.note)}`;
     case "goal.reactivated": return `made it active again${quote(x.note)}`;
+    case "goal.commented": return `commented<div class="comment">${esc(x.text)}</div>`;
+    case "goal.told": return `commented, for the agent<div class="comment">${esc(x.text)}</div>`;
     case "proof.proposed": return `proposed how to prove it${x.proof.command ? `: <code>${esc(x.proof.command)}</code>` : ""}${x.proof.judged ? ", judged by looking at the result" : ""}${x.proof.visuals?.length ? ` (${x.proof.visuals.length} visual${x.proof.visuals.length === 1 ? "" : "s"})` : ""}`;
     case "proof.changed": return `changed the proof (${esc(x.changed.join(", "))})${x.was_agreed ? ", so it has to be agreed on again" : ""}`;
     case "proof.agreed": return `agreed to the proof <code>${esc(x.hash.slice(0, 12))}</code>`;
@@ -2136,16 +2155,16 @@ function goalStatusHtml(g) {
 function proofResumeHtml(p) {
   const st = p.resume_state, r = p.resume;
   if (!r || !st || st.status === "armed") return "";
-  const agent = esc(r.agent), failed = st.trigger === "proof.failed", agreed = st.trigger === "proof.agreed";
+  const agent = esc(r.agent), failed = st.trigger === "proof.failed", agreed = st.trigger === "proof.agreed", told = st.trigger === "goal.told";
   const copyBtn = `<button class="btn small" data-action="goal-copy-resume">${icon("terminal", 14)}${p.resume_command ? "Copy resume command" : "Copy session ID"}</button>`;
   const stale = st.status === "pending" && Date.now() - new Date(st.since).getTime() > 60000;
   let text = "", actions = "";
   switch (st.status) {
     case "pending":
       if (stale) { text = `<strong>The ${agent} session on ${esc(r.machine)} hasn't been told.</strong> Is that machine's resumer running?`; actions = copyBtn; }
-      else text = `Telling the ${agent} session${failed ? " to fix it" : agreed ? " to start" : " to carry on"}…`;
+      else text = `Telling the ${agent} session${told ? " your comment" : failed ? " to fix it" : agreed ? " to start" : " to carry on"}…`;
       break;
-    case "started": text = `The ${agent} session is ${failed || agreed ? "working on it" : "carrying on"}, resumed ${ago(st.since)}.`; break;
+    case "started": text = `The ${agent} session is ${told ? "working on your comment" : failed || agreed ? "working on it" : "carrying on"}, resumed ${ago(st.since)}.`; break;
     case "finished": text = `The ${agent} session was told ${ago(st.since)}.`; break;
     case "failed": text = `<strong>Resuming the ${agent} session failed</strong> ${ago(st.since)}${st.detail?.error ? `: ${esc(st.detail.error)}` : ""}. Tell it yourself.`; actions = copyBtn; break;
     case "skipped": text = `The ${agent} session heard it live.`; break;
@@ -2381,8 +2400,9 @@ function renderGoal() {
     ${S.goalGraph.nodes.length > 1 ? `<section class="block"><div class="block-head"><h2>On the map</h2><span class="count">what it serves, and everything working toward it</span><span class="spacer"></span>
         <a class="btn small ghost" href="/map?focus=${esc(g.id)}" data-nav>${icon("map", 14)}Open in the map</a></div>${mapHtml(S.goalGraph, { focus: g.id })}</section>` : ""}
     <section class="block"><div class="block-head"><h2>Activity</h2><span class="count">${S.goalEvents.length} event${S.goalEvents.length === 1 ? "" : "s"} · tamper-evident</span></div>
+      ${composerHtml("goal", g.proof?.resume ? "" : `<p class="section-note">No agent session owns this goal yet (it gets one by proposing a proof), so only an agent waiting on it live hears what you send.</p>`)}
       <ul class="timeline">${[...S.goalEvents].reverse().map((e) => `<li>
-        <span class="ic ${["goal.achieved", "proof.passed"].includes(e.type) ? "resolved" : ["goal.abandoned", "proof.failed"].includes(e.type) ? "bad" : ""}">${icon({ "goal.created": "sparkle", "goal.updated": "pencil", "goal.achieved": "check", "goal.abandoned": "ban", "goal.reactivated": "rotate", "proof.requested": "play", "proof.started": "play", "proof.passed": "check", "proof.failed": "ban" }[e.type] || (e.type.startsWith("proof.") ? "shield" : "sparkle"), 14)}</span>
+        <span class="ic ${["goal.achieved", "proof.passed"].includes(e.type) ? "resolved" : ["goal.abandoned", "proof.failed"].includes(e.type) ? "bad" : ""}">${icon({ "goal.created": "sparkle", "goal.updated": "pencil", "goal.achieved": "check", "goal.abandoned": "ban", "goal.reactivated": "rotate", "goal.commented": "message", "goal.told": "send", "proof.requested": "play", "proof.started": "play", "proof.passed": "check", "proof.failed": "ban" }[e.type] || (e.type.startsWith("proof.") ? "shield" : "sparkle"), 14)}</span>
         <div class="ev"><span class="who">${esc(e.actor)}</span> <span class="what">${goalEventText(e)}</span><span class="when" title="${esc(fullTime(e.ts))}">${ago(e.ts)}</span>
           <details><summary>Technical details</summary><div class="tech">#${e.seq} · ${esc(e.type)} · hash ${esc(e.hash.slice(0, 16))}…</div><pre>${esc(JSON.stringify(e.data, null, 2))}</pre></details></div></li>`).join("")}</ul></section>
   </div>`;
@@ -2402,6 +2422,7 @@ function renderGoal() {
     };
   }
   bindTagInput("goal");
+  bindComments(`/api/goals/${g.id}`, goalAct);
 }
 
 // Like act(), for goals: true once the server confirmed it.
@@ -2569,7 +2590,7 @@ function bindDecision() {
     const key = f.get("key").trim();
     act(() => api("POST", `/api/decisions/${d.id}/attribute-requests`, { key, description: f.get("description").trim() }), `Asked for “${key}”`);
   };
-  bindComments(d);
+  bindComments(`/api/decisions/${d.id}`, act);
   const editForm = $("#edit-form");
   if (editForm) {
     editForm.querySelector("input").focus();
@@ -2597,12 +2618,14 @@ function placeMenu(el) {
 }
 addEventListener("scroll", () => document.querySelectorAll("details.omenu[open]").forEach((m) => m.removeAttribute("open")), true);
 
-function bindComments(d) {
+function bindComments(path, run) {
   const form = $("#comment-form");
+  if (!form) return;
   form.onsubmit = async (e) => {
     e.preventDefault();
     const t = new FormData(form).get("text").trim();
-    if (t && await act(() => api("POST", `/api/decisions/${d.id}/comments`, { text: t }), "Comment added")) $("#comment")?.blur();
+    const quiet = e.submitter?.name === "quiet";
+    if (t && await run(() => api("POST", `${path}/comments`, { text: t, quiet }), quiet ? "Comment added" : "Sent to the agent")) $("#comment")?.blur();
   };
 }
 
