@@ -3717,5 +3717,38 @@ class SchemaTest(unittest.TestCase):
         self.assertIn("unknown table extra", res.stderr)
 
 
+@unittest.skipUnless(__import__("shutil").which("node"), "needs node to run the GUI's markdown renderer")
+class MarkdownRenderTest(unittest.TestCase):
+    """md() in the GUI, run in node: the functions it needs are cut out of app.js."""
+
+    def md(self, src):
+        with open(os.path.join(ROOT, "decisions/static/app.js"), encoding="utf-8") as f:
+            js = f.read()
+        esc = re.search(r"^const esc = .*$", js, re.M).group(0)
+        md = re.search(r"^function md\(src\) \{\n.*?^\}$", js, re.M | re.S).group(0)
+        script = f"{esc}\n{md}\nprocess.stdout.write(md(require('fs').readFileSync(0, 'utf8')));"
+        res = subprocess.run(["node", "-e", script], input=src, capture_output=True, text=True, check=True)
+        return res.stdout
+
+    def test_no_emphasis_inside_code_spans(self):
+        self.assertEqual(self.md("`modules/*/build.gradle` and `modules/*/docker/x`"),
+                         "<p><code>modules/*/build.gradle</code> and <code>modules/*/docker/x</code></p>")
+        self.assertEqual(self.md("**bold `a*b` bold** and *it*"),
+                         "<p><strong>bold <code>a*b</code> bold</strong> and <em>it</em></p>")
+        self.assertEqual(self.md("`https://x.org/*` and ``a ` b``"),
+                         "<p><code>https://x.org/*</code> and <code>a ` b</code></p>")
+        self.assertEqual(self.md("see https://x.org/a and `<b>`"),
+                         '<p>see <a href="https://x.org/a" target="_blank" rel="noopener">https://x.org/a</a>'
+                         " and <code>&lt;b&gt;</code></p>")
+
+    def test_fences_only_at_line_start(self):
+        # Three backticks inside a line are a code span and don't swallow the sections after them.
+        self.assertEqual(self.md("Run ```ls *``` first.\n\n## Next\n\nMore *text*."),
+                         "<p>Run <code>ls *</code> first.</p><p><strong>Next</strong></p><p>More <em>text</em>.</p>")
+        self.assertEqual(self.md("Strip ``` from it.\n\nLater."), "<p>Strip ``` from it.</p><p>Later.</p>")
+        self.assertEqual(self.md("Before:\n```sh\na *b*\n\nc\n```\nAfter *x*."),
+                         "<p>Before:</p><pre>a *b*\n\nc\n</pre><p>After <em>x</em>.</p>")
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -355,13 +355,23 @@ function exportDecision(d) {
 function md(src) {
   if (!src) return "";
   const blocks = [];
-  src = src.replace(/```[^\n]*\n([\s\S]*?)```/g, (_, code) => { blocks.push(code); return `\u0000${blocks.length - 1}\u0000`; });
-  const inline = (t) => esc(t)
-    .replace(/`([^`]+)`/g, "<code>$1</code>")
-    .replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>")
-    .replace(/(^|[^*])\*([^*\s][^*]*)\*/g, "$1<em>$2</em>")
-    .replace(/\[([^\]]+)\]\((https?:\/\/[^)\s]+)\)/g, '<a href="$2" target="_blank" rel="noopener">$1</a>')
-    .replace(/(^|[\s(])(https?:\/\/[^\s<)]+)/g, '$1<a href="$2" target="_blank" rel="noopener">$2</a>');
+  // A fence opens and closes only at the start of a line, as in CommonMark: ``` inside a line is a code span.
+  src = src.replace(/^ {0,3}(`{3,})[^`\n]*\n([\s\S]*?)^ {0,3}\1`*[ \t]*$/gm,
+    (_, fence, code) => { blocks.push(code); return `\n\n\u0000${blocks.length - 1}\u0000\n\n`; }).replace(/^\n+|\n+$/g, "");
+  // Code spans are set aside before emphasis and links, so a * or URL inside one stays literal.
+  const inline = (t) => {
+    const spans = [];
+    return esc(t)
+      .replace(/(?<!`)(`+)(?!`)(.+?)(?<!`)\1(?!`)/g, (_, ticks, code) => {
+        spans.push(/^ .*[^ ].* $/.test(code) ? code.slice(1, -1) : code);
+        return `\u0001${spans.length - 1}\u0001`;
+      })
+      .replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>")
+      .replace(/(^|[^*])\*([^*\s][^*]*)\*/g, "$1<em>$2</em>")
+      .replace(/\[([^\]]+)\]\((https?:\/\/[^)\s\u0001]+)\)/g, '<a href="$2" target="_blank" rel="noopener">$1</a>')
+      .replace(/(^|[\s(])(https?:\/\/[^\s<)\u0001]+)/g, '$1<a href="$2" target="_blank" rel="noopener">$2</a>')
+      .replace(/\u0001(\d+)\u0001/g, (_, i) => `<code>${spans[+i]}</code>`);
+  };
   return src.split(/\n{2,}/).map((para) => {
     const code = para.match(/^\u0000(\d+)\u0000$/);
     if (code) return `<pre>${esc(blocks[+code[1]])}</pre>`;
