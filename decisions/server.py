@@ -326,6 +326,10 @@ class Handler(BaseHTTPRequestHandler):
         return self.store.resumer_heartbeat(self._body(), self.actor, self.scope) | {
             "server_build": dist.fingerprint(), "log": self.store.log_id(), "cursor": self.store.cursor()}
 
+    @route("GET", "/api/resumer/waiting")
+    def resumes_waiting(self):
+        return {"waiting": self.store.resumes_waiting(self.qs.get("machine", [""])[0], self.scope)}
+
     @route("GET", "/api/resumer")
     def resumer(self):
         return self.store.resumer_status(self.qs.get("machine", [None])[0])

@@ -378,6 +378,9 @@ PROOF_RESUME_TRIGGERS = ("proof.agreed", "proof.passed", "proof.failed")
 # Loop guard: after this many `proof.failed` in a row the agent isn't resumed again, until the proof passes or
 # is proposed anew (`proof.proposed` / `proof.changed`), which reset the count.
 PROOF_RESUME_FAILURES = 3
+# A session still to be woken with the latest news: `pending` until the resumer reports, or `waiting` while it holds
+# off because something else runs the session (the desktop app, a terminal, its own run for another wake-up).
+WAKE_DUE = ("pending", "waiting")
 PROOF_TIMEOUT = 3600
 # A run that hasn't reported back this long (seconds) after its timeout is given up on, so it can be asked for again.
 PROOF_GRACE = 300
@@ -1223,10 +1226,10 @@ class Store:
         if told:
             earlier = state
             state = self._wake_state(col, subject, told["type"], told["seq"], told["ts"])
-            if earlier["status"] == "pending":
+            if earlier["status"] in WAKE_DUE:
                 state["also"] = {k: earlier[k] for k in ("trigger", "trigger_seq", "failures", "max_failures")
                                  if k in earlier}
-        if state["status"] == "pending":
+        if state["status"] in WAKE_DUE:
             heard = self.conn.execute(
                 f"SELECT COALESCE(MAX(seq), 0) FROM events WHERE {col}=? AND seq<? AND type IN "
                 "('resume.started', 'resume.manual', 'resume.skipped')", (subject, state["trigger_seq"])).fetchone()[0]
@@ -1839,9 +1842,9 @@ class Store:
         failures = self._proof_failures(gid) if trigger == "proof.failed" else 0
         state = self._wake_state("goal_id", gid, trigger, seq, since) | {
             "failures": failures, "max_failures": PROOF_RESUME_FAILURES}
-        if state["status"] == "pending" and failures > PROOF_RESUME_FAILURES:
+        if state["status"] in WAKE_DUE and failures > PROOF_RESUME_FAILURES:
             state["status"] = "capped"
-        elif state["status"] == "pending" and trigger == "proof.agreed" and proof.get("ready"):
+        elif state["status"] in WAKE_DUE and trigger == "proof.agreed" and proof.get("ready"):
             # It flagged the goal ready, so it knows: there's nothing left to tell it until the result.
             return {"status": "armed"}
         return state
@@ -2308,8 +2311,9 @@ class Store:
 
     # ------------------------------------------------------------------ resumption
 
-    # `skipped`: a request to fill values in that the resumer left alone (the agent is still waiting on it live).
-    RESUME_EVENTS = ("started", "finished", "failed", "manual", "skipped")
+    # `skipped`: what the resumer left alone because the agent is still waiting on it live (`decide wait`).
+    # `waiting`: what it hasn't run yet because something else runs the session (see `WAKE_DUE`).
+    RESUME_EVENTS = ("started", "finished", "failed", "manual", "skipped", "waiting")
 
     def resume_event(self, raw_id: str, body: dict, actor: str, scope: Scope = ALL) -> dict:
         did = norm_id(raw_id)
@@ -2337,6 +2341,26 @@ class Store:
                 raise ApiError(400, f"{gid}'s proof has no resume target")
             self._event(None, f"resume.{kind}", actor, {k: v for k, v in body.items() if k != "status"}, goal_id=gid)
             return self._goal_dict(gid)
+
+    def resumes_waiting(self, machine: str, scope: Scope = ALL) -> list[dict]:
+        """The decisions and goals whose session on `machine` the resumer is still to wake, but waits to, because
+        something else runs it. A restarted resumer picks these up again: what it was told it has handled."""
+        cond, args = scope.where("space")
+        out = []
+        with self.lock:
+            for col, table in (("decision_id", "decisions"), ("goal_id", "goals")):
+                for row in self.conn.execute(
+                        f"SELECT * FROM {table} WHERE id IN (SELECT DISTINCT {col} FROM events WHERE "
+                        f"type='resume.waiting'){cond} ORDER BY id", args).fetchall():
+                    if table == "goals":
+                        p = self._proof_view(row["id"], row)
+                        resume, state = p and p.get("resume"), p and p.get("resume_state")
+                    else:
+                        resume, state = json.loads(row["resume"] or "null"), self._resume_state(row["id"], row)
+                    if resume and resume.get("machine") == machine and (state or {}).get("status") == "waiting":
+                        out.append({"id": row["id"], "trigger_seq": state["trigger_seq"], "reason":
+                                    (state.get("detail") or {}).get("reason")})
+        return out
 
     def resumer_heartbeat(self, body: dict, actor: str, scope: Scope = ALL) -> dict:
         machine = str(body.get("machine") or body.get("host") or "default")
@@ -2521,7 +2545,7 @@ class Store:
                     continue
                 states = [self._proof_view(row["id"], row)["resume_state"] if is_goal(row)
                           else self._resume_state(row["id"], row) for row in s["on"]]
-                if any(state["status"] in ("pending", "started") for state in states):
+                if any(state["status"] in (*WAKE_DUE, "started") for state in states):
                     continue  # still to be resumed with the news, or being resumed right now
                 due.append({k: s["resume"].get(k) for k in ("session_id", "agent", "machine", "cwd")}
                            | {"space": s["space"], "about": sorted(ids[False] + ids[True], key=lambda i: (i[0], int(i[2:])))})

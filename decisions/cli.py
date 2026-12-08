@@ -30,7 +30,7 @@ from . import agents
 from .config import STATE_DIR, load_config
 from .markdown import FIELDS
 from .store import (FILL_TRIGGERS, MAX_VISUAL, MAX_VISUALS, PROOF_RESUME_TRIGGERS, SPACE_COLORS, TOLD_EVENTS, VISUAL_TYPES, event_matches,
-                    script_hash)
+                    now_iso, script_hash)
 from .webhooks import verify
 
 EXIT_TIMEOUT = 124
@@ -183,6 +183,8 @@ def _summary(d: dict) -> str:
         r = d["resume"]
         lines.append(f"  resumes {r['agent']} session {r['session_id']} on {r['machine']}"
                      + (f" in {r['cwd']}" if r.get("cwd") else "") + " when decided")
+    if (d.get("resume_state") or {}).get("status") == "waiting":
+        lines.append(f"  resume waits: {d['resume_state']['detail'].get('reason')}")
     if d.get("resolution"):
         r = d["resolution"]
         chosen = ", ".join(f"{s}: {by_id[s]['label']}" if s in by_id else s for s in r["selected"])
@@ -1338,18 +1340,93 @@ def _goal_wakeup(g: dict) -> dict:
             "prompt": _goal_resume_prompt(g), "env": env}
 
 
-def _resume_when_free(client: Client, w: dict, command: str | None, log_dir: str, lock: threading.Lock):
-    """Wake the session once it isn't being woken already, if that's still the thing to tell it: by then it may
-    have been resumed by hand, or have something newer to hear, which its own wake-up tells it along with this."""
-    with lock:
-        x, goal = client.call("GET", w["path"]), w["path"].startswith("/api/goals/")
-        state = ((x.get("proof") or {}).get("resume_state") if goal else x.get("resume_state")) or {}
-        if (state.get("status"), state.get("trigger_seq")) != ("pending", w["state"]["trigger_seq"]):
+# Seconds between looks at whether a session that is open elsewhere has been closed (tests shorten it).
+RESUME_WAIT_POLL = float(os.environ.get("DECISIONS_RESUME_WAIT_POLL") or 15)
+
+
+class _Runs:
+    """The resumer's wake-ups in flight. One run per session at a time: a second waits for the first to finish,
+    and then tells it only what it hasn't heard. `running`: the run each session is in, to say what a wake-up
+    waits for. `idle`: threads that are only waiting, which a restart doesn't wait for (the server lists what
+    they waited on, so the restarted resumer picks it up again). `queued`: the wake-ups being handled, so one
+    picked up again isn't handled twice."""
+
+    def __init__(self):
+        self.mutex = threading.Lock()
+        self.locks: dict[str, threading.Lock] = {}
+        self.running: dict[str, dict] = {}
+        self.idle: set[threading.Thread] = set()
+        self.queued: set[str] = set()
+        self.restarting = False
+
+    def restart_now(self, work: list[threading.Thread]) -> bool:
+        """Whether nothing but waiting is in flight; if so, no run starts from now on."""
+        with self.mutex:
+            self.restarting = self.restarting or all(t in self.idle for t in work)
+            return self.restarting
+
+    def start_run(self) -> bool:
+        """A thread is done waiting and about to run something; False if the resumer is restarting instead."""
+        with self.mutex:
+            self.idle.discard(threading.current_thread())
+            return not self.restarting
+
+
+def _resume_when_free(client: Client, w: dict, command: str | None, log_dir: str, runs: _Runs):
+    """Wake the session once nothing else runs it, if that's still the thing to tell it: by then it may have been
+    resumed by hand, or have something newer to hear, which its own wake-up tells it along with this. Something
+    else runs it while a run of ours for another wake-up is still going, and while it's open somewhere: in the
+    desktop app, a terminal, or a `claude --resume` of the user's. Resuming it then would start a second copy of
+    it, which the user doesn't see, working in the same directory. Until then its state is `waiting`, and says why."""
+    me, sid, seq = threading.current_thread(), w["resume"]["session_id"], w["state"]["trigger_seq"]
+    with runs.mutex:
+        if w["path"] in runs.queued:
             return
-        _resume_one(client, (_goal_wakeup(x) if goal else _decision_wakeup(x)) | {"dirs": w["dirs"]}, command, log_dir)
+        runs.queued.add(w["path"])
+        runs.idle.add(me)
+        lock = runs.locks.setdefault(sid, threading.Lock())
+    said = None
+
+    def wait(why: str, **detail):
+        nonlocal said
+        if why != said:  # once per reason: the event log isn't a heartbeat
+            client.call("POST", f"{w['path']}/resume-events",
+                        {"status": "waiting", "trigger_seq": seq, "reason": why, **detail})
+            print(f"[resumer] {w['id']}: waiting, {why}", flush=True)
+            said = why
+
+    try:
+        while True:
+            if not lock.acquire(blocking=False):
+                if run := runs.running.get(sid):
+                    wait(f"{run['id']}'s resume of the same session is still running (pid {run['pid']}, since "
+                         f"{run['since']})", behind=run)
+                lock.acquire()
+            try:
+                x, goal = client.call("GET", w["path"]), w["path"].startswith("/api/goals/")
+                state = ((x.get("proof") or {}).get("resume_state") if goal else x.get("resume_state")) or {}
+                if state.get("status") not in ("pending", "waiting") or state.get("trigger_seq") != seq:
+                    return
+                if said is None and state["status"] == "waiting":
+                    said = (state.get("detail") or {}).get("reason")  # picked up again: don't say it twice
+                wake = (_goal_wakeup(x) if goal else _decision_wakeup(x)) | {"dirs": w["dirs"]}
+                if not (live := agents.live_session(sid, os.getpid())):
+                    if runs.start_run():
+                        _resume_one(client, wake, command, log_dir, runs)
+                    return
+            finally:
+                lock.release()
+            # Not delivered into the open session (no agent offers a way in), and not run beside it: the prompt
+            # goes with the reason, for the user to paste there, or it's resumed here once that session is closed.
+            wait(f"the session is open in {live['client']} (pid {live['pid']})", live=live, prompt=wake["prompt"])
+            time.sleep(RESUME_WAIT_POLL)
+    finally:
+        with runs.mutex:
+            runs.queued.discard(w["path"])
+            runs.idle.discard(me)
 
 
-def _resume_one(client: Client, w: dict, command: str | None, log_dir: str):
+def _resume_one(client: Client, w: dict, command: str | None, log_dir: str, runs: _Runs | None = None):
     """Run the agent's resume command for one wake-up (a decision's outcome, or a goal's proof agreed to or run), logging
     `resume.started` and then `resume.finished` / `resume.failed` against the event that triggered it."""
     seq = w["state"]["trigger_seq"]
@@ -1375,7 +1452,13 @@ def _resume_one(client: Client, w: dict, command: str | None, log_dir: str):
         report("started", pid=proc.pid, log=log)
         print(f"[resumer] {w['id']}: resuming {agent} session {w['resume']['session_id']} (pid {proc.pid}, log {log})",
               flush=True)
-        code = proc.wait()
+        if runs:
+            runs.running[w["resume"]["session_id"]] = {"id": w["id"], "pid": proc.pid, "since": now_iso()}
+        try:
+            code = proc.wait()
+        finally:
+            if runs:
+                runs.running.pop(w["resume"]["session_id"], None)
     with open(log) as fh:
         tail = fh.read()[-1500:]
     report("finished" if code == 0 else "failed", exit_code=code, log=log, output_tail=tail)
@@ -1523,14 +1606,15 @@ def _skip_fill(client: Client, d: dict) -> str | None:
     return f"{', '.join(polling)} is waiting on it live" if polling else None
 
 
-def _skip_live(client: Client, path: str, event_type: str) -> str | None:
-    """Why not to wake a session with what happened to its goal's proof, or a comment the user sent it: it's
-    still alive, in a `decide goal wait` or `decide wait` for that event. That wait wakes on the same event we're
+def _skip_live(client: Client, path: str, ev: dict) -> str | None:
+    """Why not to wake a session with what happened to its decision or its goal's proof, or a comment the user
+    sent it: it's still alive, in a `decide wait` or `decide goal wait` for that event. That wait wakes on the same event we're
     acting on, so one that just disconnected counts too; one that heard an earlier event and ended its turn
-    doesn't, however recently."""
+    doesn't, however recently, and nor does one the event was kept from (`decide resolve --silence poll:…`)."""
+    silenced = (ev.get("data") or {}).get("silenced") or ()
     polling = [x["actor"] for x in client.call("GET", f"{path}/listeners")["listeners"]
                if x["kind"] == "long-poll" and (x["connected"] or x["idle"] < LIVE_WAIT_GRACE)
-               and event_matches(x["events"], event_type)]
+               and event_matches(x["events"], ev["type"]) and f"poll:{x['actor']}" not in silenced]
     return f"{', '.join(polling)} is waiting on it live" if polling else None
 
 
@@ -1623,7 +1707,8 @@ def cmd_resumer_run(args):
     happened, asks a fork of it about the `decide` commands that failed in it: which were Decisions' doing."""
     client = Client(actor=os.environ.get("DECISIONS_ACTOR") or "resumer")
     update = _SelfUpdate(not args.no_update)
-    work: list[threading.Thread] = []  # resumes and proofs in flight: a restart waits for them
+    work: list[threading.Thread] = []  # resumes and proofs in flight: a restart waits for them, but not for waiting
+    runs = _Runs()
 
     def start(target, *a):
         work.append(threading.Thread(target=target, args=a, daemon=True))
@@ -1650,14 +1735,18 @@ def cmd_resumer_run(args):
     types = ",".join(["decision.resolved", *([] if args.no_expired else ["decision.expired"]),
                       *([] if args.no_fill else FILL_TRIGGERS), *([] if args.no_proofs else ["proof.requested"]),
                       *PROOF_RESUME_TRIGGERS, *TOLD_EVENTS])
-    # One wake-up per session at a time: a second (the user commented again) waits for the first to finish, and
-    # then tells it only what it hasn't heard.
-    session_locks: dict[str, threading.Lock] = {}
+
+    def wake_up(wake: dict):
+        dirs = _resume_dirs(wake["resume"])
+        command = args.command or agents.resume_command(wake["resume"]["agent"], overrides, dirs,
+                                                          wake["resume"].get("permissions"))
+        start(_resume_when_free, client, wake | {"dirs": dirs}, command, log_dir, runs)
+
     print(f"[resumer] {me}: watching {client.url} from event {cursor} for {types}; commands: {described}", flush=True)
     last_beat, restart = 0.0, False
     while True:
         work[:] = [t for t in work if t.is_alive()]
-        if restart and not work:
+        if restart and runs.restart_now(work):
             update.restart()
         if time.monotonic() - last_beat > 30:
             try:
@@ -1671,6 +1760,12 @@ def cmd_resumer_run(args):
                 restart = update.restart_due(client, beat.get("server_build"))
                 if restart:
                     continue
+                # What waits for a session to be closed, picked up again after a restart: its thread didn't last.
+                for x in client.call("GET", f"/api/resumer/waiting?machine={urllib.parse.quote(me)}")["waiting"]:
+                    if (path := f"/api/{'goals' if x['id'].startswith('G-') else 'decisions'}/{x['id']}") \
+                            not in runs.queued:
+                        x = client.call("GET", path)
+                        wake_up(_goal_wakeup(x) if path.startswith("/api/goals/") else _decision_wakeup(x))
                 if args.feedback or beat.get("feedback"):
                     due = client.call("GET", f"/api/feedback/due?machine={urllib.parse.quote(me)}")["sessions"]
                     for s in due:
@@ -1712,13 +1807,13 @@ def cmd_resumer_run(args):
                 g = client.call("GET", f"/api/goals/{ev['goal_id']}")
                 if ((g["proof"] or {}).get("resume_state") or {}).get("trigger"):
                     wake = _goal_wakeup(g)
-                    skip = _skip_live(client, wake["path"], ev["type"])
+                    skip = _skip_live(client, wake["path"], ev)
             else:
                 d = client.call("GET", f"/api/decisions/{ev['decision_id']}")
                 if d.get("resume_state"):
                     wake = _decision_wakeup(d)
                     skip = (_skip_fill(client, d) if ev["type"] in FILL_TRIGGERS else
-                            _skip_live(client, wake["path"], ev["type"]) if ev["type"] == "decision.told" else None)
+                            _skip_live(client, wake["path"], ev))
             state = wake and wake["state"] or {}
             # Sessions live on one machine; leave other machines' sessions to their own resumer.
             mine = wake and wake["resume"].get("machine") == me
@@ -1731,11 +1826,7 @@ def cmd_resumer_run(args):
                                 {"status": "skipped", "trigger_seq": ev["seq"], "reason": skip})
                     print(f"[resumer] {wake['id']}: not resuming, {skip}", flush=True)
                 else:
-                    dirs = _resume_dirs(wake["resume"])
-                    command = args.command or agents.resume_command(wake["resume"]["agent"], overrides, dirs,
-                                                                      wake["resume"].get("permissions"))
-                    lock = session_locks.setdefault(wake["resume"]["session_id"], threading.Lock())
-                    start(_resume_when_free, client, wake | {"dirs": dirs}, command, log_dir, lock)
+                    wake_up(wake)
             cursor = ev["seq"]
             _save_cursor(cursor_file, cursor, log)
         if not res["events"] and res["cursor"] > cursor:

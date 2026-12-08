@@ -13,6 +13,7 @@ import json
 import os
 import re
 import shlex
+import subprocess
 from dataclasses import dataclass
 
 
@@ -127,6 +128,75 @@ def _last(files: list[str], pattern: re.Pattern) -> str | None:
     except OSError:
         pass
     return None
+
+
+# Where a Claude Code session runs, from the `entrypoint` it records in its entry in ~/.claude/sessions.
+CLIENTS = {"claude-desktop": "the Claude desktop app", "cli": "a terminal", "claude-vscode": "VS Code",
+           "sdk-ts": "an Agent SDK app", "sdk-py": "an Agent SDK app"}
+
+
+def live_session(session_id: str, besides: int | None = None) -> dict | None:
+    """A process on this machine that has the session open right now, so resuming it would run a second copy of
+    it: one that Claude Code lists among its running sessions (~/.claude/sessions/<pid>.json, which is how the
+    desktop app's sessions show), or any process whose command line names the session (`claude --resume <id>`,
+    `codex resume <id>`). Processes under `besides` (the resumer, whose own runs and feedback forks name the
+    session too) don't count. {"pid", "client"}: where it runs, for saying so. None if there's none."""
+    if not session_id:
+        return None
+    try:
+        out = subprocess.run(["ps", "-axo", "pid=,ppid=,args="], capture_output=True, text=True, timeout=10).stdout
+    except (OSError, subprocess.SubprocessError):
+        out = ""
+    procs: dict[int, tuple[int, str]] = {}
+    for line in out.splitlines():
+        parts = line.split(None, 2)
+        if len(parts) >= 2 and parts[0].isdigit() and parts[1].isdigit():
+            procs[int(parts[0])] = (int(parts[1]), parts[2] if len(parts) > 2 else "")
+
+    def ours(pid: int) -> bool:
+        seen = set()
+        while pid in procs and pid not in seen and pid > 1:
+            if pid == besides:
+                return True
+            seen.add(pid)
+            pid = procs[pid][0]
+        return False
+
+    home = os.environ.get("CLAUDE_CONFIG_DIR") or os.path.expanduser("~/.claude")
+    for path in glob.glob(os.path.join(glob.escape(home), "sessions", "*.json")):
+        try:
+            with open(path) as fh:
+                s = json.load(fh)
+        except (OSError, ValueError):
+            continue
+        pid = s.get("pid") if isinstance(s, dict) and s.get("sessionId") == session_id else None
+        # An entry outlives a session that crashed: only a process that is still the one that wrote it counts.
+        if isinstance(pid, int) and pid in procs and not ours(pid) and _started(pid, s.get("procStart")):
+            return {"pid": pid, "client": CLIENTS.get(s.get("entrypoint"), s.get("entrypoint") or "Claude Code")}
+    named = {pid for pid, (_, args) in procs.items()
+             if any(t == session_id or t.endswith("=" + session_id) for t in args.split()) and not ours(pid)}
+    # The outermost of them: the desktop app runs each session's `claude` under a wrapper that names it too.
+    for pid in sorted(named):
+        if procs[pid][0] not in named:
+            args = procs[pid][1]
+            client = "the Claude desktop app" if "/Claude.app/" in args else f"`{os.path.basename(args.split()[0])}`"
+            return {"pid": pid, "client": client}
+    return None
+
+
+def _started(pid: int, when: str | None) -> bool:
+    """Whether process `pid` started at `when` (as `ps -o lstart` says it; Claude Code writes it in UTC), so it isn't
+    another that got its pid."""
+    if not when:
+        return True
+    said = []
+    for tz in ({"TZ": "UTC"}, {}):
+        try:
+            said.append(subprocess.run(["ps", "-o", "lstart=", "-p", str(pid)], capture_output=True, text=True,
+                                       timeout=10, env=os.environ | tz).stdout.split())
+        except (OSError, subprocess.SubprocessError):
+            return True
+    return not said[0] or when.split() in said
 
 
 def resume_command(agent: str, overrides: dict[str, str] | None = None, dirs: list[str] | None = None,

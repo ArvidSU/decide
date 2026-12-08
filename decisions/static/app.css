@@ -162,6 +162,7 @@ input[type="checkbox"]:focus-visible, input[type="radio"]:focus-visible { outlin
 .dot { display: inline-block; width: 6px; height: 6px; border-radius: 50%; background: var(--warn); }
 .dot.bad { background: var(--bad); }
 .dl-flag.bad { color: var(--bad); }
+.dl-flag.warn { color: var(--warn); }
 .list-empty { padding: 28px 12px; text-align: center; color: var(--muted); font-size: 13px; }
 
 /* status glyphs */

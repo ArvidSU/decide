@@ -580,6 +580,137 @@ class DecisionsTest(unittest.TestCase):
         self.assertEqual(len(open(out).read().strip().splitlines()), 2)
         self.assertEqual(self.call("GET", f"/api/decisions/{d3}")["resume_state"]["status"], "manual")
 
+    def test_a_live_session_is_found_by_its_registry_entry_or_command_line(self):
+        from decisions import agents
+        home = os.path.join(self.tmp, "claude")
+        os.makedirs(os.path.join(home, "sessions"))
+        old = os.environ.get("CLAUDE_CONFIG_DIR")
+        os.environ["CLAUDE_CONFIG_DIR"] = home
+        procs = []
+        try:
+            self.assertIsNone(agents.live_session("sess-none"))
+            # The desktop app's sessions are in Claude Code's list of running ones.
+            procs.append(subprocess.Popen(["sleep", "30"]))
+            with open(os.path.join(home, "sessions", f"{procs[-1].pid}.json"), "w") as fh:
+                json.dump({"pid": procs[-1].pid, "sessionId": "sess-app", "entrypoint": "claude-desktop"}, fh)
+            self.assertEqual(agents.live_session("sess-app"), {"pid": procs[-1].pid, "client": "the Claude desktop app"})
+            # An entry whose process has gone, or is another that got its pid, isn't a live session.
+            with open(os.path.join(home, "sessions", "999999.json"), "w") as fh:
+                json.dump({"pid": 999999, "sessionId": "sess-gone", "entrypoint": "cli"}, fh)
+            with open(os.path.join(home, "sessions", "other.json"), "w") as fh:
+                json.dump({"pid": procs[-1].pid, "sessionId": "sess-reused", "procStart": "Mon Jan  1 00:00:00 2001"}, fh)
+            self.assertIsNone(agents.live_session("sess-gone"))
+            self.assertIsNone(agents.live_session("sess-reused"))
+            # Any process whose command line names the session, like `claude --resume=<id>`...
+            procs.append(subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)", "--resume=sess-term"]))
+            for _ in range(50):
+                if found := agents.live_session("sess-term"):
+                    break
+                time.sleep(0.1)
+            self.assertEqual(found["pid"], procs[-1].pid)
+            # ...but not one of the resumer's own: its runs and feedback forks name the session too.
+            self.assertIsNone(agents.live_session("sess-term", besides=os.getpid()))
+        finally:
+            for p in procs:
+                p.kill(); p.wait()
+            if old is None:
+                os.environ.pop("CLAUDE_CONFIG_DIR")
+            else:
+                os.environ["CLAUDE_CONFIG_DIR"] = old
+
+    def test_resumer_doesnt_start_a_second_copy_of_a_session_that_runs_elsewhere(self):
+        home = os.path.join(self.tmp, "claude")
+        os.makedirs(os.path.join(home, "sessions"))
+        out = os.path.join(self.tmp, "resumed.txt")
+        env = os.environ | {"DECISIONS_URL": self.base, "PYTHONPATH": ROOT, "DECISIONS_MACHINE": "mb",
+                            "DECISIONS_STATE_DIR": os.path.join(self.tmp, "state"), "CLAUDE_CONFIG_DIR": home,
+                            "CLAUDE_CODE_SESSION_ID": "sess-w", "DECISIONS_RESUME_WAIT_POLL": "0.3"}
+        decide = lambda *a: subprocess.run([sys.executable, "-m", "decisions", *a], env=env, cwd=self.tmp,
+                                           capture_output=True, text=True)
+        get = lambda i: self.call("GET", f"/api/decisions/{i}")
+        def until(i, status, timeout=15):
+            for _ in range(int(timeout * 10)):
+                if get(i)["resume_state"]["status"] == status:
+                    break
+                time.sleep(0.1)
+            return get(i)["resume_state"]
+        def records():
+            if not os.path.exists(out):
+                return []
+            with open(out) as fh:
+                return [line.split("|", 1)[0] for line in fh.read().splitlines()]
+        start = lambda cmd: subprocess.Popen([sys.executable, "-m", "decisions", "resumer", "run", "--command", cmd],
+                                             env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        # The session is open in the desktop app.
+        app = subprocess.Popen(["sleep", "60"])
+        with open(os.path.join(home, "sessions", f"{app.pid}.json"), "w") as fh:
+            json.dump({"pid": app.pid, "sessionId": "sess-w", "entrypoint": "claude-desktop"}, fh)
+        resumer = start(f'echo "$DECISION_ID|$RESUME_PROMPT" >> {out}')
+        try:
+            resumer.stdout.readline()
+            time.sleep(0.3)
+            d1 = decide("create", "--title", "Pick one", "-o", "A", "-o", "B", "-q").stdout.strip()
+            self.call("POST", f"/api/decisions/{d1}/resolve", {"selected": ["2"], "note": "go"}, actor="me")
+            # Not resumed beside it: the state says where it runs, with the message to paste there.
+            st = until(d1, "waiting")
+            self.assertEqual(st["status"], "waiting")
+            self.assertEqual(st["detail"]["live"], {"pid": app.pid, "client": "the Claude desktop app"})
+            self.assertEqual(st["detail"]["reason"], f"the session is open in the Claude desktop app (pid {app.pid})")
+            self.assertTrue(st["detail"]["prompt"].startswith(f'[decisions] {d1} "Pick one" was resolved'))
+            self.assertIn(f"resume waits: the session is open in the Claude desktop app (pid {app.pid})",
+                          decide("get", d1).stdout)
+            self.assertEqual(self.call("GET", "/api/resumer/waiting?machine=mb")["waiting"],
+                             [{"id": d1, "trigger_seq": st["trigger_seq"], "reason": st["detail"]["reason"]}])
+            self.assertEqual(self.call("GET", "/api/resumer/waiting?machine=other")["waiting"], [])
+            time.sleep(1)
+            self.assertEqual(records(), [])
+            # A restarted resumer picks it up again, without saying it twice.
+            resumer.terminate(); resumer.wait()
+            resumer = start(f'sleep 2; echo "$DECISION_ID|$RESUME_PROMPT" >> {out}')
+            resumer.stdout.readline()
+            time.sleep(1.5)
+            # Closed in the app: now it's resumed here.
+            app.kill(); app.wait()
+            self.assertEqual(until(d1, "started")["status"], "started")
+            # Another outcome for the same session while that run goes on waits for it, and says so.
+            d2 = decide("create", "--title", "Second", "-o", "X", "-q").stdout.strip()
+            self.call("POST", f"/api/decisions/{d2}/resolve", {"selected": ["1"]}, actor="me")
+            st = until(d2, "waiting")
+            self.assertEqual(st["detail"]["behind"]["id"], d1)
+            self.assertIn(f"{d1}'s resume of the same session is still running", st["detail"]["reason"])
+            self.assertEqual(until(d1, "finished", 10)["status"], "finished")
+            self.assertEqual(until(d2, "finished", 10)["status"], "finished")
+            self.assertEqual(records(), [d1, d2])
+            waits = [e for e in self.call("GET", f"/api/decisions/{d1}/events")["events"] if e["type"] == "resume.waiting"]
+            self.assertEqual(len(waits), 1)
+            self.assertEqual(self.call("GET", "/api/resumer/waiting?machine=mb")["waiting"], [])
+            # Marked resumed while it waits (the user pasted the message into the open session): not run here.
+            app = subprocess.Popen(["sleep", "60"])
+            with open(os.path.join(home, "sessions", f"{app.pid}.json"), "w") as fh:
+                json.dump({"pid": app.pid, "sessionId": "sess-w", "entrypoint": "cli"}, fh)
+            d3 = decide("create", "--title", "Third", "-o", "Y", "-q").stdout.strip()
+            self.call("POST", f"/api/decisions/{d3}/resolve", {"selected": ["1"]}, actor="me")
+            self.assertEqual(until(d3, "waiting")["detail"]["live"]["client"], "a terminal")
+            self.call("POST", f"/api/decisions/{d3}/resume-events",
+                      {"status": "manual", "trigger_seq": get(d3)["resume_state"]["trigger_seq"]}, actor="me")
+            app.kill(); app.wait()
+            time.sleep(1.5)
+            self.assertEqual((records(), get(d3)["resume_state"]["status"]), ([d1, d2], "manual"))
+            # A session in `decide wait` hears the outcome there, so the resumer leaves it alone.
+            d4 = decide("create", "--title", "Fourth", "-o", "Z", "-q").stdout.strip()
+            waiter = subprocess.Popen([sys.executable, "-m", "decisions", "wait", d4], env=env,
+                                      stdout=subprocess.PIPE, text=True)
+            for _ in range(50):
+                if self.call("GET", f"/api/decisions/{d4}/listeners")["listeners"]:
+                    break
+                time.sleep(0.1)
+            self.call("POST", f"/api/decisions/{d4}/resolve", {"selected": ["1"]}, actor="me")
+            self.assertEqual(waiter.communicate(timeout=15)[0].splitlines()[0], "event: decision.resolved")
+            self.assertEqual(until(d4, "skipped")["status"], "skipped")
+        finally:
+            app.kill(); app.wait()
+            resumer.terminate(); resumer.wait()
+
     def test_resumer_reads_a_new_event_log_from_the_start(self):
         state = os.path.join(self.tmp, "state")
         os.makedirs(state)

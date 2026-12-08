@@ -758,6 +758,7 @@ function renderSidebar() {
       <div class="dl-meta">${meta}
         ${pending ? `<span class="dl-flag" title="Waiting for values asked of the requester"><span class="dot"></span>attrs</span>` : ""}
         ${["pending", "failed"].includes(d.resume_state?.status) && d.status === "resolved" ? `<span class="dl-flag bad" title="The requesting agent hasn't been resumed"><span class="dot bad"></span>not resumed</span>` : ""}
+        ${d.resume_state?.status === "waiting" ? `<span class="dl-flag warn" title="${esc(d.resume_state.detail?.reason || "")}"><span class="dot"></span>resume waits</span>` : ""}
         ${d.outdated_by?.length && d.status === "resolved" ? `<span class="dl-flag" title="${esc(d.outdated_by.join(", "))} changed after this was decided"><span class="dot"></span>outdated</span>` : ""}
         ${isWaiting(d) ? `<span class="dl-due" title="Can't be decided until ${esc(d.waiting_on.join(", "))} is">after ${esc(d.waiting_on[0])}</span>`
           : due ? `<span class="dl-due" title="Expires ${esc(fullTime(d.due_at))} unless decided">${until(d.due_at)}</span>`
@@ -1442,6 +1443,15 @@ function resumerState(rs, prefix) {
 }
 const resumerPath = (d) => "/api/resumer" + (d?.resume?.machine ? `?machine=${encodeURIComponent(d.resume.machine)}` : "");
 
+// Why the resumer holds off waking a session: it's open somewhere (the desktop app, a terminal), where a second,
+// headless copy of it would work unseen beside it; or the resumer is still running it for something else.
+function waitingText(st, agent, why = "") {
+  const x = st.detail || {};
+  if (x.live) return { live: true, text: `The ${agent} session is open in ${esc(x.live.client)} (pid ${esc(x.live.pid)}), so it isn't started a second time${why}. Copy the message and paste it into that session, then mark it resumed. Or close the session there, and it's resumed here.` };
+  if (x.behind) return { text: `${esc(x.behind.id)}'s resume of the same ${agent} session is still running (pid ${esc(x.behind.pid)}, since <span title="${esc(fullTime(x.behind.since))}">${ago(x.behind.since)}</span>). This one runs right after${why}, and tells it only what it hasn't heard.` };
+  return { text: esc(x.reason || "Something else runs the session.") };
+}
+
 // Is the requesting agent going to be picked back up? One status line, one recovery action, details folded away.
 function resumeHtml(d) {
   const r = d.resume, st = d.resume_state, rs = S.resumer || {};
@@ -1466,6 +1476,13 @@ function resumeHtml(d) {
       if (stale) { cls = "bad"; ic = "help"; title = "Not resumed"; text = `The ${agent} session${where} hasn't been picked up${why}${rs.online ? "" : " because the resumer is offline"}.`; actions = copyBtn(true) + `<button class="btn small ghost" data-action="mark-resumed">Mark resumed</button>`; }
       else { title = expired ? "Telling the agent it expired…" : told ? "Sending your comment…" : fill ? "Asking the agent…" : "Resuming…"; text = `Starting the ${agent} session${where}${why}.`; }
       break;
+    case "waiting": {
+      cls = "warn"; ic = "clock"; title = "Resume waits";
+      const w = waitingText(st, agent, why);
+      text = w.text;
+      if (w.live) actions = `<button class="btn small primary" data-action="copy-resume-prompt">${icon("copy", 14)}Copy message</button><button class="btn small ghost" data-action="mark-resumed">Mark resumed</button>`;
+      break;
+    }
     case "started": title = told ? "Agent working on your comment" : fill ? "Agent filling in" : "Agent working"; text = `Resumed the ${agent} session ${ago(st.since)}${why}.`; break;
     case "finished": cls = "ok"; ic = "check-circle"; title = "Agent resumed";
       text = `The ${agent} session ran ${ago(st.since)}${expired ? " and heard this expired" : why} and finished.${again ? " It resumes again when you decide." : ""}`; break;
@@ -1747,7 +1764,7 @@ const EVENT_ICONS = {
   "decision.cancelled": "ban", "decision.expired": "clock", "decision.commented": "message", "decision.told": "send", "options.added": "plus", "options.suggested": "plus", "options.updated": "pencil",
   "option.removed": "minus", "options.excluded": "x", "options.included": "undo", "attributes.requested": "help",
   "attributes.request_cancelled": "ban", "webhook.acked": "check", "webhook.redelivered": "send",
-  "decision.unblocked": "unlock", "dependency.changed": "link", "resume.started": "play", "resume.finished": "check", "resume.failed": "ban", "resume.skipped": "play", "resume.manual": "check",
+  "decision.unblocked": "unlock", "dependency.changed": "link", "resume.started": "play", "resume.finished": "check", "resume.failed": "ban", "resume.skipped": "play", "resume.manual": "check", "resume.waiting": "clock",
 };
 const EVENT_TONE = { "decision.resolved": "resolved", "decision.expired": "bad", "resume.failed": "bad" };
 
@@ -1796,6 +1813,7 @@ function eventText(e) {
     case "resume.finished": return "resumed the agent session";
     case "resume.failed": return `couldn't resume the agent session${x.error || x.exit_code != null ? quote(x.error || `exit ${x.exit_code}`) : ""}`;
     case "resume.skipped": return `left it to the live session to hear${x.reason ? quote(x.reason) : ""}`;
+    case "resume.waiting": return `held off resuming the agent session${x.reason ? quote(x.reason) : ""}`;
     case "resume.manual": return "resumed the agent session by hand";
     case "webhook.acked": return `acknowledged a webhook delivery`;
     case "webhook.redelivered": return `re-fired a webhook delivery`;
@@ -2135,6 +2153,7 @@ function goalEventText(e) {
     case "resume.finished": return "resumed the agent session";
     case "resume.failed": return `couldn't resume the agent session${quote(x.error || (x.exit_code != null ? `exit ${x.exit_code}` : ""))}`;
     case "resume.skipped": return `left it to the live session to hear${quote(x.reason)}`;
+    case "resume.waiting": return `held off resuming the agent session${quote(x.reason)}`;
     case "resume.manual": return "resumed the agent session by hand";
     default: return esc(e.type);
   }
@@ -2164,6 +2183,12 @@ function proofResumeHtml(p) {
       if (stale) { text = `<strong>The ${agent} session on ${esc(r.machine)} hasn't been told.</strong> Is that machine's resumer running?`; actions = copyBtn; }
       else text = `Telling the ${agent} session${told ? " your comment" : failed ? " to fix it" : agreed ? " to start" : " to carry on"}…`;
       break;
+    case "waiting": {
+      const w = waitingText(st, agent);
+      text = `<strong>Telling the ${agent} session waits.</strong> ${w.text}`;
+      if (w.live) actions = `<button class="btn small" data-action="goal-copy-prompt">${icon("copy", 14)}Copy message</button> <button class="btn small ghost" data-action="goal-mark-resumed">Mark resumed</button>`;
+      break;
+    }
     case "started": text = `The ${agent} session is ${told ? "working on your comment" : failed || agreed ? "working on it" : "carrying on"}, resumed ${ago(st.since)}.`; break;
     case "finished": text = `The ${agent} session was told ${ago(st.since)}.`; break;
     case "failed": text = `<strong>Resuming the ${agent} session failed</strong> ${ago(st.since)}${st.detail?.error ? `: ${esc(st.detail.error)}` : ""}. Tell it yourself.`; actions = copyBtn; break;
@@ -2821,11 +2846,16 @@ document.addEventListener("click", async (e) => {
     case "copy-gui-link": copy(`${location.origin}/#token=${encodeURIComponent(S.token)}`, "GUI link"); return;
     case "copy-resume": {
       await (d.resume_command ? copy(d.resume_command, "resume command") : copy(d.resume.session_id, "session ID"));
-      if (d.resume_state && ["pending", "failed"].includes(d.resume_state.status))
+      if (d.resume_state && ["pending", "waiting", "failed"].includes(d.resume_state.status))
         toast("Copied. Paste it in a terminal to resume.", { undo: () => markResumed(), undoLabel: "Mark resumed" });
       return;
     }
     case "mark-resumed": return markResumed();
+    case "copy-resume-prompt": {
+      await copy(d.resume_state.detail.prompt, "message");
+      toast(`Copied. Paste it into the session in ${d.resume_state.detail.live.client}.`, { undo: () => markResumed(), undoLabel: "Mark resumed" });
+      return;
+    }
     case "add-dep": return addDependency();
     case "add-goal": {
       const v = await pickGoal({ title: `What is ${d.id} a step toward?`, body: `<p>Linking decisions to goals puts them on the map, next to why they were made.</p>`,
@@ -2898,6 +2928,13 @@ document.addEventListener("click", async (e) => {
       return goalAct(() => api("POST", `/api/goals/${g.id}/proof/verdict`, { hash: g.proof.hash, passed: false, reason: v.reason, wrong_proof: v.why === "proof" }),
         v.why === "proof" ? "Failed: the agent proposes the proof anew" : "Failed: the agent fixes it");
     }
+    case "goal-copy-prompt": {
+      const st = S.goal.proof.resume_state;
+      await copy(st.detail.prompt, "message");
+      toast(`Copied. Paste it into the session in ${st.detail.live.client}.`, { undo: () => markGoalResumed(), undoLabel: "Mark resumed" });
+      return;
+    }
+    case "goal-mark-resumed": return markGoalResumed();
     case "goal-copy-resume": {
       const p = S.goal.proof;
       return p.resume_command ? copy(p.resume_command, "resume command") : copy(p.resume.session_id, "session ID");
@@ -2965,6 +3002,10 @@ async function addDependency() {
   return setDependencies([...d.depends_on, { decision: v }], "Dependency added");
 }
 
+function markGoalResumed() {
+  const g = S.goal;
+  return goalAct(() => api("POST", `/api/goals/${g.id}/resume-events`, { status: "manual", trigger_seq: g.proof.resume_state?.trigger_seq }), "Marked as resumed");
+}
 function markResumed() {
   const d = S.d;
   return act(() => api("POST", `/api/decisions/${d.id}/resume-events`, { status: "manual", trigger_seq: d.resume_state?.trigger_seq }), "Marked as resumed");

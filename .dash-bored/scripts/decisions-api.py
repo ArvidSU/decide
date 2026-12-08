@@ -163,7 +163,7 @@ def recent_list():
             picked = ", ".join(res.get("selected") or []) or "nothing"
             what = "picked " + picked
             state = {"finished": "success", "failed": "failed", "started": "running",
-                     "pending": "pending", "manual": "success"}.get(rs.get("status"), "done")
+                     "pending": "pending", "waiting": "warning", "manual": "success"}.get(rs.get("status"), "done")
         bits = [what, ago(d.get("resolved_at") or d.get("updated_at"))]
         if res.get("note"):
             bits.append("“%s”" % res["note"][:80])
