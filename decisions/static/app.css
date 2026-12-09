@@ -215,9 +215,21 @@ a.chip:hover { border-color: var(--border-strong); color: var(--text); text-deco
 .context { margin-top: 22px; font-size: 14.5px; line-height: 1.6; max-width: 76ch; }
 .context p { margin: 0 0 .6em; }
 .context p:last-child { margin-bottom: 0; }
-.context ul { margin: .3em 0 .6em; padding-left: 1.3em; }
+.context ul, .context ol { margin: .3em 0 .6em; padding-left: 1.3em; }
 .context li { margin: .15em 0; }
+.context li > ul, .context li > ol { margin: .15em 0; }
+.context li > p { margin: .4em 0 0; }
 .context pre { background: var(--sunken); padding: 10px 12px; border-radius: 8px; overflow-x: auto; }
+.context li > pre { margin: .4em 0; }
+.context blockquote { margin: .3em 0 .8em; padding: 2px 0 2px 14px; border-left: 3px solid var(--border-strong); }
+.context blockquote p { margin: 0 0 .5em; }
+.context blockquote p:last-child { margin-bottom: 0; }
+.context hr { border: 0; border-top: 1px solid var(--border); margin: 1em 0; }
+.md-h { font-weight: 650; line-height: 1.35; margin: 1.3em 0 .45em; color: var(--text); }
+.md-h:first-child { margin-top: 0; }
+h3.md-h { font-size: 18px; }
+h4.md-h { font-size: 16px; }
+h5.md-h, h6.md-h { font-size: 14.5px; }
 .md-table { overflow-x: auto; margin: .3em 0 .8em; }
 .md-table table { border-collapse: collapse; font-size: 13.5px; line-height: 1.45; }
 .md-table th, .md-table td { border: 1px solid var(--border-strong); padding: 6px 10px; text-align: left; vertical-align: top; }

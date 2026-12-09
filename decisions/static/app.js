@@ -352,12 +352,12 @@ function exportDecision(d) {
   refresh();
 }
 
+// The markdown the GUI renders: paragraphs (a single newline is a line break), # headings, - * + and 1. lists
+// (nested by indent), > quotes, ``` fences, --- rules and GFM pipe tables; inline code, **bold**, *italic* and links.
+// Blocks are read line by line, so a list, heading, quote or table doesn't need a blank line before it.
 function md(src) {
   if (!src) return "";
   const blocks = [];
-  // A fence opens and closes only at the start of a line, as in CommonMark: ``` inside a line is a code span.
-  src = src.replace(/^ {0,3}(`{3,})[^`\n]*\n([\s\S]*?)^ {0,3}\1`*[ \t]*$/gm,
-    (_, fence, code) => { blocks.push(code); return `\n\n\u0000${blocks.length - 1}\u0000\n\n`; }).replace(/^\n+|\n+$/g, "");
   // Code spans are set aside before emphasis and links, so a * or URL inside one stays literal.
   const inline = (t) => {
     const spans = [];
@@ -372,29 +372,90 @@ function md(src) {
       .replace(/(^|[\s(])(https?:\/\/[^\s<)\u0001]+)/g, '$1<a href="$2" target="_blank" rel="noopener">$2</a>')
       .replace(/\u0001(\d+)\u0001/g, (_, i) => `<code>${spans[+i]}</code>`);
   };
-  // A GFM pipe table: a header row, a delimiter row like |---|:--:|, then rows up to the end of the block.
+  // A GFM pipe table: a header row, a delimiter row like |---|:--:| with as many cells, then rows.
   // An escaped \| is a literal pipe; the delimiter row's colons set each column's alignment.
   const cells = (l) => l.trim().replace(/^\|/, "").replace(/(?<!\\)\|$/, "").split(/(?<!\\)\|/).map((c) => c.trim().replace(/\\\|/g, "|"));
   const isDelim = (l) => /\|/.test(l) && cells(l).every((c) => /^:?-+:?$/.test(c));
-  const table = (lines) => {
-    const align = cells(lines[1]).map((c) => c.endsWith(":") ? (c.startsWith(":") ? "center" : "right") : c.startsWith(":") ? "left" : "");
+  const table = (rows) => {
+    const align = cells(rows[1]).map((c) => c.endsWith(":") ? (c.startsWith(":") ? "center" : "right") : c.startsWith(":") ? "left" : "");
     const row = (l, tag) => "<tr>" + align.map((a, i) => `<${tag}${a ? ` style="text-align:${a}"` : ""}>${inline(cells(l)[i] ?? "")}</${tag}>`).join("") + "</tr>";
-    return `<div class="md-table"><table><thead>${row(lines[0], "th")}</thead><tbody>${lines.slice(2).map((l) => row(l, "td")).join("")}</tbody></table></div>`;
+    return `<div class="md-table"><table><thead>${row(rows[0], "th")}</thead><tbody>${rows.slice(2).map((l) => row(l, "td")).join("")}</tbody></table></div>`;
   };
-  const prose = (lines) => {
-    const t = lines.findIndex((l, i) => i + 1 < lines.length && /\|/.test(l) && isDelim(lines[i + 1]) && cells(l).length === cells(lines[i + 1]).length);
-    if (t < 0) return `<p>${lines.map(inline).join("<br>")}</p>`;
-    return (t ? prose(lines.slice(0, t)) : "") + table(lines.slice(t));
+  const BLANK = /^\s*$/, CODE = /^ *\u0000(\d+)\u0000\s*$/, HEAD = /^ {0,3}(#{1,6})[ \t]+(.*?)(?:[ \t]+#+)?[ \t]*$/;
+  const QUOTE = /^ {0,3}> ?/, ITEM = /^( *)([-*+]|\d{1,9}[.)])( +)(.*)$/, RULE = /^ {0,3}([-*_])(?:[ \t]*\1){2,}[ \t]*$/;
+  const indent = (l) => l.match(/^ */)[0].length;
+  const render = (text) => {
+    // A fence opens and closes only at the start of a line, as in CommonMark: ``` inside a line is a code span.
+    // It keeps its indent, so a fence inside a list item stays in the item.
+    text = text.replace(/^( *)(`{3,})[^`\n]*\n([\s\S]*?)^ *\2`*[ \t]*$/gm, (_, ind, fence, code) => {
+      blocks.push(code.replace(new RegExp(`^ {0,${ind.length}}`, "gm"), ""));
+      return `${ind}\u0000${blocks.length - 1}\u0000`;
+    });
+    const lines = text.split("\n");
+    const tableAt = (k) => k + 1 < lines.length && /\|/.test(lines[k]) && isDelim(lines[k + 1]) && cells(lines[k]).length === cells(lines[k + 1]).length;
+    // Whether line k starts a block, so it ends a paragraph. Only a list starting at 1 interrupts one, as in CommonMark.
+    const starts = (k) => {
+      const l = lines[k], item = l.match(ITEM);
+      return CODE.test(l) || HEAD.test(l) || QUOTE.test(l) || RULE.test(l) || tableAt(k) || (item && (!/\d/.test(item[2]) || parseInt(item[2]) === 1));
+    };
+    let out = "", i = 0;
+    while (i < lines.length) {
+      const l = lines[i];
+      let m;
+      if (BLANK.test(l)) { i++; continue; }
+      if ((m = l.match(CODE))) { out += `<pre>${esc(blocks[+m[1]])}</pre>`; i++; continue; }
+      if (RULE.test(l)) { out += "<hr>"; i++; continue; }
+      // # is the largest heading inside a page that already has its own title, so it's an <h3>.
+      if ((m = l.match(HEAD))) { const h = `h${Math.min(m[1].length + 2, 6)}`; out += `<${h} class="md-h">${inline(m[2])}</${h}>`; i++; continue; }
+      if (QUOTE.test(l)) {
+        const quoted = [];
+        while (i < lines.length && QUOTE.test(lines[i])) quoted.push(lines[i++].replace(QUOTE, ""));
+        out += `<blockquote>${render(quoted.join("\n"))}</blockquote>`;
+        continue;
+      }
+      if ((m = l.match(ITEM))) {
+        // Items at the first item's indent, of the same kind; deeper lines belong to the item before them.
+        const base = m[1].length, ordered = /\d/.test(m[2]), first = ordered ? parseInt(m[2]) : 1, items = [];
+        const sibling = (k) => { const n = k < lines.length && lines[k].match(ITEM); return n && n[1].length >= base && n[1].length < base + 2 && /\d/.test(n[2]) === ordered; };
+        while (true) {
+          const it = lines[i].match(ITEM), width = it[1].length + it[2].length + (it[3].length > 4 ? 1 : it[3].length);
+          const inside = Math.min(width, base + 2), body = [it[4]];
+          i++;
+          while (i < lines.length) {
+            if (BLANK.test(lines[i])) {
+              let j = i;
+              while (j < lines.length && BLANK.test(lines[j])) j++;
+              if (j === lines.length || indent(lines[j]) < inside) break;
+              while (i < j) { body.push(""); i++; }
+            } else if (indent(lines[i]) >= inside) body.push(lines[i++].replace(new RegExp(`^ {0,${width}}`), ""));
+            else if (!starts(i) && !ITEM.test(lines[i]) && !BLANK.test(body[body.length - 1])) body.push(lines[i++].trim()); // lazy continuation
+            else break;
+          }
+          // A one-paragraph item isn't wrapped in <p>.
+          items.push(`<li>${render(body.join("\n")).replace(/^<p>([\s\S]*?)<\/p>/, "$1")}</li>`);
+          let j = i;
+          while (j < lines.length && BLANK.test(lines[j])) j++;
+          if (!sibling(j)) break;
+          i = j;
+        }
+        out += ordered ? `<ol${first !== 1 ? ` start="${first}"` : ""}>${items.join("")}</ol>` : `<ul>${items.join("")}</ul>`;
+        continue;
+      }
+      if (tableAt(i)) {
+        const rows = [lines[i], lines[i + 1]];
+        i += 2;
+        while (i < lines.length && !BLANK.test(lines[i]) && !starts(i)) rows.push(lines[i++]);
+        out += table(rows);
+        continue;
+      }
+      const para = [l.trim()];
+      i++;
+      while (i < lines.length && !BLANK.test(lines[i]) && !starts(i)) para.push(lines[i++].trim());
+      out += `<p>${para.map(inline).join("<br>")}</p>`;
+    }
+    return out;
   };
-  return src.split(/\n{2,}/).map((para) => {
-    const code = para.match(/^\u0000(\d+)\u0000$/);
-    if (code) return `<pre>${esc(blocks[+code[1]])}</pre>`;
-    const lines = para.split("\n");
-    if (lines.every((l) => /^\s*[-*] /.test(l))) return "<ul>" + lines.map((l) => `<li>${inline(l.replace(/^\s*[-*] /, ""))}</li>`).join("") + "</ul>";
-    const h = para.match(/^(#{1,4}) (.*)$/);
-    if (h) return `<p><strong>${inline(h[2])}</strong></p>`;
-    return prose(lines);
-  }).join("");
+  return render(src);
 }
 
 // ------------------------------------------------------------------ attributes & filtering

@@ -4048,7 +4048,7 @@ class MarkdownRenderTest(unittest.TestCase):
     def test_fences_only_at_line_start(self):
         # Three backticks inside a line are a code span and don't swallow the sections after them.
         self.assertEqual(self.md("Run ```ls *``` first.\n\n## Next\n\nMore *text*."),
-                         "<p>Run <code>ls *</code> first.</p><p><strong>Next</strong></p><p>More <em>text</em>.</p>")
+                         '<p>Run <code>ls *</code> first.</p><h4 class="md-h">Next</h4><p>More <em>text</em>.</p>')
         self.assertEqual(self.md("Strip ``` from it.\n\nLater."), "<p>Strip ``` from it.</p><p>Later.</p>")
         self.assertEqual(self.md("Before:\n```sh\na *b*\n\nc\n```\nAfter *x*."),
                          "<p>Before:</p><pre>a *b*\n\nc\n</pre><p>After <em>x</em>.</p>")
@@ -4067,6 +4067,29 @@ class MarkdownRenderTest(unittest.TestCase):
         # Pipes without a delimiter row, or with a mismatched one, stay text.
         self.assertEqual(self.md("a | b\nc | d"), "<p>a | b<br>c | d</p>")
         self.assertEqual(self.md("a | b\n|---|---|---|"), "<p>a | b<br>|---|---|---|</p>")
+
+    def test_blocks_need_no_blank_line_before_them(self):
+        # A list, heading or quote right after a line of text, as agents write them.
+        self.assertEqual(self.md("Things to know:\n- **A:** one\n- B two\n## T1: x\n**FS-24** / SUP-23\n> Hi, `a*b` here\n>\n> Best,\n> Arvid"),
+                         "<p>Things to know:</p><ul><li><strong>A:</strong> one</li><li>B two</li></ul>"
+                         '<h4 class="md-h">T1: x</h4><p><strong>FS-24</strong> / SUP-23</p>'
+                         "<blockquote><p>Hi, <code>a*b</code> here</p><p>Best,<br>Arvid</p></blockquote>")
+        # Only a list starting at 1 interrupts a paragraph.
+        self.assertEqual(self.md("text\n2026. was fine\n1. one"), "<p>text<br>2026. was fine</p><ol><li>one</li></ol>")
+        self.assertEqual(self.md("a\n---\nb"), "<p>a</p><hr><p>b</p>")
+
+    def test_lists(self):
+        # Nested by indent; a blank line between items keeps the list; a deeper paragraph stays in its item.
+        self.assertEqual(self.md("1. one\n   - nested\n   - more\n2. two\n\n   para in two\n3. three\n\nAfter"),
+                         "<ol><li>one<ul><li>nested</li><li>more</li></ul></li><li>two<p>para in two</p></li>"
+                         "<li>three</li></ol><p>After</p>")
+        self.assertEqual(self.md("5. five\n6. six\n\n* star\n+ plus\nlazy"),
+                         '<ol start="5"><li>five</li><li>six</li></ol><ul><li>star</li><li>plus<br>lazy</li></ul>')
+
+    def test_fences_inside_lists_and_quotes(self):
+        self.assertEqual(self.md("- run\n  ```sh\n  ls *\n  ```\n- next\n\n> quote\n> ```\n> x *y*\n> ```"),
+                         "<ul><li>run<pre>ls *\n</pre></li><li>next</li></ul>"
+                         "<blockquote><p>quote</p><pre>x *y*\n</pre></blockquote>")
 
 
 if __name__ == "__main__":
