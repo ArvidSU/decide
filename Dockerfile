@@ -5,7 +5,9 @@
 #   docker run -d -p 8787:8787 -v decisions-data:/data --add-host=host.docker.internal:host-gateway \
 #     -e DECISIONS_TOKEN=... -e DECISIONS_BASE_URL=http://server:8787 decisions
 # --add-host lets webhooks reach agents on this same machine on Linux (Docker Desktop has it built in).
-FROM python:3.13-slim
+# The base comes from Google's mirror of Docker Hub, whose anonymous pull limit (shared by every
+# machine behind one address) would otherwise stop a deploy.
+FROM mirror.gcr.io/library/python:3.13-slim
 
 ENV PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1 \
