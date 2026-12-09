@@ -372,6 +372,20 @@ function md(src) {
       .replace(/(^|[\s(])(https?:\/\/[^\s<)\u0001]+)/g, '$1<a href="$2" target="_blank" rel="noopener">$2</a>')
       .replace(/\u0001(\d+)\u0001/g, (_, i) => `<code>${spans[+i]}</code>`);
   };
+  // A GFM pipe table: a header row, a delimiter row like |---|:--:|, then rows up to the end of the block.
+  // An escaped \| is a literal pipe; the delimiter row's colons set each column's alignment.
+  const cells = (l) => l.trim().replace(/^\|/, "").replace(/(?<!\\)\|$/, "").split(/(?<!\\)\|/).map((c) => c.trim().replace(/\\\|/g, "|"));
+  const isDelim = (l) => /\|/.test(l) && cells(l).every((c) => /^:?-+:?$/.test(c));
+  const table = (lines) => {
+    const align = cells(lines[1]).map((c) => c.endsWith(":") ? (c.startsWith(":") ? "center" : "right") : c.startsWith(":") ? "left" : "");
+    const row = (l, tag) => "<tr>" + align.map((a, i) => `<${tag}${a ? ` style="text-align:${a}"` : ""}>${inline(cells(l)[i] ?? "")}</${tag}>`).join("") + "</tr>";
+    return `<div class="md-table"><table><thead>${row(lines[0], "th")}</thead><tbody>${lines.slice(2).map((l) => row(l, "td")).join("")}</tbody></table></div>`;
+  };
+  const prose = (lines) => {
+    const t = lines.findIndex((l, i) => i + 1 < lines.length && /\|/.test(l) && isDelim(lines[i + 1]) && cells(l).length === cells(lines[i + 1]).length);
+    if (t < 0) return `<p>${lines.map(inline).join("<br>")}</p>`;
+    return (t ? prose(lines.slice(0, t)) : "") + table(lines.slice(t));
+  };
   return src.split(/\n{2,}/).map((para) => {
     const code = para.match(/^\u0000(\d+)\u0000$/);
     if (code) return `<pre>${esc(blocks[+code[1]])}</pre>`;
@@ -379,7 +393,7 @@ function md(src) {
     if (lines.every((l) => /^\s*[-*] /.test(l))) return "<ul>" + lines.map((l) => `<li>${inline(l.replace(/^\s*[-*] /, ""))}</li>`).join("") + "</ul>";
     const h = para.match(/^(#{1,4}) (.*)$/);
     if (h) return `<p><strong>${inline(h[2])}</strong></p>`;
-    return `<p>${lines.map(inline).join("<br>")}</p>`;
+    return prose(lines);
   }).join("");
 }
 

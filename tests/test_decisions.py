@@ -4053,6 +4053,21 @@ class MarkdownRenderTest(unittest.TestCase):
         self.assertEqual(self.md("Before:\n```sh\na *b*\n\nc\n```\nAfter *x*."),
                          "<p>Before:</p><pre>a *b*\n\nc\n</pre><p>After <em>x</em>.</p>")
 
+    def test_pipe_tables(self):
+        self.assertEqual(self.md("| Where | What |\n|---|---|\n| API | With an **empty** `auth.secret` |\n| Auth | x \\| y |"),
+                         '<div class="md-table"><table><thead><tr><th>Where</th><th>What</th></tr></thead><tbody>'
+                         "<tr><td>API</td><td>With an <strong>empty</strong> <code>auth.secret</code></td></tr>"
+                         "<tr><td>Auth</td><td>x | y</td></tr></tbody></table></div>")
+        # Alignment from the delimiter row, outer pipes optional, short rows padded; a table may follow a line of text.
+        self.assertEqual(self.md("Exposed:\na | b | c\n:-- | --: | :-:\n1 | 2"),
+                         '<p>Exposed:</p><div class="md-table"><table><thead><tr><th style="text-align:left">a</th>'
+                         '<th style="text-align:right">b</th><th style="text-align:center">c</th></tr></thead><tbody>'
+                         '<tr><td style="text-align:left">1</td><td style="text-align:right">2</td>'
+                         '<td style="text-align:center"></td></tr></tbody></table></div>')
+        # Pipes without a delimiter row, or with a mismatched one, stay text.
+        self.assertEqual(self.md("a | b\nc | d"), "<p>a | b<br>c | d</p>")
+        self.assertEqual(self.md("a | b\n|---|---|---|"), "<p>a | b<br>|---|---|---|</p>")
+
 
 if __name__ == "__main__":
     unittest.main()

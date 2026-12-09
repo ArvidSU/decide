@@ -218,6 +218,10 @@ a.chip:hover { border-color: var(--border-strong); color: var(--text); text-deco
 .context ul { margin: .3em 0 .6em; padding-left: 1.3em; }
 .context li { margin: .15em 0; }
 .context pre { background: var(--sunken); padding: 10px 12px; border-radius: 8px; overflow-x: auto; }
+.md-table { overflow-x: auto; margin: .3em 0 .8em; }
+.md-table table { border-collapse: collapse; font-size: 13.5px; line-height: 1.45; }
+.md-table th, .md-table td { border: 1px solid var(--border-strong); padding: 6px 10px; text-align: left; vertical-align: top; }
+.md-table th { background: var(--sunken); font-weight: 600; }
 .links { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 14px; }
 
 .btn { display: inline-flex; align-items: center; justify-content: center; gap: 6px; height: 32px; padding: 0 12px; border-radius: 8px; border: 1px solid var(--border); background: var(--panel); cursor: pointer; white-space: nowrap; font-size: 13.5px; font-weight: 500; box-shadow: var(--shadow-sm); transition: background .12s, border-color .12s, color .12s; text-decoration: none !important; color: var(--text); }
