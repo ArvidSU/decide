@@ -46,7 +46,8 @@ Make it easy to decide:
 - **Selection rules:** the default is to pick exactly one. Use `"max_select": null` for any number, or set `min_select`/`max_select`.
 - **Retries:** set `"idempotency_key"` if you might retry the request.
 - **Deadline:** an undecided decision **expires** after 4 days by default (the server's `deadline_days`). Expired means the user didn't consider it important enough to answer. If the question is really time-bound, set `"due_at"` (ISO 8601) or `decide create --due 36h`. Don't set long deadlines just to avoid expiry. If you learn afterwards that the user needs longer (a meeting next week, say), move it with `decide edit D-12 --due 9d`; `decide edit` also changes `--title` and `--context`.
-- **Images and links:** options can have `url` and `image`. With images, the GUI shows a card view.
+- **Show, don't only tell.** When the choice is about how something looks or fits together, attach **visuals** to the decision: `decide create --visual PATH[=CAPTION]` (repeatable; png, jpg, gif, webp, svg, or a self-contained HTML page): a mockup of each layout, a diagram of each architecture, a screenshot of the bug, a chart of the numbers. Render diagrams and charts to SVG or HTML yourself; HTML runs sandboxed and can't load anything from the network, so inline its CSS, scripts, fonts and images. They're shown under the context; write `![caption](PATH)` in the context to show one at that spot instead. `decide edit D-12 --visual PATH` adds one or replaces the one at that path, `--drop-visual PATH` removes one.
+- **Images and links:** options can have `url` and `image`. An option's `--image` is a URL or an image file here, which `decide` attaches to the decision as a visual (in JSON, `"image": "PATH"` names one of the decision's visuals, and `decide create --json` attaches a file there too). With images, the GUI shows a card view.
 
 **If you can't pass JSON** (no file you may write, and a heredoc or `--json -` is refused, as it often is in a resumed or sandboxed session), use flags, which can say everything the options need. `--option` starts an option, and the flags after it describe it, up to the next `--option`:
 
@@ -57,7 +58,7 @@ decide create -q --title "Which caching strategy for /search?" --context "p95 is
   --unit effort_days=days --better effort_days=lower --unit p95_ms=ms --better p95_ms=lower --attr-label p95_ms="Est. p95"
 ```
 
-`--estimate` marks a value as estimated, `--unknown KEY=why` one you can't determine, and `--url` gives an option its link. Don't squeeze trade-offs into labels ("… (recommended)") or the context because flags seemed too limited: each option's description and attributes are what the user compares.
+`--estimate` marks a value as estimated, `--unknown KEY=why` one you can't determine, `--url` gives an option its link and `--image` its picture. Don't squeeze trade-offs into labels ("… (recommended)") or the context because flags seemed too limited: each option's description and attributes are what the user compares.
 
 Then tell the user the ID and link in one line, and don't also ask the question in chat.
 

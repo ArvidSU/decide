@@ -355,22 +355,27 @@ function exportDecision(d) {
 // The markdown the GUI renders: paragraphs (a single newline is a line break), # headings, - * + and 1. lists
 // (nested by indent), > quotes, ``` fences, --- rules and GFM pipe tables; inline code, **bold**, *italic* and links.
 // Blocks are read line by line, so a list, heading, quote or table doesn't need a blank line before it.
-function md(src) {
+// With `visual`, ![caption](path) is what visual(path, caption) makes of it (null leaves it as it's written).
+function md(src, visual) {
   if (!src) return "";
   const blocks = [];
-  // Code spans are set aside before emphasis and links, so a * or URL inside one stays literal.
+  const unesc = (t) => t.replace(/&(amp|lt|gt|quot|#39);/g, (_, c) => ({ amp: "&", lt: "<", gt: ">", quot: '"', "#39": "'" }[c]));
+  // Code spans, and then images, are set aside before emphasis and links, so a * or URL inside one stays literal.
   const inline = (t) => {
     const spans = [];
+    const keep = (html) => { spans.push(html); return `\u0001${spans.length - 1}\u0001`; };
     return esc(t)
-      .replace(/(?<!`)(`+)(?!`)(.+?)(?<!`)\1(?!`)/g, (_, ticks, code) => {
-        spans.push(/^ .*[^ ].* $/.test(code) ? code.slice(1, -1) : code);
-        return `\u0001${spans.length - 1}\u0001`;
+      .replace(/(?<!`)(`+)(?!`)(.+?)(?<!`)\1(?!`)/g, (_, ticks, code) =>
+        keep(`<code>${/^ .*[^ ].* $/.test(code) ? code.slice(1, -1) : code}</code>`))
+      .replace(/!\[([^\]]*)\]\(([^)\s\u0001]+)\)/g, (m, alt, path) => {
+        const html = visual?.(unesc(path), unesc(alt));
+        return html == null ? m : keep(html);
       })
       .replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>")
       .replace(/(^|[^*])\*([^*\s][^*]*)\*/g, "$1<em>$2</em>")
       .replace(/\[([^\]]+)\]\((https?:\/\/[^)\s\u0001]+)\)/g, '<a href="$2" target="_blank" rel="noopener">$1</a>')
       .replace(/(^|[\s(])(https?:\/\/[^\s<)\u0001]+)/g, '$1<a href="$2" target="_blank" rel="noopener">$2</a>')
-      .replace(/\u0001(\d+)\u0001/g, (_, i) => `<code>${spans[+i]}</code>`);
+      .replace(/\u0001(\d+)\u0001/g, (_, i) => spans[+i]);
   };
   // A GFM pipe table: a header row, a delimiter row like |---|:--:| with as many cells, then rows.
   // An escaped \| is a literal pipe; the delimiter row's colons set each column's alignment.
@@ -1244,6 +1249,7 @@ function renderDecision() {
     main.scrollTop = scroll;
     bindDecision();
   });
+  hydrateVisuals(main);
   syncPopModal();
   const shown = `${visible.length} of ${d.options.length} options shown`;
   if (S.lastShown && S.lastShown !== shown && S.lastShownId === d.id) announce(shown);
@@ -1274,8 +1280,8 @@ function renderClosed(d) {
       <span class="spacer"></span>
       ${others.length ? `<a class="btn ghost" href="/d/${esc(others[0].id)}" data-nav title="${esc(others[0].title)}">Next open: ${esc(others[0].id)}${icon("arrow-right", 15)}</a>` : ""}
     </div>
-    ${d.context || linksHtml(d) ? `<section class="block"><div class="block-head"><h2>Context</h2></div>
-      ${d.context ? `<div class="context" style="margin-top:0">${md(d.context)}</div>` : ""}${linksHtml(d)}</section>` : ""}
+    ${d.context || d.visuals.length || linksHtml(d) ? `<section class="block"><div class="block-head"><h2>Context</h2></div>
+      ${contextHtml(d, true)}${linksHtml(d)}</section>` : ""}
     ${depsHtml(d)}
     ${d.options.length ? `<section class="block">${closedOptionsHtml(d)}</section>` : ""}
     <section class="block">${activityHtml(d)}</section>
@@ -1285,6 +1291,7 @@ function renderClosed(d) {
     main.scrollTop = scroll;
     bindComments(`/api/decisions/${d.id}`, act);
   });
+  hydrateVisuals(main);
   bindTagInput("decision");
 }
 
@@ -1370,7 +1377,7 @@ function closedOptionsHtml(d) {
   const head = `<div class="block-head"><h2>Options</h2><span class="count">${d.options.length} considered${excludedCount ? `, ${excludedCount} ruled out` : ""}</span></div>`;
   if (narrow.matches) return head + `<div class="cards readonly">${opts.map((o) => `
     <div class="card ${chosen.has(o.id) ? "selected" : ""} ${o.excluded ? "excluded" : ""}">
-      ${o.image ? `<img class="hero" src="${esc(o.image)}" alt="" loading="lazy">` : ""}
+      ${optImgHtml(o, "hero")}
       <div class="body">${chosen.has(o.id) ? `<span class="sel-badge">${icon("check", 13)}Selected</span>` : ""}<div class="top"><div class="opt-label">${o.url ? `<a href="${esc(o.url)}" target="_blank" rel="noopener">${esc(o.label)}</a>` : esc(o.label)}${suggestedTag(o)}</div></div>
         ${o.description ? `<div class="opt-desc">${esc(o.description)}</div>` : ""}
         ${o.excluded ? `<div class="opt-desc">Ruled out${o.exclude_reason ? `: ${esc(o.exclude_reason)}` : ""}</div>` : ""}
@@ -1382,7 +1389,7 @@ function closedOptionsHtml(d) {
       <tbody>${opts.map((o) => `
         <tr class="${chosen.has(o.id) ? "selected" : ""} ${o.excluded ? "excluded" : ""}">
           <td class="check">${chosen.has(o.id) ? `<span class="picked" title="Picked">${icon("check-circle", 18)}</span>` : ""}</td>
-          <td class="label">${o.image ? `<img class="thumb" src="${esc(o.image)}" alt="" loading="lazy">` : ""}
+          <td class="label">${optImgHtml(o, "thumb")}
             <div class="opt-label">${o.url ? `<a href="${esc(o.url)}" target="_blank" rel="noopener">${esc(o.label)}</a>` : esc(o.label)}${suggestedTag(o)}${chosen.has(o.id) ? `<span class="sr-only"> (picked)</span>` : ""}</div>
             ${o.description ? `<div class="opt-desc">${esc(o.description)}</div>` : ""}
             ${o.excluded ? `<div class="opt-desc">Ruled out${o.exclude_reason ? `: ${esc(o.exclude_reason)}` : ""}</div>` : ""}</td>
@@ -1414,8 +1421,32 @@ function headerHtml(d) {
       ${towardHtml(d)}
       ${issuesHtml("decision", d)}
     </div>
-    ${d.context ? `<div class="context">${md(d.context)}</div>` : ""}
+    ${contextHtml(d)}
     ${linksHtml(d)}`;
+}
+
+// A decision's context and what it shows: a visual its markdown places with ![caption](path) is shown there,
+// one an option shows is shown with the option, and the others follow the context.
+function contextHtml(d, flush) {
+  const of = `decisions/${d.id}`, byPath = new Map(d.visuals.map((v) => [v.path, v])), placed = new Set();
+  const text = md(d.context, (path, alt) => {
+    const v = byPath.get(path);
+    if (!v) return null;
+    placed.add(path);
+    return visualHtml(alt ? { ...v, caption: alt } : v, of, true);
+  });
+  const shownByOptions = new Set(d.options.map((o) => o.image));
+  const rest = d.visuals.filter((v) => !placed.has(v.path) && !shownByOptions.has(v.path));
+  return (text ? `<div class="context"${flush ? ` style="margin-top:0"` : ""}>${text}</div>` : "")
+    + (rest.length ? `<div class="visuals" aria-label="What the decision shows">${rest.map((v) => visualHtml(v, of)).join("")}</div>` : "");
+}
+
+// An option's picture: a link, or one of its decision's visuals (fetched with the token by hydrateVisuals).
+function optImgHtml(o, cls) {
+  if (!o.image) return "";
+  if (/^(https?:\/\/|data:image\/)/i.test(o.image)) return `<img class="${cls}" src="${esc(o.image)}" alt="" loading="lazy">`;
+  const v = S.d.visuals.find((x) => x.path === o.image);
+  return v ? `<img class="${cls}" data-file="${esc(v.sha256)}" data-of="decisions/${esc(S.d.id)}" alt="">` : "";
 }
 
 // Open decisions expire at their deadline. Keep the countdown and its consequence in plain view.
@@ -1670,7 +1701,7 @@ function tableHtml({ metas, visible, best }, single) {
     <tbody>${visible.map((o, i) => `
       <tr class="opt ${S.selection.has(o.id) ? "selected" : ""} ${S.focus === i ? "focus" : ""}" data-option="${esc(o.id)}">
         <td class="check"><span class="pick-hit"><input class="pick" type="${single ? "radio" : "checkbox"}" name="pick" data-pick="${esc(o.id)}" ${S.selection.has(o.id) ? "checked" : ""} aria-label="Select ${esc(o.label)}"></span></td>
-        <td class="label">${o.image ? `<img class="thumb" src="${esc(o.image)}" alt="" loading="lazy">` : ""}
+        <td class="label">${optImgHtml(o, "thumb")}
           <div class="opt-label">${o.url ? `<a href="${esc(o.url)}" target="_blank" rel="noopener">${esc(o.label)}</a>` : esc(o.label)}${suggestedTag(o)}</div>
           ${o.description ? `<div class="opt-desc">${esc(o.description)}</div>` : ""}</td>
         ${cols.map((m) => {
@@ -1688,7 +1719,7 @@ function cardsHtml({ metas, visible, best }, single) {
   const cols = metas.filter((m) => m.type !== "image");
   return `<div class="cards">${visible.map((o, i) => `
     <div class="card ${S.selection.has(o.id) ? "selected" : ""} ${S.focus === i ? "focus" : ""}" data-option="${esc(o.id)}">
-      ${o.image ? `<img class="hero" src="${esc(o.image)}" alt="" loading="lazy">` : ""}
+      ${optImgHtml(o, "hero")}
       <div class="body">
         <div class="top"><span class="pick-hit"><input class="pick" type="${single ? "radio" : "checkbox"}" name="pick" data-pick="${esc(o.id)}" ${S.selection.has(o.id) ? "checked" : ""} aria-label="Select ${esc(o.label)}"></span>
           <div class="opt-label">${o.url ? `<a href="${esc(o.url)}" target="_blank" rel="noopener">${esc(o.label)}</a>` : esc(o.label)}${suggestedTag(o)}</div>
@@ -2304,19 +2335,22 @@ function proofChangesHtml(p) {
     }).join("")}</details>`;
 }
 
-// A visual of a proof (an image or HTML page an agent made). Its bytes are fetched with the token and put in
-// place by hydrateVisuals; HTML only ever runs in a sandboxed frame, so it can't act as you.
-function visualHtml(v) {
+// A visual of a proof or a decision (an image or HTML page an agent made); `of` is whose ("goals/G-3",
+// "decisions/D-5"). Its bytes are fetched with the token and put in place by hydrateVisuals; HTML only ever runs
+// in a sandboxed frame, so it can't act as you. `inline` is one placed in markdown, inside a paragraph.
+function visualHtml(v, of = `goals/${S.goal?.id}`, inline = false) {
   const label = v.caption || v.path;
-  return `<figure class="visual" data-visual="${esc(v.sha256)}" data-type="${esc(v.content_type)}">
-    <div class="v-frame" role="button" tabindex="0" data-action="visual-open" data-sha="${esc(v.sha256)}" data-type="${esc(v.content_type)}" data-label="${esc(label)}" title="Open it larger" aria-label="Open ${esc(label)} larger"></div>
-    <figcaption>${v.caption ? `${esc(v.caption)} <span class="muted">· ${esc(v.path)}</span>` : `<code>${esc(v.path)}</code>`}</figcaption></figure>`;
+  const [box, frame, cap] = inline ? ["span", "span", "span"] : ["figure", "div", "figcaption"];
+  return `<${box} class="visual${inline ? " md-visual" : ""}" data-visual="${esc(v.sha256)}" data-type="${esc(v.content_type)}">
+    <${frame} class="v-frame" role="button" tabindex="0" data-action="visual-open" data-of="${esc(of)}" data-sha="${esc(v.sha256)}" data-type="${esc(v.content_type)}" data-label="${esc(label)}" title="Open it larger" aria-label="Open ${esc(label)} larger"></${frame}>
+    <${cap} class="v-cap">${v.caption ? `${esc(v.caption)} <span class="muted">· ${esc(v.path)}</span>` : `<code>${esc(v.path)}</code>`}</${cap}></${box}>`;
 }
 
 const visualFiles = new Map();  // sha256 -> Promise<{type, url, text}>
-function visualFile(sha) {
+function visualFile(sha, of) {
   if (!visualFiles.has(sha)) visualFiles.set(sha, (async () => {
-    const res = await fetch(`/api/goals/${encodeURIComponent(S.goal.id)}/files/${sha}`, { headers: S.token ? { Authorization: "Bearer " + S.token } : {} });
+    const [kind, id] = of.split("/");
+    const res = await fetch(`/api/${kind}/${encodeURIComponent(id)}/files/${sha}`, { headers: S.token ? { Authorization: "Bearer " + S.token } : {} });
     if (!res.ok) throw new Error(res.statusText);
     const blob = await res.blob();
     return blob.type.startsWith("text/html") ? { html: await blob.text() } : { url: URL.createObjectURL(blob) };
@@ -2334,15 +2368,18 @@ function visualMedia(f, label) {
 }
 function hydrateVisuals(root) {
   root.querySelectorAll(".visual .v-frame:empty").forEach(async (el) => {
-    try { el.innerHTML = visualMedia(await visualFile(el.dataset.sha), el.dataset.label); }
+    try { el.innerHTML = visualMedia(await visualFile(el.dataset.sha, el.dataset.of), el.dataset.label); }
     catch { el.innerHTML = `<span class="muted">Couldn't load it</span>`; }
+  });
+  root.querySelectorAll("img[data-file]:not([src])").forEach(async (el) => {
+    try { el.src = (await visualFile(el.dataset.file, el.dataset.of)).url; } catch { el.remove(); }
   });
 }
 document.addEventListener("keydown", (e) => {
   if ((e.key === "Enter" || e.key === " ") && e.target.matches?.(".v-frame")) { e.preventDefault(); openVisual(e.target); }
 });
 async function openVisual(a) {
-  const { sha, type, label } = a.dataset, html = type === "text/html";
+  const { sha, of, type, label } = a.dataset, html = type === "text/html";
   const dlg = document.createElement("dialog");
   dlg.className = "dialog viewer";
   dlg.setAttribute("aria-label", label);
@@ -2359,7 +2396,7 @@ async function openVisual(a) {
     dlg.querySelector(".v-media").style.width = b.dataset.w ? `${b.dataset.w}px` : "";
   });
   dlg.showModal();
-  try { dlg.querySelector(".viewer-body").innerHTML = visualMedia(await visualFile(sha), label); }
+  try { dlg.querySelector(".viewer-body").innerHTML = visualMedia(await visualFile(sha, of), label); }
   catch { dlg.querySelector(".viewer-body").innerHTML = `<p class="muted">Couldn't load it.</p>`; }
 }
 

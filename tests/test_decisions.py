@@ -419,6 +419,91 @@ class DecisionsTest(unittest.TestCase):
         self.assertEqual(p.returncode, 2)
         self.assertIn("put it after the --option", p.stderr)
 
+    def test_a_decision_shows_visuals_and_options_show_them_as_images(self):
+        import hashlib
+        png, page = b"\x89PNG\r\n\x1a\nmock", b"<!doctype html><h1>Flow</h1>"
+        d = self.create(context="Compare the two.\n\n![The flow](flow.html)", visuals=[
+            self.visual("mock/a.png", png, "Layout A"), self.visual("flow.html", page)], options=[
+            {"label": "A", "image": "mock/a.png"}, {"label": "B", "image": "https://example.com/b.png"}])
+        self.assertEqual(d["visuals"], [
+            {"path": "mock/a.png", "caption": "Layout A", "content_type": "image/png",
+             "sha256": hashlib.sha256(png).hexdigest(), "size": len(png)},
+            {"path": "flow.html", "caption": "", "content_type": "text/html",
+             "sha256": hashlib.sha256(page).hexdigest(), "size": len(page)}])
+        self.assertEqual([o["image"] for o in d["options"]], ["mock/a.png", "https://example.com/b.png"])
+        created = self.call("GET", f"/api/decisions/{d['id']}/events")["events"][0]
+        self.assertNotIn("content_base64", json.dumps(created["data"]))  # the log has the hashes, not the bytes
+
+        # Served only through a decision that has it, sandboxed like a proof's.
+        status, headers, body = self.fetch_file(d["id"], d["visuals"][1]["sha256"])
+        self.assertEqual((status, body, headers["Content-Type"]), (200, page, "text/html; charset=utf-8"))
+        self.assertTrue(headers["Content-Security-Policy"].startswith("sandbox allow-scripts; default-src 'none'"))
+        other = self.create()["id"]
+        self.assertEqual(self.fetch_file(other, d["visuals"][0]["sha256"])[0], 404)
+        self.assertEqual(self.fetch_file(d["id"], "../etc")[0], 404)
+
+        # An option's image is a URL or an image among the visuals: not a page, not a file it doesn't have.
+        for image in ("flow.html", "missing.png"):
+            err = self.call("POST", f"/api/decisions/{d['id']}/options", {"label": "C", "image": image}, expect=400)
+            self.assertIn("attach it to the decision as a visual first", err["error"])
+        self.call("PATCH", f"/api/decisions/{d['id']}/options", [{"id": "2", "image": "mock/a.png"}], expect=200)
+        self.assertIn("neither a URL", self.call("POST", "/api/decisions", {"title": "T", "options": [
+            {"label": "A", "image": "a.png"}]}, expect=400)["error"])
+
+        # Changing them adds, replaces by path and removes; the replaced file stays reachable through the log.
+        newer = b"\x89PNG\r\n\x1a\nnewer"
+        d = self.call("PATCH", f"/api/decisions/{d['id']}", {"visuals": [self.visual("mock/a.png", newer), self.visual(
+            "c.svg", b"<svg/>")], "remove_visuals": ["flow.html"]}, expect=200)
+        self.assertEqual([(v["path"], v["content_type"], v["caption"]) for v in d["visuals"]],
+                         [("mock/a.png", "image/png", ""), ("c.svg", "image/svg+xml", "")])
+        ev = self.call("GET", f"/api/decisions/{d['id']}/events")["events"][-1]
+        self.assertEqual((ev["type"], [v["path"] for v in ev["data"]["changes"]["visuals"][1]]),
+                         ("decision.updated", ["mock/a.png", "c.svg"]))
+        self.assertEqual(self.fetch_file(d["id"], hashlib.sha256(png).hexdigest())[2], png)
+        self.assertIn("has no visual", self.call("PATCH", f"/api/decisions/{d['id']}", {"remove_visuals": ["nope.png"]}, expect=404)["error"])
+        # A visual an option shows stays until the option shows something else.
+        err = self.call("PATCH", f"/api/decisions/{d['id']}", {"remove_visuals": ["mock/a.png"]}, expect=409)["error"]
+        self.assertIn("give it another image first", err)
+        self.call("PATCH", f"/api/decisions/{d['id']}/options", [{"id": "1", "image": "c.svg"}, {"id": "2", "image": None}], expect=200)
+        d = self.call("PATCH", f"/api/decisions/{d['id']}", {"remove_visuals": ["mock/a.png"]}, expect=200)
+        self.assertEqual([v["path"] for v in d["visuals"]], ["c.svg"])
+        self.assertTrue(self.call("GET", "/api/events/verify")["ok"])
+
+    def test_cli_attaches_visuals_and_option_images(self):
+        env = os.environ | {"DECISIONS_URL": self.base, "PYTHONPATH": ROOT}
+        env.pop("CLAUDE_CODE_SESSION_ID", None)
+        env.pop("CODEX_THREAD_ID", None)
+        work = tempfile.mkdtemp()
+        for name in ("a.png", "b.png", "flow.svg"):
+            with open(os.path.join(work, name), "wb") as fh:
+                fh.write(name.encode())
+        run = lambda *a: subprocess.run([sys.executable, "-m", "decisions", *a], env=env, capture_output=True,
+                                        text=True, timeout=30, cwd=work)
+        p = run("create", "-q", "--title", "Which layout?", "--visual", "flow.svg=The flow",
+                "-o", "A", "--image", "a.png", "-o", "B", "--image", "https://example.com/b.png")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        did = p.stdout.strip()
+        d = self.call("GET", f"/api/decisions/{did}")
+        self.assertEqual([(v["path"], v["caption"]) for v in d["visuals"]], [("flow.svg", "The flow"), ("a.png", "")])
+        self.assertEqual([o["image"] for o in d["options"]], ["a.png", "https://example.com/b.png"])
+        # fill attaches an option's new image first; an image the decision has already isn't sent again.
+        p = run("fill", did, "-o", "2", "--image", "b.png", "-o", "1", "--image", "a.png")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn("shows flow.svg, a.png, b.png", p.stdout)
+        d = self.call("GET", f"/api/decisions/{did}")
+        self.assertEqual([o["image"] for o in d["options"]], ["a.png", "b.png"])
+        p = run("edit", did, "--drop-visual", "flow.svg", "--visual", "a.png=Layout A")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        d = self.call("GET", f"/api/decisions/{did}")
+        self.assertEqual([(v["path"], v["caption"]) for v in d["visuals"]], [("a.png", "Layout A"), ("b.png", "")])
+        # A file the context places is attached by itself; a URL or a path the GUI couldn't match isn't.
+        p = run("edit", did, "--context", "See ![The flow](flow.svg), ![x](https://example.com/x.png) and ![y](./a.png).")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        d = self.call("GET", f"/api/decisions/{did}")
+        self.assertEqual([v["path"] for v in d["visuals"]], ["a.png", "b.png", "flow.svg"])
+        p = run("create", "--title", "T", "--visual", "notes.txt")
+        self.assertIn("a visual is an image", p.stderr)
+
     def test_late_webhook_is_replayed(self):
         rx = Receiver()
         d = self.create()
@@ -1691,7 +1776,8 @@ class DecisionsTest(unittest.TestCase):
 
     def fetch_file(self, gid, sha):
         try:
-            with urllib.request.urlopen(f"{self.base}/api/goals/{gid}/files/{sha}", timeout=15) as r:
+            kind = "decisions" if gid.startswith("D-") else "goals"
+            with urllib.request.urlopen(f"{self.base}/api/{kind}/{gid}/files/{sha}", timeout=15) as r:
                 return r.status, dict(r.headers), r.read()
         except urllib.error.HTTPError as e:
             return e.code, dict(e.headers), e.read()
@@ -3942,6 +4028,7 @@ class SchemaTest(unittest.TestCase):
     @staticmethod
     def before_files(conn):
         """Take a database back to before version 6."""
+        SchemaTest.before_decision_visuals(conn)
         conn.execute("DROP TABLE files")
 
     def test_version_6_adds_files_and_keeps_proofs_agreed(self):
@@ -3973,6 +4060,34 @@ class SchemaTest(unittest.TestCase):
         shown = store.set_proof(gid, {"success": "it works", "command": "./prove.sh", "machine": "mb", "visuals": [
             {"path": "a.png", "content_base64": base64.b64encode(b"png").decode()}]}, "agent")["proof"]["visuals"]
         self.assertEqual(store.goal_file(gid, shown[0]["sha256"]), ("image/png", b"png"))
+
+    @staticmethod
+    def before_decision_visuals(conn):
+        """Take a database back to before version 7."""
+        conn.execute("ALTER TABLE decisions DROP COLUMN visuals")
+
+    def test_version_7_gives_decisions_visuals_and_keeps_their_options(self):
+        from decisions import store as st
+        store = self.open()
+        d = store.create_decision({"title": "Keep me", "context": "why", "options": [
+            {"label": "A", "image": "https://example.com/a.png"}]}, "agent")[0]
+        self.before_decision_visuals(store.conn)
+        store.conn.execute("PRAGMA user_version=6")
+        store.conn.close()
+        store = self.open()
+        self.assertEqual((store.schema_was, self.version()), (6, st.SCHEMA_VERSION))
+        kept = store.get_decision(d["id"])
+        self.assertEqual((kept["title"], kept["context"], kept["visuals"], kept["options"][0]["image"]),
+                         ("Keep me", "why", [], "https://example.com/a.png"))
+        self.assertTrue(store.verify_chain()["ok"])
+        fresh = sqlite3.connect(":memory:")
+        fresh.executescript(st.SCHEMA)
+        self.assertEqual(st.schema_differences(st.schema_structure(store.conn), st.schema_structure(fresh)), [])
+        import base64
+        shown = store.update_decision(d["id"], {"visuals": [
+            {"path": "a.png", "content_base64": base64.b64encode(b"png").decode()}]}, "agent")["visuals"]
+        self.assertEqual(store.decision_file(d["id"], shown[0]["sha256"]), ("image/png", b"png"))
+        self.assertTrue(store.verify_chain()["ok"])
 
     def test_a_migration_that_misses_the_schema_changes_nothing(self):
         from decisions.store import SCHEMA_VERSION, SchemaError
@@ -4025,14 +4140,21 @@ class SchemaTest(unittest.TestCase):
 class MarkdownRenderTest(unittest.TestCase):
     """md() in the GUI, run in node: the functions it needs are cut out of app.js."""
 
-    def md(self, src):
+    def md(self, src, visual="undefined"):
         with open(os.path.join(ROOT, "decisions/static/app.js"), encoding="utf-8") as f:
             js = f.read()
         esc = re.search(r"^const esc = .*$", js, re.M).group(0)
-        md = re.search(r"^function md\(src\) \{\n.*?^\}$", js, re.M | re.S).group(0)
-        script = f"{esc}\n{md}\nprocess.stdout.write(md(require('fs').readFileSync(0, 'utf8')));"
+        md = re.search(r"^function md\(src, visual\) \{\n.*?^\}$", js, re.M | re.S).group(0)
+        script = f"{esc}\n{md}\nprocess.stdout.write(md(require('fs').readFileSync(0, 'utf8'), {visual}));"
         res = subprocess.run(["node", "-e", script], input=src, capture_output=True, text=True, check=True)
         return res.stdout
+
+    def test_images_are_what_the_page_makes_of_them(self):
+        visual = "(path, alt) => path === 'a&b.png' ? `<img alt=\"${esc(alt)}\" data-path=\"${esc(path)}\">` : null"
+        self.assertEqual(self.md("See ![The *flow* & more](a&b.png), ![x](other.png) and `![y](a&b.png)`", visual),
+                         '<p>See <img alt="The *flow* &amp; more" data-path="a&amp;b.png">, ![x](other.png) and '
+                         "<code>![y](a&amp;b.png)</code></p>")
+        self.assertEqual(self.md("![x](a.png)"), "<p>![x](a.png)</p>")
 
     def test_no_emphasis_inside_code_spans(self):
         self.assertEqual(self.md("`modules/*/build.gradle` and `modules/*/docker/x`"),

@@ -17,7 +17,7 @@ from .webhooks import Dispatcher
 
 STATIC = Path(__file__).parent / "static"
 MAX_WAIT = 300.0
-# Proofs carry their visuals (base64) in the body: up to 20 MB of files.
+# Proofs and decisions carry their visuals (base64) in the body: up to 20 MB of files.
 MAX_BODY = 32 * 1024 * 1024
 ROUTES: list[tuple[str, re.Pattern, str]] = []
 
@@ -423,9 +423,17 @@ class Handler(BaseHTTPRequestHandler):
 
     @route("GET", "/api/goals/([^/]+)/files/([^/]+)")
     def goal_file(self, gid, sha):
-        """A visual of the goal's proof. Agents write these, so they never run as the GUI: served sandboxed, with
-        nothing to load from elsewhere. The GUI shows HTML in a sandboxed frame."""
-        ctype, content = self.store.goal_file(gid, sha, self.scope)
+        """A visual of the goal's proof."""
+        self._send_visual(*self.store.goal_file(gid, sha, self.scope))
+
+    @route("GET", "/api/decisions/([^/]+)/files/([^/]+)")
+    def decision_file(self, did, sha):
+        """A visual of the decision."""
+        self._send_visual(*self.store.decision_file(did, sha, self.scope))
+
+    def _send_visual(self, ctype: str, content: bytes):
+        """Agents write visuals, so they never run as the GUI: served sandboxed, with nothing to load from
+        elsewhere. The GUI shows HTML in a sandboxed frame."""
         self._send(200, content, ctype + ("; charset=utf-8" if ctype == "text/html" else ""), {
             "Content-Security-Policy": "sandbox allow-scripts; default-src 'none'; img-src data: blob:; "
                                        "style-src 'unsafe-inline'; script-src 'unsafe-inline'; font-src data:",

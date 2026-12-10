@@ -191,6 +191,8 @@ def _summary(d: dict) -> str:
         lines.append(f"  decided: {chosen}" + (f"  — {r['note']}" if r.get("note") else ""))
     for i in d.get("issues", []):
         lines.append(f"  acted on in {i['key']}: {i['url']}")
+    if d.get("visuals"):
+        lines.append(f"  shows {', '.join(v['path'] for v in d['visuals'])}")
     for o in d["options"]:
         if o["suggested_by"] and d["status"] == "open":
             more = "".join(f" — {x}" for x in (o["description"], o["url"]) if x)
@@ -317,6 +319,7 @@ def cmd_create(args):
         body.setdefault("attributes", {}).setdefault(key, {})[field] = getattr(args, f"attr_{field}")[key]
     if args.multi:
         body["max_select"] = None
+    _attach_images(body, args.visual or [])
     if args.source:
         body["source"] = args.source
     if args.space or os.environ.get("DECISIONS_SPACE"):
@@ -344,6 +347,29 @@ def cmd_create(args):
         _print(d)
 
 
+def _attach_images(body: dict, specs: list[str], have=()):
+    """Adds the --visual files to `body["visuals"]`, and the files here that the decision shows otherwise: the
+    options' images (a URL, or one of the decision's visuals, which the option names by its path) and what the
+    context places with ![caption](PATH). `have` are the paths the decision has already."""
+    shown = body.setdefault("visuals", [])
+    shown += _read_visuals(specs, os.getcwd())
+
+    def attach(path):
+        if path not in have and path not in {v["path"] for v in shown} and os.path.isfile(path):
+            shown.extend(_read_visuals([path], os.getcwd()))
+
+    for o in body.get("options") or []:
+        image = o.get("image") if isinstance(o, dict) else None
+        if image and not re.match(r"(?i)(https?://|data:image/)", image):
+            o["image"] = os.path.relpath(image)
+            attach(o["image"])
+    for path in re.findall(r"!\[[^\]]*\]\(([^)\s]+)\)", body.get("context") or ""):
+        if not re.match(r"(?i)[a-z][a-z0-9+.-]*:", path) and path == os.path.relpath(path):
+            attach(path)
+    if not shown:
+        del body["visuals"]
+
+
 class _OptionPart(argparse.Action):
     """Builds options from flags, in the order given: --option starts one (its label in `decide create`, its id in
     `decide fill`), and the flags after it, up to the next --option, describe it. For agents that can't pass JSON:
@@ -357,7 +383,7 @@ class _OptionPart(argparse.Action):
         if not items:
             parser.error(f"{option_string} describes an option: put it after the --option it belongs to")
         item = items[-1]
-        if self.dest in ("describe", "url", "option_id"):
+        if self.dest in ("describe", "url", "image", "option_id"):
             item[{"describe": "description", "option_id": "id"}.get(self.dest, self.dest)] = value
             return
         key, sep, raw = value.partition("=")
@@ -409,6 +435,8 @@ def _option_flags(s, start: str):
                        help="the option to change (repeatable); the flags below, up to the next --option, change it")
     s.add_argument("--describe", action=_OptionPart, metavar="TEXT", help="the option's description (markdown)")
     s.add_argument("--url", action=_OptionPart, help="the option's link")
+    s.add_argument("--image", action=_OptionPart, metavar="FILE|URL",
+                   help="the option's picture: an image file here (attached to the decision as a visual) or a URL")
     s.add_argument("--attr", action=_OptionPart, metavar="KEY=VALUE",
                    help="an attribute of the option (repeatable). Numbers and true/false are kept as such")
     s.add_argument("--estimate", action=_OptionPart, metavar="KEY=VALUE",
@@ -477,6 +505,10 @@ def cmd_edit(args):
         body["context"] = args.context
     if args.due:
         body["due_at"] = _parse_due(args.due)
+    if args.visual or args.context:
+        _attach_images(body, args.visual or [], {v["path"] for v in c.call("GET", path)["visuals"]})
+    if args.drop_visual:
+        body["remove_visuals"] = [os.path.relpath(p) for p in args.drop_visual]
     if args.no_resume:
         body["resume"] = None
     elif args.session:
@@ -495,8 +527,8 @@ def cmd_edit(args):
                 {"add_dirs": _add_dirs(args.add_dir)} if args.add_dir else {})
         body["resume"] = target
     if not body:
-        sys.exit("error: nothing to change; give --title, --context, --due, --cwd, --add-dir, --no-add-dirs, --session "
-                 "or --no-resume")
+        sys.exit("error: nothing to change; give --title, --context, --due, --visual, --drop-visual, --cwd, --add-dir, "
+                 "--no-add-dirs, --session or --no-resume")
     print(_summary(c.call("PATCH", path, body)))
 
 
@@ -1031,8 +1063,13 @@ def cmd_fill(args):
     else:
         raw = sys.stdin.read() if args.json in (None, "-") else open(args.json).read()
         patch = json.loads(raw)
-    d = Client().call("PATCH", f"/api/decisions/{args.id}/options", patch)
-    print(_summary(d))
+    c = Client()
+    # Images that are files here are attached to the decision first, for the options to show.
+    attach = {"options": patch if isinstance(patch, list) else []}
+    _attach_images(attach, [], {v["path"] for v in c.call("GET", f"/api/decisions/{args.id}")["visuals"]})
+    if attach.get("visuals"):
+        c.call("PATCH", f"/api/decisions/{args.id}", {"visuals": attach["visuals"]})
+    print(_summary(c.call("PATCH", f"/api/decisions/{args.id}/options", patch)))
 
 
 def cmd_feedback_send(args):
@@ -2355,6 +2392,10 @@ def _main(argv):
     s = sub.add_parser("create", help="create a decision (flags, or full JSON body via --json FILE|-)")
     s.add_argument("--title")
     s.add_argument("--context")
+    s.add_argument("--visual", action="append", metavar="PATH[=CAPTION]",
+                   help="an image (png, jpg, gif, webp, svg) or self-contained HTML page the decision shows: a mockup, "
+                        "diagram, chart or screenshot (repeatable). Shown under the context, or where the context says "
+                        "![CAPTION](PATH)")
     _option_flags(s, "label")
     s.add_argument("--unit", dest="attr_unit", action=_KeyValue, metavar="KEY=UNIT",
                    help="the unit of an attribute, e.g. price=SEK (repeatable)")
@@ -2382,10 +2423,13 @@ def _main(argv):
     s.add_argument("--cwd", metavar="DIR", help="directory to resume the session in (default: the current one)")
     s.set_defaults(fn=cmd_create)
 
-    s = sub.add_parser("edit", help="change a decision's title, context, deadline or resume target")
+    s = sub.add_parser("edit", help="change a decision's title, context, visuals, deadline or resume target")
     s.add_argument("id")
     s.add_argument("--title")
     s.add_argument("--context")
+    s.add_argument("--visual", action="append", metavar="PATH[=CAPTION]",
+                   help="add an image or HTML page, or replace the one at the same path (repeatable)")
+    s.add_argument("--drop-visual", action="append", metavar="PATH", help="remove a visual (repeatable)")
     s.add_argument("--due", help="new deadline: 36h, 2d, 1w from now, or an ISO timestamp")
     s.add_argument("--cwd", metavar="DIR", help="directory to resume the session in")
     s.add_argument("--add-dir", action="append", metavar="DIR",

@@ -71,6 +71,8 @@ CREATE TABLE IF NOT EXISTS decisions (
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL,
   resolved_at TEXT,
+  -- What the decision shows, rather than says: [{path, caption, content_type, sha256, size}], their bytes in `files`.
+  visuals TEXT NOT NULL DEFAULT '[]',
   UNIQUE (space, idempotency_key)
 );
 CREATE INDEX IF NOT EXISTS decisions_by_space ON decisions(space, status);
@@ -251,7 +253,7 @@ CREATE TABLE IF NOT EXISTS feedback_asks (
   bumps TEXT NOT NULL DEFAULT '[]'
 );
 
--- What a proof shows, rather than says: mockups, diagrams, screenshots of the result (images and HTML).
+-- What a proof or a decision shows, rather than says: mockups, diagrams, screenshots (images and HTML).
 -- Addressed by their content, so a proof's hash names exactly what was looked at. Never changed or removed.
 CREATE TABLE IF NOT EXISTS files (
   sha256 TEXT PRIMARY KEY,
@@ -264,7 +266,7 @@ CREATE TABLE IF NOT EXISTS files (
 
 # The version of SCHEMA. Each database records the version it's at in `PRAGMA user_version`.
 # Changing SCHEMA means adding one to this and a migration below.
-SCHEMA_VERSION = 6
+SCHEMA_VERSION = 7
 
 # The accents a space can have. The GUI has the shades of each (app.css, `[data-accent]`).
 SPACE_COLORS = ("indigo", "teal", "orange", "pink", "green", "purple", "blue", "slate")
@@ -335,6 +337,14 @@ def _files(conn):
 
 
 MIGRATIONS[6] = _files
+
+
+def _decision_visuals(conn):
+    """7: decisions can show images and HTML pages too. The decisions there are have none."""
+    conn.execute("ALTER TABLE decisions ADD COLUMN visuals TEXT NOT NULL DEFAULT '[]'")
+
+
+MIGRATIONS[7] = _decision_visuals
 
 DEFAULT_WEBHOOK_EVENTS = [
     "decision.resolved",
@@ -580,6 +590,11 @@ def _opt_type(body: dict, key: str, kinds, default=None):
         names = kinds.__name__ if isinstance(kinds, type) else "/".join(k.__name__ for k in kinds)
         raise ApiError(400, f"'{key}' must be {names}")
     return body[key]
+
+
+def _is_url(text: str) -> bool:
+    """Whether an option's image is a link, rather than the path of one of its decision's visuals."""
+    return bool(re.match(r"(?i)(https?://|data:image/)", text))
 
 
 def _links(value) -> list:
@@ -1018,6 +1033,7 @@ class Store:
             "url": f"{self.cfg.public_url}/d/{row['id']}",
             "title": row["title"],
             "context": row["context"],
+            "visuals": json.loads(row["visuals"]),
             "source": row["source"],
             "status": row["status"],
             "min_select": row["min_select"],
@@ -1279,6 +1295,7 @@ class Store:
             max_select = _opt_type(body, "max_select", int, None) if "max_select" in body else 1
             self._check_select_bounds(min_select, max_select)
             defs = self._clean_defs(_opt_type(body, "attributes", dict, {}))
+            shown, files = visuals(body.get("visuals"))
             deps = self._check_dependencies(did, space, _dependencies(body.get("depends_on", [])), applies=True)
             goals = self._check_goals(_goal_ids(body.get("goals", []), "goals"), space)
             if body.get("due_at") is not None:
@@ -1291,15 +1308,16 @@ class Store:
             self.conn.execute(
                 """INSERT INTO decisions (id, num, space, title, context, source, min_select, max_select,
                    attribute_defs, links, issues, tags, metadata, due_at, idempotency_key, created_at, updated_at,
-                   resume)
-                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                   resume, visuals)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                 (did, num, space, title, _opt_type(body, "context", str, ""),
                  _opt_type(body, "source", str, actor), min_select, max_select, canonical(defs),
                  canonical(_links(body.get("links"))), canonical(_issues(body.get("issues") or [])),
                  canonical(_opt_type(body, "tags", list, [])),
                  canonical(_opt_type(body, "metadata", dict, {})), due_at,
-                 key, ts, ts, canonical(r) if (r := _resume(body.get("resume"))) else None),
+                 key, ts, ts, canonical(r) if (r := _resume(body.get("resume"))) else None, canonical(shown)),
             )
+            self._store_files(files)
             self._write_dependencies(did, deps)
             self._write_decision_goals(did, goals)
             self._insert_options(did, _opt_type(body, "options", list, []), actor)
@@ -1427,6 +1445,13 @@ class Store:
                 if val != old:
                     changes["issues"] = [old, val]
                     sets["issues"] = canonical(val)
+            if "visuals" in body or "remove_visuals" in body:
+                old = json.loads(row["visuals"])
+                new, files = self._changed_visuals(did, old, body)
+                if new != old:
+                    changes["visuals"] = [old, new]
+                    sets["visuals"] = canonical(new)
+                    self._store_files(files)
             if "attributes" in body:
                 old = json.loads(row["attribute_defs"])
                 new = dict(old)
@@ -1948,6 +1973,48 @@ class Store:
             self._write_proof(gid, None)
             self._event(None, "proof.removed", actor, {"hash": proof["hash"]}, goal_id=gid)
             return self._goal_dict(gid)
+
+    def _changed_visuals(self, did: str, old: list[dict], body: dict) -> tuple[list[dict], dict]:
+        """A decision's visuals after `visuals` (added, or replacing the one at the same path) and `remove_visuals`
+        (paths), and the files to store. An option still showing a visual keeps it."""
+        shown, files = visuals(body.get("visuals"))
+        gone = body.get("remove_visuals") or []
+        if not isinstance(gone, list) or not all(isinstance(p, str) for p in gone):
+            raise ApiError(400, "remove_visuals must be a list of paths")
+        if unknown := [p for p in gone if p not in {v["path"] for v in old}]:
+            raise ApiError(404, f"{did} has no visual {unknown[0]!r}")
+        new = list(({v["path"]: v for v in old if v["path"] not in gone} | {v["path"]: v for v in shown}).values())
+        images = {v["path"] for v in new if v["content_type"].startswith("image/")}
+        for o in self.conn.execute("SELECT id, image FROM options WHERE decision_id=?", (did,)):
+            if o["image"] and not _is_url(o["image"]) and o["image"] in {v["path"] for v in old} - images:
+                raise ApiError(409, f"option {o['id']!r} of {did} shows {o['image']}: give it another image first")
+        return new, files
+
+    def _option_image(self, did: str, item: dict) -> str | None:
+        """An option's image: a URL, or the path of an image among the decision's visuals."""
+        image = _opt_type(item, "image", str)
+        if not image or _is_url(image):
+            return image
+        shown = {v["path"]: v for v in json.loads(self._decision_row(did)["visuals"])}
+        if not shown.get(image, {}).get("content_type", "").startswith("image/"):
+            raise ApiError(400, f"option image {image!r} is neither a URL nor an image among {did}'s visuals: "
+                                "attach it to the decision as a visual first")
+        return image
+
+    def decision_file(self, raw_id: str, sha: str, scope: Scope = ALL) -> tuple[str, bytes]:
+        """A file the decision shows or showed: its type and bytes. Only through a decision that has it, so a
+        space's files stay in it."""
+        did = norm_id(raw_id)
+        if not re.fullmatch(r"[0-9a-f]{64}", sha):
+            raise ApiError(404, "not found")
+        with self.lock:
+            row = self._decision_row(did, scope)
+            known = sha in row["visuals"] or self.conn.execute(
+                "SELECT 1 FROM events WHERE decision_id=? AND instr(data, ?) > 0 LIMIT 1", (did, sha)).fetchone()
+            f = known and self.conn.execute("SELECT content_type, content FROM files WHERE sha256=?", (sha,)).fetchone()
+        if not f:
+            raise ApiError(404, f"{did} has no file {sha[:12]}")
+        return f["content_type"], f["content"]
 
     def _store_files(self, files: dict[str, tuple[str, bytes]]):
         """Keep visuals' files (see `visuals`). One that's there already is the same file."""
@@ -2816,7 +2883,7 @@ class Store:
                    attribute_meta, suggested_by, suggested_at, position, created_at, updated_at)
                    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                 (did, oid, label, _opt_type(item, "description", str, ""), _opt_type(item, "url", str),
-                 _opt_type(item, "image", str), canonical(_opt_type(item, "attributes", dict, {})),
+                 self._option_image(did, item), canonical(_opt_type(item, "attributes", dict, {})),
                  canonical(_opt_type(item, "attribute_meta", dict, {})),
                  actor if suggested else None, ts if suggested else None, pos, ts, ts))
             added.append(oid)
@@ -2848,7 +2915,7 @@ class Store:
         changes, sets = {}, {}
         for field in ("label", "description", "url", "image"):
             if field in patch:
-                val = _opt_type(patch, field, str)
+                val = self._option_image(did, patch) if field == "image" else _opt_type(patch, field, str)
                 if field == "label" and not (val or "").strip():
                     raise ApiError(400, "label cannot be empty")
                 if field == "description":
