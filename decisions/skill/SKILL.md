@@ -143,6 +143,17 @@ decide fill D-12 -o redis --label "Redis 7" --describe "…" --attr risk=low
 
 `decide edit` adds options with the same flags as `decide create` (`-o LABEL --id --describe --url --image --attr --estimate --unknown`). Comments are only for answering the user in words; a comment that says "ignore option 2" or "the real question is…" leaves the page wrong. `decide comment` on an open decision reminds you of this.
 
+### Close a decision that shouldn't be answered
+
+When the user tells you a decision is wrong (a false alarm, a duplicate, a question that no longer stands), **cancel it** rather than picking an option for them: resolving it with "Accept the risk" would record a choice nobody made.
+
+```sh
+decide cancel D-12 D-13 --note "Closed at the user's request: a false alarm, the certificate was renewed on Monday"
+decide reopen D-12 --note "…"                        # undo it, or open a decided or expired one again
+```
+
+Cancel only when the user asks for it in their own words, and say so in the note with the reason. Never cancel to tidy up, or because you'd rather not wait: an open decision expires by itself. `decide cancel` only closes open decisions, and `decide get D-12` shows who cancelled it, when and the note. A session waiting for it hears `decision.cancelled`.
+
 ## 2. Wait — without blocking yourself
 
 Run this **in the background** if your agent can (e.g. Claude Code's `run_in_background: true`), so you are re-invoked when it exits and can keep working meanwhile. Otherwise run it in the foreground; it has no time limit:

@@ -2680,6 +2680,49 @@ class DecisionsTest(unittest.TestCase):
         listed = {x["id"]: x for x in self.call("GET", "/api/goals?status=all")["goals"]}
         self.assertEqual(listed[gid]["issues"], g["issues"])
 
+    def test_cli_cancel_and_reopen(self):
+        env = os.environ | {"DECISIONS_URL": self.base, "PYTHONPATH": ROOT}
+        run = lambda *a: subprocess.run([sys.executable, "-m", "decisions", *a], env=env, cwd=self.tmp,
+                                        capture_output=True, text=True)
+        a, b, c = (run("create", "--title", t, "-o", "x", "-q", "--no-resume").stdout.strip() for t in "abc")
+        get = lambda did: self.call("GET", f"/api/decisions/{did}")
+        self.assertIsNone(get(a)["closed"])
+        # A note is required, and a decided one isn't cancelled: that would throw the choice away. Nothing is.
+        self.assertNotEqual(run("cancel", a).returncode, 0)
+        self.call("POST", f"/api/decisions/{c}/resolve",
+                  {"selected": [get(c)["options"][0]["id"]], "note": "fine"}, expect=200)
+        out = run("cancel", a, c, "--note", "false alarm")
+        self.assertNotEqual(out.returncode, 0)
+        self.assertIn(f"{c} is resolved", out.stderr)
+        self.assertEqual(get(a)["status"], "open")
+        closed = get(c)["closed"]
+        self.assertEqual((closed["status"], closed["note"], closed["at"]), ("resolved", "fine", get(c)["resolved_at"]))
+        # Several at once, each with the note; `decide get` reads it back with who and when.
+        out = run("cancel", a, f"{self.base}/d/{b}", "--note", "Closed at the user's request: false alarm")
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertEqual(out.stdout.count("[cancelled]"), 2)
+        for did in (a, b):
+            d = get(did)
+            self.assertEqual((d["status"], d["closed"]["status"], d["closed"]["note"]),
+                             ("cancelled", "cancelled", "Closed at the user's request: false alarm"))
+            ev = [e for e in self.call("GET", f"/api/decisions/{did}/events")["events"] if e["type"] == "decision.cancelled"]
+            self.assertEqual((d["closed"]["by"], d["closed"]["at"]), (ev[-1]["actor"], ev[-1]["ts"]))
+        shown = run("get", a).stdout
+        self.assertIn(f"cancelled by {get(a)['closed']['by']} ", shown)
+        self.assertIn("— Closed at the user's request: false alarm", shown)
+        # Reopening undoes it; an open one can't be reopened.
+        out = run("reopen", a, "--note", "it was real after all")
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertIn("[open]", out.stdout)
+        self.assertEqual((get(a)["status"], get(a)["closed"]), ("open", None))
+        ev = self.call("GET", f"/api/decisions/{a}/events")["events"][-1]
+        self.assertEqual((ev["type"], ev["data"]["note"]), ("decision.reopened", "it was real after all"))
+        out = run("reopen", a, b)
+        self.assertNotEqual(out.returncode, 0)
+        self.assertIn(f"{a} is open already", out.stderr)
+        self.assertEqual(get(b)["status"], "cancelled")
+        self.assertTrue(self.call("GET", "/api/events/verify")["ok"])
+
     def test_cli_goal_issue(self):
         env = os.environ | {"DECISIONS_URL": self.base, "PYTHONPATH": ROOT}
         run = lambda *a: subprocess.run([sys.executable, "-m", "decisions", *a], env=env, cwd=self.tmp,

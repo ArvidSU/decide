@@ -158,7 +158,10 @@ def recent_list():
         rs = d.get("resume_state") or {}
         res = d.get("resolution") or {}
         if d["status"] in ("cancelled", "expired"):
-            state, what = "closed", d["status"] + (" (nobody decided in time)" if d["status"] == "expired" else "")
+            closed = d.get("closed") or {}
+            state, what = "closed", d["status"] + (
+                " (nobody decided in time)" if d["status"] == "expired" else
+                f" by {closed['by']}" + (f": {closed['note']}" if closed.get("note") else "") if closed else "")
         else:
             picked = ", ".join(res.get("selected") or []) or "nothing"
             what = "picked " + picked

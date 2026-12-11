@@ -191,6 +191,9 @@ def _summary(d: dict) -> str:
         r = d["resolution"]
         chosen = ", ".join(f"{s}: {by_id[s]['label']}" if s in by_id else s for s in r["selected"])
         lines.append(f"  decided: {chosen}" + (f"  — {r['note']}" if r.get("note") else ""))
+    elif d["status"] == "cancelled" and d.get("closed"):
+        x = d["closed"]
+        lines.append(f"  cancelled by {x['by']} {_until(x['at'])} ({x['at']})" + (f"  — {x['note']}" if x["note"] else ""))
     for i in d.get("issues", []):
         lines.append(f"  acted on in {i['key']}: {i['url']}")
     if d.get("visuals"):
@@ -567,6 +570,28 @@ def cmd_get(args):
         _print(c.call("GET", f"/api/decisions/{args.id}"))
     else:
         print(_summary(c.call("GET", f"/api/decisions/{args.id}")))
+
+
+def cmd_cancel(args):
+    """Close open decisions without a choice, each with the note saying why."""
+    c = Client()
+    ds = [c.call("GET", f"/api/decisions/{i}") for i in dict.fromkeys(args.id)]
+    # Checked before any is closed: cancelling a decided one would throw the user's choice away.
+    if closed := [d for d in ds if d["status"] != "open"]:
+        sys.exit("error: " + ", ".join(f"{d['id']} is {d['status']}" for d in closed) + ": only an open decision "
+                 "can be cancelled, and nothing was. To withdraw one that's closed, `decide reopen` it first")
+    for d in ds:
+        print(_summary(c.call("POST", f"/api/decisions/{d['id']}/cancel", {"note": args.note})))
+
+
+def cmd_reopen(args):
+    """Open closed decisions again (cancelled, expired or decided), to be decided anew."""
+    c = Client()
+    ds = [c.call("GET", f"/api/decisions/{i}") for i in dict.fromkeys(args.id)]
+    if still := [d["id"] for d in ds if d["status"] == "open"]:
+        sys.exit(f"error: {', '.join(still)} {'is' if len(still) == 1 else 'are'} open already; nothing was reopened")
+    for d in ds:
+        print(_summary(c.call("POST", f"/api/decisions/{d['id']}/reopen", {"note": args.note or ""})))
 
 
 def cmd_issue(args):
@@ -2907,6 +2932,18 @@ def _main(argv):
     s.add_argument("--callback-url", help="URL the server should call, if not http://host:port/")
     s.add_argument("--json", action="store_true", help="print the full payload")
     s.set_defaults(fn=cmd_watch)
+
+    s = sub.add_parser("cancel", help="close open decisions without a choice, when the user asks you to or the "
+                                      "question no longer stands (a false alarm, a duplicate). --note says why")
+    s.add_argument("id", nargs="+", metavar="D-N")
+    s.add_argument("--note", required=True, help="why, and at whose request: shown on the page and by `decide get`")
+    s.set_defaults(fn=cmd_cancel)
+
+    s = sub.add_parser("reopen", help="open closed decisions again (cancelled, expired or decided), to be decided "
+                                      "anew; an expired one gets a new deadline")
+    s.add_argument("id", nargs="+", metavar="D-N")
+    s.add_argument("--note", help="why")
+    s.set_defaults(fn=cmd_reopen)
 
     s = sub.add_parser("comment", help="comment on a decision, on its page: an agent's answer to the user. Nobody "
                                        "is told (the user's comments from the GUI are what wake agents)")

@@ -1180,6 +1180,7 @@ class Store:
             "updated_at": row["updated_at"],
             "resolved_at": row["resolved_at"],
             "resolution": resolution,
+            "closed": self._closed(did, row),
             "resume": (resume := json.loads(row["resume"]) if row["resume"] else None),
             "resume_command": manual_command(resume),
             "resume_state": self._resume_state(did, row),
@@ -1191,6 +1192,18 @@ class Store:
             "waits": self._waits_for(did),
         }
         return out | self._dependency_view(did, row)
+
+    def _closed(self, did: str, row) -> dict | None:
+        """How a decision that isn't open was closed, from the event that closed it: who, when and their note
+        (a resolution's reason, why it was cancelled). None while it's open."""
+        ev = row["status"] != "open" and self.conn.execute(
+            "SELECT * FROM events WHERE decision_id=? AND type=? ORDER BY seq DESC LIMIT 1",
+            (did, TERMINAL_EVENTS[row["status"]])).fetchone()
+        if not ev:
+            return None
+        data = json.loads(ev["data"])
+        return {"status": row["status"], "by": ev["actor"], "at": ev["ts"],
+                "note": (data.get("resolution") or data).get("note") or ""}
 
     # ------------------------------------------------------------------ dependencies
 
@@ -1531,7 +1544,7 @@ class Store:
                 d = self._decision_dict(row["id"], row)
                 out.append({
                     k: d[k] for k in ("id", "space", "url", "title", "source", "status", "tags", "created_at",
-                                      "updated_at", "resolved_at", "due_at", "resolution",
+                                      "updated_at", "resolved_at", "due_at", "resolution", "closed",
                                       "pending_attribute_requests", "min_select", "max_select", "resume_state",
                                       "waiting_on", "outdated_by", "issues")
                 } | {"option_count": counts[0], "excluded_count": counts[1] or 0,
