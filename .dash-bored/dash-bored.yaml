@@ -472,12 +472,21 @@ root:
                         axis: horizontal
                         ratio: 0.6
                         first:
-                          node:
-                            id: remote-status
-                            component: ./components/external/core/status
-                            props:
-                              label: Serves this checkout
-                              source: { shell: python3 .dash-bored/scripts/remote.py status, every: 60000, timeoutMs: 10000 }
+                          axis: vertical
+                          first:
+                            node:
+                              id: remote-status
+                              component: ./components/external/core/status
+                              props:
+                                label: Serves this checkout
+                                source: { shell: python3 .dash-bored/scripts/remote.py status, every: 60000, timeoutMs: 10000 }
+                          second:
+                            node:
+                              id: feedback-fixer-status
+                              component: ./components/external/core/status
+                              props:
+                                label: Fixes feedback by itself (fix-feedback.py)
+                                source: { shell: python3 .dash-bored/scripts/fix-feedback.py status, every: 60000, timeoutMs: 10000 }
                         second:
                           node:
                             id: remote-actions
