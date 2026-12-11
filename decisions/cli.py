@@ -29,8 +29,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from . import agents
 from .config import STATE_DIR, load_config
 from .markdown import FIELDS
-from .store import (FILL_TRIGGERS, MAX_VISUAL, MAX_VISUALS, PROOF_RESUME_TRIGGERS, SPACE_COLORS, TOLD_EVENTS, VISUAL_TYPES, event_matches,
-                    now_iso, script_hash)
+from .store import (FILL_TRIGGERS, MAX_VISUAL, MAX_VISUALS, PROOF_RESUME_TRIGGERS, SPACE_COLORS, TOLD_EVENTS, VISUAL_TYPES,
+                    WAIT_SETTLING, event_matches, now_iso, script_hash)
 from .webhooks import verify
 
 EXIT_TIMEOUT = 124
@@ -534,6 +534,9 @@ def cmd_edit(args):
 
 def cmd_get(args):
     c = Client()
+    if re.fullmatch(r"(?i)w-?\d+", args.id):
+        w = c.call("GET", f"/api/waits/{args.id}")
+        return _print(w) if args.json else print(_wait_summary(w))
     if args.markdown or args.include:
         query = f"?include={urllib.parse.quote(args.include)}" if args.include else ""
         print(c.call("GET", f"/api/decisions/{args.id}/markdown{query}", raw=True), end="")
@@ -827,12 +830,135 @@ def cmd_insights(args):
               + (f"  — {x['note']}" if x["note"] else ""))
 
 
+def _subject_line(x: dict) -> str:
+    """One decision or goal a wait is for, and how it went (a wait's `subjects` entry)."""
+    line = f"{x['id']:>6}  [{x['status']}]  {x['title']}"
+    if x.get("outcome"):
+        line += f" -> {'; '.join(x['outcome'])}"
+    if x.get("by"):
+        line += f"  (by {x['by']}" + (f": {x['note']}" if x.get("note") else "") + ")"
+    return line
+
+
+def _as_subject(x: dict) -> dict:
+    """A decision or goal as fetched, in the shape of a wait's `subjects` entry."""
+    if x["id"].startswith("G-"):
+        out = {"id": x["id"], "kind": "goal", "title": x["title"], "status": x["status"],
+               "settled": x["status"] != "active"}
+        return out | ({"note": x["status_note"]} if out["settled"] and x["status_note"] else {})
+    labels = [o["label"] for o in x.get("selected_options") or []]
+    return {"id": x["id"], "kind": "decision", "title": x["title"], "status": x["status"],
+            "settled": x["status"] != "open", "outcome": labels,
+            **({"by": x["resolution"]["resolved_by"], "note": x["resolution"].get("note") or ""}
+               if x.get("resolution") else {})}
+
+
+def _wait_summary(w: dict) -> str:
+    r, st = w["resume"], w["resume_state"]
+    n = len(w["subjects"])
+    lines = [f"{w['id']}  [{w['status']}]  {w['settled']} of {n} settled"]
+    if w["status"] == "waiting":
+        lines.append(f"  resumes {r['agent']} session {r['session_id']} on {r['machine']}"
+                     + (f" in {r['cwd']}" if r.get("cwd") else "") + " once, when all of these are settled")
+    elif w["status"] == "done":
+        lines.append(f"  all settled {w['closed_at']}; resuming {r['agent']} session {r['session_id']}: {st['status']}"
+                     + (f" ({st['detail']['reason']})" if st["status"] == "waiting" else ""))
+    lines += ["  " + _subject_line(x) for x in w["subjects"]]
+    return "\n".join(lines)
+
+
+def cmd_after(args):
+    """Resume this session once, when every decision named is closed and every goal achieved or abandoned; or
+    call such a wait off."""
+    c = Client()
+    if args.cancel:
+        w = c.call("POST", f"/api/waits/{args.cancel}/cancel", {"note": args.note or ""})
+        print(f"{w['id']} is called off: nothing resumes this session for it.")
+        if w["unheard"]:
+            print("It held back this news, which you hadn't heard yet:")
+            print("\n".join("  " + _subject_line(x) for x in w["unheard"]))
+        return
+    if not args.ids:
+        sys.exit("error: name the decisions and goals to wait for, e.g. `decide after D-12 D-13 G-7`")
+    target = _resume_target(args)
+    if not target:
+        sys.exit("error: no agent session to resume here. Run it inside Claude Code or Codex, or pass --session "
+                 f"and --agent. To wait while the session is still running instead: decide wait {' '.join(args.ids)}")
+    if args.prompt:
+        target["prompt"] = args.prompt
+    w = c.call("POST", "/api/waits", {"on": args.ids, "resume": target})
+    print(w["id"] if args.quiet else _wait_summary(w))
+
+
+# What a live wait on several things acts on unless --on says otherwise: what needs an answer while they're open.
+WAIT_ACT_ON = "decision.told,goal.told,attributes.requested,options.suggested"
+
+
+def _wait_many(args, ids: list[str]):
+    """Block until every decision is closed and every goal achieved or abandoned, or until one of them asks
+    something of the agent meanwhile (a comment for it, a request to fill values in: --on). Exit 0 either way;
+    the first line says which (`event: wait.done`, or the event)."""
+    c = Client()
+    given = list(ids)
+    for x in [x for x in ids if re.fullmatch(r"(?i)w-?\d+", x)]:
+        ids = [*ids[:ids.index(x)], *(s["id"] for s in c.call("GET", f"/api/waits/{x}")["subjects"]), *ids[ids.index(x) + 1:]]
+    ids = list(dict.fromkeys(ids))
+    act = (args.on or WAIT_ACT_ON).split(",")
+    types = ",".join(dict.fromkeys([*act, *WAIT_SETTLING, "decision.reopened", "goal.reactivated"]))
+    after = args.after if args.after is not None else c.call("GET", "/api/config")["cursor"]
+    again = lambda cur: f"decide wait {' '.join(given)}" + (f" --on {args.on}" if args.on else "") + f" --after {cur}"
+    deadline = time.monotonic() + args.timeout if args.timeout else None
+
+    def gave_up(exc):
+        _gave_up(c, ", ".join(ids), again(after), any(x.upper().startswith("W") for x in given))(exc)
+
+    fetch = lambda x: _as_subject(c.call("GET", f"/api/{'goals' if x.upper().startswith('G') else 'decisions'}/{x}"))
+    while True:
+        now = [fetch(x) for x in ids]
+        if all(x["settled"] for x in now):
+            if args.json:
+                return _print({"event": "wait.done", "subjects": now, "cursor": after})
+            if not args.quiet:
+                print("event: wait.done: all of them are settled")
+                print("\n".join(_subject_line(x) for x in now))
+            sys.exit(0)
+        chunk = 60.0 if deadline is None else max(0.0, min(60.0, deadline - time.monotonic()))
+        res = _long_poll(c, f"/api/watch?on={','.join(ids)}&types={types}&after={after}&timeout={chunk}", chunk,
+                         args.reconnect, args.quiet, gave_up)
+        for ev in res["events"]:
+            after = ev["seq"]
+            if event_matches(act, ev["type"]):
+                subject = ev["decision_id"] or ev["goal_id"]
+                now = [fetch(x) for x in ids]
+                if args.json:
+                    return _print({"event": ev, "subjects": now, "cursor": after})
+                if not args.quiet:
+                    print(f"event: {ev['type']} on {subject}")
+                    if ev["type"] in TOLD_EVENTS:
+                        print(f"{ev['actor']} commented, for you: {ev['data']['text']}")
+                    if subject.startswith("D-"):
+                        print(_summary(c.call("GET", f"/api/decisions/{subject}")))
+                    print("\nWhere they all stand:\n" + "\n".join(_subject_line(x) for x in now))
+                    print(f"\nto keep waiting: {again(after)}")
+                sys.exit(0)
+        if not res["events"]:
+            after = max(after, res["cursor"])
+        if deadline is not None and time.monotonic() >= deadline:
+            if not args.quiet:
+                print(f"timed out waiting for {', '.join(ids)}", file=sys.stderr)
+            sys.exit(EXIT_TIMEOUT)
+
+
 def cmd_wait(args):
-    """Block until the decision resolves (or another chosen event happens).
+    """Block until the decision resolves (or another chosen event happens). Given several decisions or goals (or
+    a wait, W-3), until they're all settled: see `_wait_many`.
 
     Exit 0 whenever a watched event happened (the first output line names it), 124 on timeout,
     1 on error. Ends with the exact command to keep waiting without re-waking on this event.
     """
+    if len(args.id) > 1 or not re.fullmatch(r"(?i)(d-?)?\d+", args.id[0]):
+        return _wait_many(args, args.id)
+    args.id, args.on = args.id[0], args.on or "decision.resolved,decision.cancelled,decision.expired,decision.told"
     c = Client()
     types = args.on.split(",")
     deadline = time.monotonic() + args.timeout if args.timeout else None
@@ -1193,7 +1319,10 @@ def _resume_prompt(d: dict) -> str:
                        f'fill`, its options or visuals) or the work behind it. {reply} Then end your turn without '
                        f'waiting: you\'ll be resumed when it\'s decided, or with the next comment. Don\'t act on the '
                        f'decision yet. Full details: `decide get {d["id"]} --json`.')
-    if d["status"] == "resolved":
+    if st.get("held"):
+        where = (f'It\'s {d["status"]}, which you\'ll hear along with the rest of {st["held"]}, once everything '
+                 f'that waits for is settled: don\'t act on that yet.')
+    elif d["status"] == "resolved":
         r = d["resolution"]
         labels = "; ".join(o["label"] for o in d["selected_options"]) or "(nothing)"
         where = f'It was resolved by {r["resolved_by"]}: {labels}, and you heard that already.'
@@ -1322,6 +1451,32 @@ def _judged_prompt(g: dict, run: dict, state: dict) -> str:
             f'Don\'t run `decide goal wait`.')
 
 
+def _wait_news(x: dict) -> str:
+    """How one thing a wait waited for went, for the session it wakes."""
+    head = f'- {x["id"]} "{x["title"]}"'
+    by = f' by {x["by"]}' if x.get("by") else ""
+    note = f' Note: {x["note"]}.' if x.get("note") else ""
+    if x["kind"] == "goal":
+        return f'{head} was {x["status"]}{by}.{note}'
+    if x["status"] == "resolved":
+        return f'{head} was resolved{by}: {"; ".join(x["outcome"]) or "(nothing)"}.{note}'
+    if x["status"] == "expired":
+        return (f'{head} expired: nobody decided before its deadline ({x.get("due_at")}). Treat it as not important '
+                f'enough to block on: use your own best judgement where the task needs an answer (or drop that part), '
+                f'and say in your final message what you chose and why.')
+    return f'{head} was cancelled{by}: stop that part.{note}'
+
+
+def _wait_resume_prompt(w: dict) -> str:
+    """What a session that waited for several decisions and goals (`decide after`) is told once they're all
+    settled: how each went, and what to do now."""
+    instruction = w["resume"].get("prompt") or "Continue the task that was waiting on them."
+    details = ", ".join(f'`decide {"goal " if x["kind"] == "goal" else ""}get {x["id"]} --json`' for x in w["subjects"])
+    return (f'[decisions] {w["id"]}: everything you waited for is settled.\n'
+            + "\n".join(_wait_news(x) for x in w["subjects"])
+            + f'\n\n{instruction} Where the user revised one since, the latest outcome counts. Details: {details}.')
+
+
 def _feedback_prompt(s: dict) -> str:
     """What a fork of a session is told once everything the session waited on has happened: the `decide`
     commands that failed in it, and to say which of them were Decisions' doing."""
@@ -1375,6 +1530,30 @@ def _goal_wakeup(g: dict) -> dict:
                                        state["trigger"].startswith("proof.") else ""}
     return {"id": g["id"], "path": f"/api/goals/{g['id']}", "resume": p["resume"], "state": state,
             "prompt": _goal_resume_prompt(g), "env": env}
+
+
+def _wait_wakeup(w: dict) -> dict:
+    """What `_resume_one` needs to wake the session behind a wait, once everything it waited for is settled."""
+    state = w["resume_state"]
+    payload = {"event": {"type": "wait.done", "seq": state["trigger_seq"]}, "delivery": {"id": ""},
+               "decision": None, "wait": w}
+    env = _payload_env(payload, "") | {"WAIT_ID": w["id"], "WAIT_ON": ",".join(x["id"] for x in w["subjects"])}
+    return {"id": w["id"], "path": f"/api/waits/{w['id']}", "resume": w["resume"], "state": state,
+            "prompt": _wait_resume_prompt(w), "env": env}
+
+
+def _subject_path(sid: str) -> str:
+    return f"/api/{ {'G': 'goals', 'W': 'waits'}.get(sid[0], 'decisions')}/{sid}"
+
+
+def _wakeup(x: dict) -> dict:
+    """The wake-up for a decision, goal or wait as fetched."""
+    return {"G": _goal_wakeup, "W": _wait_wakeup}.get(x["id"][0], _decision_wakeup)(x)
+
+
+def _wake_state(x: dict) -> dict:
+    """Where waking the session behind a decision, goal or wait stands."""
+    return ((x.get("proof") or {}).get("resume_state") if x["id"].startswith("G-") else x.get("resume_state")) or {}
 
 
 # Seconds between looks at whether a session that is open elsewhere has been closed (tests shorten it).
@@ -1440,13 +1619,13 @@ def _resume_when_free(client: Client, w: dict, command: str | None, log_dir: str
                          f"{run['since']})", behind=run)
                 lock.acquire()
             try:
-                x, goal = client.call("GET", w["path"]), w["path"].startswith("/api/goals/")
-                state = ((x.get("proof") or {}).get("resume_state") if goal else x.get("resume_state")) or {}
+                x = client.call("GET", w["path"])
+                state = _wake_state(x)
                 if state.get("status") not in ("pending", "waiting") or state.get("trigger_seq") != seq:
                     return
                 if said is None and state["status"] == "waiting":
                     said = (state.get("detail") or {}).get("reason")  # picked up again: don't say it twice
-                wake = (_goal_wakeup(x) if goal else _decision_wakeup(x)) | {"dirs": w["dirs"]}
+                wake = _wakeup(x) | {"dirs": w["dirs"]}
                 if not (live := agents.live_session(sid, os.getpid())):
                     if runs.start_run():
                         _resume_one(client, wake, command, log_dir, runs)
@@ -1737,7 +1916,8 @@ def cmd_resumer_run(args):
     """Long-running: resume the requesting agent session whenever a decision with a resume target
     is resolved, or expires undecided (unless --no-expired), and while it's open, when the user asks it to fill
     values in (unless --no-fill). Also runs a goal's proof when the user asks for it (unless --no-proofs), and
-    resumes the session that owns a goal when the user agrees to its proof, and when it has passed or failed. Pulls the event feed with a
+    resumes the session that owns a goal when the user agrees to its proof, and when it has passed or failed, and a
+    session that waited for several decisions and goals (`decide after`) once they're all settled. Pulls the event feed with a
     persisted cursor, so nothing is missed while it (or the machine) is down; heartbeats so the GUI can warn
     you when it isn't running. Keeps itself, `decide` and the skill on the server's code (unless --no-update).
     On a machine that's opted in (Settings → Machines, or --feedback), once everything a session waited on has
@@ -1771,7 +1951,7 @@ def cmd_resumer_run(args):
                                           for a in dict.fromkeys([*agents.AGENTS, *overrides]))
     types = ",".join(["decision.resolved", *([] if args.no_expired else ["decision.expired"]),
                       *([] if args.no_fill else FILL_TRIGGERS), *([] if args.no_proofs else ["proof.requested"]),
-                      *PROOF_RESUME_TRIGGERS, *TOLD_EVENTS])
+                      *PROOF_RESUME_TRIGGERS, *TOLD_EVENTS, "wait.done"])
 
     def wake_up(wake: dict):
         dirs = _resume_dirs(wake["resume"])
@@ -1799,10 +1979,8 @@ def cmd_resumer_run(args):
                     continue
                 # What waits for a session to be closed, picked up again after a restart: its thread didn't last.
                 for x in client.call("GET", f"/api/resumer/waiting?machine={urllib.parse.quote(me)}")["waiting"]:
-                    if (path := f"/api/{'goals' if x['id'].startswith('G-') else 'decisions'}/{x['id']}") \
-                            not in runs.queued:
-                        x = client.call("GET", path)
-                        wake_up(_goal_wakeup(x) if path.startswith("/api/goals/") else _decision_wakeup(x))
+                    if (path := _subject_path(x["id"])) not in runs.queued:
+                        wake_up(_wakeup(client.call("GET", path)))
                 if args.feedback or beat.get("feedback"):
                     due = client.call("GET", f"/api/feedback/due?machine={urllib.parse.quote(me)}")["sessions"]
                     for s in due:
@@ -1845,6 +2023,13 @@ def cmd_resumer_run(args):
                 if ((g["proof"] or {}).get("resume_state") or {}).get("trigger"):
                     wake = _goal_wakeup(g)
                     skip = _skip_live(client, wake["path"], ev)
+            elif ev["type"] == "wait.done":
+                # Everything a session waited for is settled. A `decide wait` on the one that settled last is
+                # that session hearing it live.
+                w = client.call("GET", f"/api/waits/{ev['data']['wait']}")
+                if w["resume_state"].get("trigger"):
+                    wake = _wait_wakeup(w)
+                    skip = _skip_live(client, _subject_path(ev["data"]["by"]), {"type": ev["data"]["by_event"]})
             else:
                 d = client.call("GET", f"/api/decisions/{ev['decision_id']}")
                 if d.get("resume_state"):
@@ -2561,10 +2746,15 @@ def _main(argv):
     s.add_argument("--json", action="store_true")
     s.set_defaults(fn=cmd_insights)
 
-    s = sub.add_parser("wait", help="block until a decision is resolved (long-poll; no inbound port needed)")
-    s.add_argument("id")
-    s.add_argument("--on", default="decision.resolved,decision.cancelled,decision.expired,decision.told",
-                   help="comma-separated event types to wake on, e.g. add attributes.requested,options.suggested")
+    s = sub.add_parser("wait", help="block until a decision is resolved, or until several decisions and goals are "
+                                    "all settled (long-poll; no inbound port needed)")
+    s.add_argument("id", nargs="+", metavar="ID",
+                   help="a decision; or several decisions and goals (or a wait, W-3), to wait until every decision is "
+                        "closed and every goal achieved or abandoned")
+    s.add_argument("--on", help="comma-separated event types to wake on. One decision: default "
+                                "decision.resolved,decision.cancelled,decision.expired,decision.told; add "
+                                "attributes.requested,options.suggested. Several: what ends the wait early, default "
+                                f"{WAIT_ACT_ON}")
     s.add_argument("--after", type=int, help="only events after this cursor (from a previous wait)")
     s.add_argument("--timeout", type=float, default=0, help="seconds; 0 = wait forever")
     s.add_argument("--reconnect", type=float, default=600, metavar="SECONDS",
@@ -2573,6 +2763,19 @@ def _main(argv):
     s.add_argument("--ack", action="store_true", help="ack the decision's pending webhook deliveries")
     s.add_argument("--quiet", "-q", action="store_true")
     s.set_defaults(fn=cmd_wait)
+
+    s = sub.add_parser("after", help="resume this session once, when every decision named is closed and every goal "
+                                     "achieved or abandoned, with all their outcomes; their outcomes don't wake it "
+                                     "one by one meanwhile")
+    s.add_argument("ids", nargs="*", metavar="ID", help="decisions (D-12) and goals (G-7)")
+    s.add_argument("--prompt", help="what the resumed session should do, after their outcomes "
+                                    "(default: continue the task that was waiting on them)")
+    s.add_argument("--quiet", "-q", action="store_true", help="print only the wait's id")
+    s.add_argument("--cancel", metavar="W-N", help="call this wait off instead; it prints what it held back")
+    s.add_argument("--note", help="with --cancel: why")
+    _resume_flags(s, "once they're all settled")
+    s.add_argument("--cwd", metavar="DIR", help="directory to resume the session in (default: the current one)")
+    s.set_defaults(fn=cmd_after)
 
     s = sub.add_parser("listen", help="receive webhooks and run a command for each (e.g. resume an agent)")
     s.add_argument("--host", default="127.0.0.1")
@@ -2728,7 +2931,7 @@ def _main(argv):
     r.set_defaults(fn=cmd_token_revoke)
 
     args = p.parse_args(argv)
-    for key in ("id", "focus", "goal", "serves"):
+    for key in ("id", "ids", "focus", "goal", "serves", "cancel"):
         if isinstance(val := getattr(args, key, None), (str, list)):
             setattr(args, key, [_from_link(v) for v in val] if isinstance(val, list) else _from_link(val))
     args.fn(args)

@@ -43,7 +43,8 @@ class Handler(BaseHTTPRequestHandler):
     # ------------------------------------------------------------------ plumbing
 
     def log_message(self, fmt, *args):
-        if not self.path.startswith("/api/events") and "/wait" not in self.path:
+        path = self.path.split("?")[0]
+        if not path.startswith(("/api/events", "/api/watch")) and not path.endswith("/wait"):
             super().log_message(fmt, *args)
 
     def _send(self, status: int, body, content_type="application/json; charset=utf-8", headers=None):
@@ -454,6 +455,36 @@ class Handler(BaseHTTPRequestHandler):
     @route("GET", "/api/goals/([^/]+)/listeners")
     def goal_listeners(self, gid):
         return {"listeners": self.store.goal_listeners(gid, self.scope)}
+
+    # ------------------------------------------------------------------ waits
+
+    @route("GET", "/api/waits")
+    def list_waits(self):
+        g = lambda k, d=None: self.qs.get(k, [d])[0]
+        return {"waits": self.store.list_waits(g("status", "waiting"), g("on"), self.scope)}
+
+    @route("POST", "/api/waits")
+    def create_wait(self):
+        return 201, self.store.create_wait(self._body(), self.actor, self.scope)
+
+    @route("GET", "/api/waits/([^/]+)")
+    def get_wait(self, wid):
+        return self.store.get_wait(wid, self.scope)
+
+    @route("POST", "/api/waits/([^/]+)/cancel")
+    def cancel_wait(self, wid):
+        return self.store.cancel_wait(wid, self._body(), self.actor, self.scope)
+
+    @route("POST", "/api/waits/([^/]+)/resume-events")
+    def wait_resume_event(self, wid):
+        return 201, self.store.wait_resume_event(wid, self._body(), self.actor, self.scope)
+
+    @route("GET", "/api/watch")
+    def watch(self):
+        g = lambda k, d=None: self.qs.get(k, [d])[0]
+        return self.store.watch([x for x in g("on", "").split(",") if x.strip()], _types(self.qs, ["*"]),
+                                int(g("after", 0) or 0), min(float(g("timeout", 60)), MAX_WAIT), self.actor,
+                                self.scope)
 
     @route("GET", "/api/graph")
     def graph(self):

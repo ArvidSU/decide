@@ -1170,6 +1170,196 @@ class DecisionsTest(unittest.TestCase):
         self.call("POST", f"/api/decisions/{did}/reopen", {})
         self.assertEqual(settled(), {"status": "armed"})
 
+    # ---------------------------------------------------------------- waits
+
+    def test_a_wait_holds_each_outcome_and_wakes_the_session_once(self):
+        resume = {"session_id": "sess-w", "agent": "claude-code", "machine": "mb", "cwd": self.tmp}
+        d1, d2 = self.create(resume=resume)["id"], self.create(resume=resume)["id"]
+        gid = self.goal("Ship it")["id"]
+        state = lambda did: self.call("GET", f"/api/decisions/{did}")["resume_state"]
+        self.call("POST", "/api/waits", {"on": [d1, d2]}, expect=400)  # no session to wake
+        self.call("POST", "/api/waits", {"on": ["X-1"], "resume": resume}, expect=400)
+        self.call("POST", "/api/waits", {"on": ["D-99"], "resume": resume}, expect=404)
+        w = self.call("POST", "/api/waits", {"on": [d1, d2.lower(), gid], "resume": resume}, expect=201)
+        self.assertEqual((w["id"], w["status"], w["settled"], w["resume_state"]), ("W-1", "waiting", 0, {"status": "armed"}))
+        self.assertEqual([x["id"] for x in w["subjects"]], [d1, d2, gid])
+        # Asking again for the same things from the same session gets the same wait.
+        self.assertEqual(self.call("POST", "/api/waits", {"on": [gid, d2, d1], "resume": resume}, expect=201)["id"], "W-1")
+        self.assertEqual(self.call("GET", f"/api/decisions/{d1}")["waits"][0]["id"], "W-1")
+        self.assertEqual(self.call("GET", f"/api/goals/{gid}")["waits"][0]["subjects"], [d1, d2, gid])
+
+        # An outcome is held: it doesn't wake the session by itself.
+        self.call("POST", f"/api/decisions/{d1}/resolve", {"selected": ["1"], "note": "warm"}, actor="me")
+        st = state(d1)
+        self.assertEqual((st["status"], st["trigger"], st["wait"]["id"], st["wait"]["settled"]),
+                         ("held", "decision.resolved", "W-1", [d1]))
+        # What asks the agent to act meanwhile still wakes it.
+        self.call("POST", f"/api/decisions/{d2}/attribute-requests", {"key": "warmth"}, actor="me", expect=201)
+        self.assertEqual((state(d2)["status"], state(d2)["trigger"]), ("pending", "attributes.requested"))
+        self.call("POST", f"/api/decisions/{d2}/resolve", {"selected": ["2"]}, actor="me")
+        self.assertEqual(state(d2)["status"], "held")
+        # A comment on a held decision wakes it, without the outcome, which the wait tells.
+        self.call("POST", f"/api/decisions/{d1}/comments", {"text": "and cheap"}, actor="me", expect=201)
+        st = state(d1)
+        self.assertEqual((st["status"], st["trigger"], st["held"]), ("pending", "decision.told", "W-1"))
+        self.assertNotIn("also", st)
+        self.call("POST", f"/api/decisions/{d1}/resume-events", {"status": "finished", "trigger_seq": st["trigger_seq"]},
+                  actor="resumer", expect=201)
+        self.call("POST", "/api/waits/W-1/resume-events", {"status": "started"}, actor="resumer", expect=409)
+
+        # The last one settles it: the wait is done, and that's what wakes the session.
+        self.call("PATCH", f"/api/goals/{gid}", {"status": "achieved", "note": "shipped"}, actor="me", expect=200)
+        w = self.call("GET", "/api/waits/W-1")
+        done = self.call("GET", "/api/events?types=wait.done")["events"][-1]
+        self.assertEqual(done["data"], {"wait": "W-1", "by": gid, "by_event": "goal.achieved",
+                                        "by_seq": done["seq"] - 1})
+        self.assertEqual((w["status"], w["settled"], w["resume_state"]["status"], w["resume_state"]["trigger_seq"]),
+                         ("done", 3, "pending", done["seq"]))
+        self.assertEqual([(x["status"], x.get("outcome"), x.get("by"), x.get("note")) for x in w["subjects"]],
+                         [("resolved", ["Wool coat"], "me", "warm"), ("resolved", ["Rain shell"], "me", ""),
+                          ("achieved", None, "me", "shipped")])
+        self.assertIn("claude --resume sess-w", w["resume_command"])
+        self.assertEqual(self.call("GET", f"/api/decisions/{d1}")["waits"], [])
+        self.call("POST", "/api/waits/W-1/resume-events", {"status": "finished", "trigger_seq": done["seq"]},
+                  actor="resumer", expect=201)
+        self.assertEqual(self.call("GET", "/api/waits/W-1")["resume_state"]["status"], "finished")
+        self.assertEqual(state(d2)["wait"]["resume_state"]["status"], "finished")
+        self.assertEqual([x["id"] for x in self.call("GET", "/api/waits?status=all")["waits"]], ["W-1"])
+        self.assertEqual(self.call("GET", "/api/waits")["waits"], [])
+        # Revising an outcome afterwards is news of its own again.
+        self.call("POST", f"/api/decisions/{d2}/resolve", {"selected": ["1"]}, actor="me")
+        self.assertEqual(state(d2)["status"], "pending")
+        # Nothing left to wait for: refused.
+        self.call("POST", "/api/waits", {"on": [d1, gid], "resume": resume}, expect=409)
+        # Another session's wait doesn't hold this session's news.
+        d3 = self.create(resume=resume)["id"]
+        self.call("POST", "/api/waits", {"on": [d3], "resume": resume | {"session_id": "sess-other"}}, expect=201)
+        self.call("POST", f"/api/decisions/{d3}/resolve", {"selected": ["1"]}, actor="me")
+        self.assertEqual(state(d3)["status"], "pending")
+        self.assertTrue(self.call("GET", "/api/events/verify")["ok"])
+
+    def test_cancelling_a_wait_marks_what_it_held_as_heard(self):
+        resume = {"session_id": "sess-w", "agent": "claude-code", "machine": "mb", "cwd": self.tmp}
+        d1, d2 = self.create(resume=resume)["id"], self.create(resume=resume)["id"]
+        self.call("POST", "/api/waits", {"on": [d1, d2], "resume": resume}, expect=201)
+        self.call("POST", f"/api/decisions/{d1}/resolve", {"selected": ["1"]}, actor="me")
+        w = self.call("POST", "/api/waits/W-1/cancel", {"note": "not needed"}, expect=200)
+        self.assertEqual((w["status"], w["resume_state"], [x["id"] for x in w["unheard"]]),
+                         ("cancelled", {"status": "cancelled"}, [d1]))
+        st = self.call("GET", f"/api/decisions/{d1}")["resume_state"]
+        self.assertEqual((st["status"], st["detail"]["note"]), ("manual", "heard when W-1 was cancelled"))
+        self.call("POST", "/api/waits/W-1/cancel", {}, expect=409)
+        self.call("POST", f"/api/decisions/{d2}/resolve", {"selected": ["1"]}, actor="me")
+        self.assertEqual(self.call("GET", f"/api/decisions/{d2}")["resume_state"]["status"], "pending")
+        self.assertTrue(self.call("GET", "/api/events/verify")["ok"])
+
+    def test_a_wait_holds_a_passed_proof_of_the_same_session(self):
+        session = {"session_id": "sess-w", "cwd": "/work", "agent": "claude-code", "machine": "mb"}
+        gid, other = self.goal("Ship it")["id"], self.goal("Document it")["id"]
+        p = self.call("PUT", f"/api/goals/{gid}/proof", {"success": "released", "command": "./prove.sh",
+                                                         "machine": "mb", "resume": session}, expect=200)["proof"]
+        self.call("POST", "/api/waits", {"on": [gid, other], "resume": session}, expect=201)
+        self.call("POST", f"/api/goals/{gid}/proof/agree", {"hash": p["hash"]}, actor="me", expect=200)
+        self.assertEqual(self.call("GET", f"/api/goals/{gid}")["proof"]["resume_state"]["status"], "pending")
+        self.call("POST", f"/api/goals/{gid}/resume-events", {"status": "finished"}, actor="resumer", expect=201)
+        self.call("POST", f"/api/goals/{gid}/proof/ready", {}, expect=200)
+        self.call("POST", f"/api/goals/{gid}/proof/run", actor="me", expect=201)
+        seq = self.call("GET", f"/api/goals/{gid}")["proof"]["run"]["seq"]
+        self.call("POST", f"/api/goals/{gid}/proof/events", {"status": "passed", "request_seq": seq, "exit_code": 0},
+                  actor="resumer", expect=201)
+        g = self.call("GET", f"/api/goals/{gid}")
+        self.assertEqual((g["status"], g["proof"]["resume_state"]["status"], g["proof"]["resume_state"]["trigger"]),
+                         ("achieved", "held", "proof.passed"))
+        self.assertEqual(self.call("GET", "/api/waits/W-1")["status"], "waiting")
+        self.call("PATCH", f"/api/goals/{other}", {"status": "abandoned", "note": "nobody reads it"}, actor="me")
+        self.assertEqual(self.call("GET", "/api/waits/W-1")["resume_state"]["status"], "pending")
+
+    def test_resumer_wakes_a_wait_once_with_every_outcome(self):
+        state = os.path.join(self.tmp, "state")
+        out = os.path.join(self.tmp, "resumed.txt")
+        env = os.environ | {"DECISIONS_URL": self.base, "PYTHONPATH": ROOT, "DECISIONS_STATE_DIR": state,
+                            "CLAUDE_CODE_SESSION_ID": "sess-w"}
+        run = lambda *a: subprocess.run([sys.executable, "-m", "decisions", *a], env=env, cwd=self.tmp,
+                                        capture_output=True, text=True)
+        d1 = run("create", "--title", "Which cache?", "-o", "Redis", "-o", "CDN", "-q").stdout.strip()
+        d2 = run("create", "--title", "Which queue?", "-o", "SQS", "--due", "2h", "-q").stdout.strip()
+        gid = self.goal("Subgoal done elsewhere")["id"]
+        self.assertIn("no agent session", run("after", d1, "--session", "", "--no-resume").stderr)
+        made = run("after", d1, d2, f"{self.base}/g/{gid}", "--prompt", "Wire them together.")
+        self.assertEqual(made.returncode, 0, made.stderr)
+        self.assertIn("W-1  [waiting]  0 of 3 settled", made.stdout)
+        self.assertIn("resumes claude-code session sess-w", made.stdout)
+        resumer = subprocess.Popen(
+            [sys.executable, "-m", "decisions", "resumer", "run", "--command",
+             f'echo "$DECISION_EVENT|$WAIT_ID|$RESUME_PROMPT" | tr "\\n" " " >> {out}; echo >> {out}'],
+            env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        try:
+            resumer.stdout.readline()
+            self.call("POST", f"/api/decisions/{d1}/resolve", {"selected": ["1"], "note": "we run it"}, actor="me")
+            self.call("PATCH", f"/api/decisions/{d2}", {"due_at": self.past()})
+            self.store.expire_due()
+            time.sleep(0.5)
+            self.assertFalse(os.path.exists(out))  # held, not woken one by one
+            self.call("PATCH", f"/api/goals/{gid}", {"status": "achieved"}, actor="me", expect=200)
+            deadline = time.time() + 10
+            while self.call("GET", "/api/waits/W-1")["resume_state"]["status"] != "finished" and time.time() < deadline:
+                time.sleep(0.1)
+            self.assertEqual(self.call("GET", "/api/waits/W-1")["resume_state"]["status"], "finished")
+            time.sleep(0.3)
+        finally:
+            resumer.terminate(); resumer.wait()
+        lines = open(out).read().splitlines()
+        self.assertEqual(len(lines), 1)
+        self.assertTrue(lines[0].startswith("wait.done|W-1|[decisions] W-1: everything you waited for is settled."))
+        self.assertIn(f'{d1} "Which cache?" was resolved by me: Redis. Note: we run it.', lines[0])
+        self.assertIn(f'{d2} "Which queue?" expired', lines[0])
+        self.assertIn(f'{gid} "Subgoal done elsewhere" was achieved by me.', lines[0])
+        self.assertIn("Wire them together.", lines[0])
+        got = run("get", "W-1").stdout
+        self.assertIn("W-1  [done]  3 of 3 settled", got)
+        self.assertIn("Redis  (by me: we run it)", got)
+        cancel = run("after", "--cancel", "W-1")
+        self.assertIn("is done: there's nothing to call off", cancel.stderr)
+
+    def test_decide_wait_on_several_waits_until_they_are_all_settled(self):
+        env = os.environ | {"DECISIONS_URL": self.base, "PYTHONPATH": ROOT, "DECISIONS_ACTOR": "agent"}
+        d1, d2 = self.create()["id"], self.create()["id"]
+        gid = self.goal("Ship it")["id"]
+        wait = lambda *a: subprocess.Popen([sys.executable, "-m", "decisions", "wait", *a], env=env,
+                                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        waiter = wait(d1, d2, gid)
+        for _ in range(50):
+            if self.call("GET", f"/api/decisions/{d1}/listeners")["listeners"]:
+                break
+            time.sleep(0.1)
+        # It's a live wait on each of them, which the resumer leaves to hear for itself.
+        live = self.call("GET", f"/api/goals/{gid}/listeners")["listeners"]
+        self.assertEqual(live[0]["actor"], "agent")
+        self.assertIn("goal.achieved", live[0]["events"])
+        self.call("POST", f"/api/decisions/{d1}/resolve", {"selected": ["1"]}, actor="me")
+        time.sleep(0.5)
+        self.assertIsNone(waiter.poll())
+        # A comment for the agent ends it early, with the way to keep waiting.
+        self.call("POST", f"/api/decisions/{d2}/comments", {"text": "cheaper ones?"}, actor="me", expect=201)
+        out, err = waiter.communicate(timeout=10)
+        self.assertEqual(waiter.returncode, 0, err)
+        self.assertTrue(out.startswith(f"event: decision.told on {d2}\nme commented, for you: cheaper ones?"))
+        self.assertIn(f"{d1}  [resolved]  Which jacket? -> Wool coat", out)
+        again = out.strip().splitlines()[-1]
+        self.assertRegex(again, rf"^to keep waiting: decide wait {d1} {d2} {gid} --after \d+$")
+        waiter = wait(*again.split("decide wait ", 1)[1].split())
+        time.sleep(0.5)
+        self.call("POST", f"/api/decisions/{d2}/resolve", {"selected": ["2"]}, actor="me")
+        self.call("PATCH", f"/api/goals/{gid}", {"status": "abandoned"}, actor="me", expect=200)
+        out, err = waiter.communicate(timeout=10)
+        self.assertEqual(waiter.returncode, 0, err)
+        self.assertTrue(out.startswith("event: wait.done: all of them are settled\n"))
+        self.assertIn(f"{gid}  [abandoned]  Ship it", out)
+        # Already settled: it says so at once.
+        done = subprocess.run([sys.executable, "-m", "decisions", "wait", d1, gid], env=env, capture_output=True,
+                              text=True, timeout=10)
+        self.assertTrue(done.stdout.startswith("event: wait.done"))
+
     # ---------------------------------------------------------------- comments
 
     def test_a_comment_reaches_the_agent_unless_it_is_kept_quiet(self):
@@ -4064,7 +4254,13 @@ class SchemaTest(unittest.TestCase):
     @staticmethod
     def before_decision_visuals(conn):
         """Take a database back to before version 7."""
+        SchemaTest.before_waits(conn)
         conn.execute("ALTER TABLE decisions DROP COLUMN visuals")
+
+    @staticmethod
+    def before_waits(conn):
+        """Take a database back to before version 8."""
+        conn.execute("DROP TABLE waits")
 
     def test_version_7_gives_decisions_visuals_and_keeps_their_options(self):
         from decisions import store as st
@@ -4087,6 +4283,28 @@ class SchemaTest(unittest.TestCase):
         shown = store.update_decision(d["id"], {"visuals": [
             {"path": "a.png", "content_base64": base64.b64encode(b"png").decode()}]}, "agent")["visuals"]
         self.assertEqual(store.decision_file(d["id"], shown[0]["sha256"]), ("image/png", b"png"))
+        self.assertTrue(store.verify_chain()["ok"])
+
+    def test_version_8_adds_waits_and_keeps_everything_else(self):
+        from decisions import store as st
+        store = self.open()
+        resume = {"session_id": "s", "agent": "claude-code", "machine": "mb"}
+        d = store.create_decision({"title": "Keep me", "options": [{"label": "A"}], "resume": resume}, "agent")[0]
+        gid = store.create_goal({"title": "Keep me too"}, "me")["id"]
+        store.resolve(d["id"], {"selected": ["1"]}, "me")
+        self.before_waits(store.conn)
+        store.conn.execute("PRAGMA user_version=7")
+        store.conn.close()
+        store = self.open()
+        self.assertEqual((store.schema_was, self.version()), (7, st.SCHEMA_VERSION))
+        kept = store.get_decision(d["id"])
+        self.assertEqual((kept["status"], kept["resume_state"]["status"], kept["waits"]), ("resolved", "pending", []))
+        self.assertEqual(store.get_goal(gid)["title"], "Keep me too")
+        self.assertTrue(store.verify_chain()["ok"])
+        fresh = sqlite3.connect(":memory:")
+        fresh.executescript(st.SCHEMA)
+        self.assertEqual(st.schema_differences(st.schema_structure(store.conn), st.schema_structure(fresh)), [])
+        self.assertEqual(store.create_wait({"on": [gid], "resume": resume}, "agent")["id"], "W-1")
         self.assertTrue(store.verify_chain()["ok"])
 
     def test_a_migration_that_misses_the_schema_changes_nothing(self):

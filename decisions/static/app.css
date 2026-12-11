@@ -545,6 +545,8 @@ textarea.input { height: auto; padding: 8px 10px; }
 .composer { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
 .composer .input { flex: 1 1 240px; min-width: 0; height: 36px; }
 .composer + .section-note { margin: 6px 0 0; }
+.wait-note { display: flex; align-items: center; gap: 6px; margin: 4px 0 12px; }
+.wait-note svg { flex: none; }
 .timeline { list-style: none; margin: 16px 0 0; padding: 0; position: relative; }
 .timeline li { display: grid; grid-template-columns: 28px 1fr; gap: 10px; padding: 0 0 16px; font-size: 13.5px; position: relative; }
 .timeline li::before { content: ""; position: absolute; left: 13.5px; top: 28px; bottom: 2px; width: 1px; background: var(--border); }

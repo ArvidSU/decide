@@ -18,7 +18,7 @@ import sqlite3
 import threading
 import time
 import urllib.parse
-from contextlib import contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 
@@ -262,11 +262,30 @@ CREATE TABLE IF NOT EXISTS files (
   content BLOB NOT NULL,
   created_at TEXT NOT NULL
 );
+
+-- A session waiting for several decisions and goals at once (`decide after`): the resumer wakes it once, when
+-- every decision in `subjects` (a JSON list of ids) is closed and every goal achieved or abandoned, and tells it
+-- all of their outcomes. Meanwhile their outcomes don't wake that session one by one (`Store._holding_wait`).
+-- `status`: waiting -> done (`wait.done`, seq `closed_seq`) or cancelled (`wait.cancelled`).
+CREATE TABLE IF NOT EXISTS waits (
+  id TEXT PRIMARY KEY,
+  num INTEGER NOT NULL UNIQUE,
+  space TEXT NOT NULL REFERENCES spaces(name),
+  subjects TEXT NOT NULL,
+  resume TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'waiting',
+  created_by TEXT NOT NULL,
+  created_seq INTEGER NOT NULL,
+  closed_seq INTEGER,
+  created_at TEXT NOT NULL,
+  closed_at TEXT
+);
+CREATE INDEX IF NOT EXISTS waits_by_status ON waits(status);
 """
 
 # The version of SCHEMA. Each database records the version it's at in `PRAGMA user_version`.
 # Changing SCHEMA means adding one to this and a migration below.
-SCHEMA_VERSION = 7
+SCHEMA_VERSION = 8
 
 # The accents a space can have. The GUI has the shades of each (app.css, `[data-accent]`).
 SPACE_COLORS = ("indigo", "teal", "orange", "pink", "green", "purple", "blue", "slate")
@@ -346,6 +365,20 @@ def _decision_visuals(conn):
 
 MIGRATIONS[7] = _decision_visuals
 
+
+def _waits(conn):
+    """8: a session can wait for several decisions and goals at once, and be resumed once they're all settled.
+    There are no waits yet."""
+    conn.execute("""CREATE TABLE waits (
+        id TEXT PRIMARY KEY, num INTEGER NOT NULL UNIQUE, space TEXT NOT NULL REFERENCES spaces(name),
+        subjects TEXT NOT NULL, resume TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'waiting',
+        created_by TEXT NOT NULL, created_seq INTEGER NOT NULL, closed_seq INTEGER, created_at TEXT NOT NULL,
+        closed_at TEXT)""")
+    conn.execute("CREATE INDEX waits_by_status ON waits(status)")
+
+
+MIGRATIONS[8] = _waits
+
 DEFAULT_WEBHOOK_EVENTS = [
     "decision.resolved",
     "decision.reopened",
@@ -391,6 +424,13 @@ PROOF_RESUME_FAILURES = 3
 # A session still to be woken with the latest news: `pending` until the resumer reports, or `waiting` while it holds
 # off because something else runs the session (the desktop app, a terminal, its own run for another wake-up).
 WAKE_DUE = ("pending", "waiting")
+# The events that settle what a wait (`decide after`) waits for: a decision closing, a goal achieved or abandoned.
+WAIT_SETTLING = ("decision.resolved", "decision.cancelled", "decision.expired", "goal.achieved", "goal.abandoned")
+# The news a wait of the same session holds back, to tell it with the rest: a decision's outcome, a proof that
+# passed. What asks the agent to act meanwhile (fill values in, a comment, a failed proof) still wakes it.
+WAIT_HELD = ("decision.resolved", "decision.expired", "proof.passed")
+WAIT_ACTOR = "wait"
+WAIT_STATUSES = ("waiting", "done", "cancelled")
 PROOF_TIMEOUT = 3600
 # A run that hasn't reported back this long (seconds) after its timeout is given up on, so it can be asked for again.
 PROOF_GRACE = 300
@@ -533,6 +573,22 @@ def norm_id(raw: str) -> str:
     if not m:
         raise ApiError(404, f"no decision {raw!r}")
     return f"D-{int(m.group(1))}"
+
+
+def norm_wait_id(raw: str) -> str:
+    m = re.fullmatch(r"(?i)\s*(?:w-?)?(\d+)\s*", str(raw))
+    if not m:
+        raise ApiError(404, f"no wait {raw!r}")
+    return f"W-{int(m.group(1))}"
+
+
+def norm_subject(raw) -> str:
+    """A decision's or goal's id, as given to a wait."""
+    if isinstance(raw, str) and re.fullmatch(r"(?i)\s*g-?\d+\s*", raw):
+        return norm_goal_id(raw)
+    if isinstance(raw, str) and re.fullmatch(r"(?i)\s*d-?\d+\s*", raw):
+        return norm_id(raw)
+    raise ApiError(400, f"{raw!r} is neither a decision (D-12) nor a goal (G-7)")
 
 
 def norm_goal_id(raw: str) -> str:
@@ -930,6 +986,8 @@ class Store:
         ).lastrowid
         if not etype.startswith("webhook."):
             self._fanout(seq, ts, decision_id, space, etype, actor, data.get("silenced", ()), goal_id)
+        if etype in WAIT_SETTLING:
+            self._settle_waits(decision_id or goal_id, etype, seq)
         return seq
 
     def _fanout(self, seq, ts, decision_id, space, etype, actor, silenced=(), goal_id=None):
@@ -1056,6 +1114,7 @@ class Store:
             "options": options,
             "webhooks": [self._sub_dict(s) for s in subs],
             "goals": [self._goal_ref(g) for g in self._decision_goal_ids(did)],
+            "waits": self._waits_for(did),
         }
         return out | self._dependency_view(did, row)
 
@@ -1212,12 +1271,17 @@ class Store:
                 "SELECT * FROM events WHERE decision_id=? AND type=? ORDER BY seq DESC", (did, trigger))
                 if "resumer" not in json.loads(ev["data"]).get("silenced", ())), None)
         state = self._wake_state("decision_id", did, res["type"], res["seq"], res["ts"]) if res else {"status": "armed"}
+        if res and (w := self._holding_wait(did, json.loads(row["resume"]), res["type"], res["seq"])):
+            state = self._held_state(state, w)
         return self._with_comments("decision_id", did, state, start)
 
     def _resumed(self, col: str, subject: str, trigger_seq: int):
         """The latest report on waking the session for event `trigger_seq`: a `resume.*` after it that names it
         (or names none: reports from before they did, and a person's)."""
-        for ev in self.conn.execute(f"SELECT * FROM events WHERE {col}=? AND type LIKE 'resume.%' AND seq>? "
+        # A wait's reports name it in their data: events have no column for waits.
+        where = ("decision_id IS NULL AND goal_id IS NULL AND json_extract(data, '$.wait')=?" if col == "wait"
+                 else f"{col}=?")
+        for ev in self.conn.execute(f"SELECT * FROM events WHERE {where} AND type LIKE 'resume.%' AND seq>? "
                                     "ORDER BY seq DESC", (subject, trigger_seq)).fetchall():
             if json.loads(ev["data"]).get("trigger_seq", trigger_seq) == trigger_seq:
                 return ev
@@ -1245,6 +1309,8 @@ class Store:
             if earlier["status"] in WAKE_DUE:
                 state["also"] = {k: earlier[k] for k in ("trigger", "trigger_seq", "failures", "max_failures")
                                  if k in earlier}
+            elif earlier["status"] == "held":  # a wait tells it that news with the rest, not this wake-up
+                state["held"] = earlier["wait"]["id"]
         if state["status"] in WAKE_DUE:
             heard = self.conn.execute(
                 f"SELECT COALESCE(MAX(seq), 0) FROM events WHERE {col}=? AND seq<? AND type IN "
@@ -1698,6 +1764,7 @@ class Store:
             "serves": [self._goal_ref(up) for up in self._serves_ids(gid)],
             "subgoals": subgoals,
             "decisions": decisions,
+            "waits": self._waits_for(gid),
         }
 
     def create_goal(self, body: dict, actor: str, scope: Scope = ALL) -> dict:
@@ -1867,6 +1934,8 @@ class Store:
         failures = self._proof_failures(gid) if trigger == "proof.failed" else 0
         state = self._wake_state("goal_id", gid, trigger, seq, since) | {
             "failures": failures, "max_failures": PROOF_RESUME_FAILURES}
+        if w := self._holding_wait(gid, proof["resume"], trigger, seq):
+            return self._held_state(state, w)
         if state["status"] in WAKE_DUE and failures > PROOF_RESUME_FAILURES:
             state["status"] = "capped"
         elif state["status"] in WAKE_DUE and trigger == "proof.agreed" and proof.get("ready"):
@@ -2409,6 +2478,228 @@ class Store:
             self._event(None, f"resume.{kind}", actor, {k: v for k, v in body.items() if k != "status"}, goal_id=gid)
             return self._goal_dict(gid)
 
+    # ------------------------------------------------------------------ waits: resumed once several things settle
+
+    def _settled(self, subject: str) -> bool:
+        """Whether a decision is closed, or a goal achieved or abandoned."""
+        if subject.startswith("G-"):
+            return self.conn.execute("SELECT status FROM goals WHERE id=?", (subject,)).fetchone()["status"] != "active"
+        return self.conn.execute("SELECT status FROM decisions WHERE id=?", (subject,)).fetchone()["status"] != "open"
+
+    def _waits_naming(self, subject: str, cond: str = "", args=()) -> list:
+        return [w for w in self.conn.execute(f"SELECT * FROM waits WHERE subjects LIKE ?{cond} ORDER BY num",
+                                             (f'%"{subject}"%', *args)).fetchall()
+                if subject in json.loads(w["subjects"])]
+
+    def _settle_waits(self, subject: str, etype: str, seq: int):
+        """`subject` was just settled by event `seq`: each wait for it whose decisions and goals are now all
+        settled is done (`wait.done`), which is what wakes its session."""
+        for w in self._waits_naming(subject, " AND status='waiting'"):
+            if all(self._settled(x) for x in json.loads(w["subjects"])):
+                done = self._event(None, "wait.done", WAIT_ACTOR,
+                                   {"wait": w["id"], "by": subject, "by_event": etype, "by_seq": seq}, space=w["space"])
+                self.conn.execute("UPDATE waits SET status='done', closed_seq=?, closed_at=? WHERE id=?",
+                                  (done, now_iso(), w["id"]))
+
+    def _holding_wait(self, subject: str, resume: dict | None, trigger: str, seq: int):
+        """The wait that tells the session this news (event `seq`) along with the rest, instead of it waking the
+        session on its own: one of the same session's, for `subject`, made before the news and not done before it.
+        A cancelled wait holds nothing: cancelling marks what it held as heard."""
+        if not resume or trigger not in WAIT_HELD:
+            return None
+        for w in self._waits_naming(subject, " AND status != 'cancelled' AND created_seq < ? AND "
+                                             "(closed_seq IS NULL OR closed_seq > ?)", (seq, seq)):
+            if json.loads(w["resume"])["session_id"] == resume.get("session_id"):
+                return w
+        return None
+
+    def _held_state(self, state: dict, w) -> dict:
+        """A decision's or proof's news that wait `w` holds: `held` (it doesn't wake the session itself), with
+        where the wait stands. Once the wait is done, the wait's wake-up is the one that tells it."""
+        return {k: state[k] for k in ("trigger", "trigger_seq", "since")} | {
+            "status": "held", "wait": self._wait_brief(w)}
+
+    def _wait_subject(self, subject: str) -> dict:
+        """One thing a wait waits for, and how it went: enough to tell the agent without another lookup."""
+        if subject.startswith("G-"):
+            row = self._goal_row(subject)
+            out = {"id": subject, "kind": "goal", "title": row["title"], "status": row["status"],
+                   "url": f"{self.cfg.public_url}/g/{subject}", "settled": row["status"] != "active"}
+            ev = out["settled"] and self.conn.execute(
+                "SELECT * FROM events WHERE goal_id=? AND type=? ORDER BY seq DESC LIMIT 1",
+                (subject, GOAL_EVENTS[row["status"]])).fetchone()
+            note = row["status_note"]
+        else:
+            row = self._decision_row(subject)
+            out = {"id": subject, "kind": "decision", "title": row["title"], "status": row["status"],
+                   "url": f"{self.cfg.public_url}/d/{subject}", "settled": row["status"] != "open"}
+            ev = out["settled"] and self.conn.execute(
+                "SELECT * FROM events WHERE decision_id=? AND type=? ORDER BY seq DESC LIMIT 1",
+                (subject, TERMINAL_EVENTS[row["status"]])).fetchone()
+            res = json.loads(row["resolution"]) if row["resolution"] else {}
+            note = res.get("note") or (json.loads(ev["data"]).get("note") if ev else "") or ""
+            out |= {"outcome": self._outcome(row), "due_at": row["due_at"]}
+        if ev:
+            out |= {"by": ev["actor"], "at": ev["ts"], "note": note}
+        return out
+
+    def _wait_resume_state(self, row) -> dict:
+        """`armed` while it waits; once done, where waking its session stands (as a decision's `resume_state`);
+        `cancelled` when it was called off."""
+        if row["status"] == "waiting":
+            return {"status": "armed"}
+        if row["status"] == "cancelled":
+            return {"status": "cancelled"}
+        return self._wake_state("wait", row["id"], "wait.done", row["closed_seq"], row["closed_at"])
+
+    def _wait_brief(self, w) -> dict:
+        subjects = json.loads(w["subjects"])
+        return {"id": w["id"], "status": w["status"], "agent": json.loads(w["resume"])["agent"],
+                "created_by": w["created_by"], "subjects": subjects,
+                "settled": [x for x in subjects if self._settled(x)], "resume_state": self._wait_resume_state(w)}
+
+    def _wait_dict(self, row) -> dict:
+        resume = json.loads(row["resume"])
+        subjects = [self._wait_subject(x) for x in json.loads(row["subjects"])]
+        return {"id": row["id"], "space": row["space"], "status": row["status"], "created_by": row["created_by"],
+                "created_at": row["created_at"], "closed_at": row["closed_at"], "subjects": subjects,
+                "settled": sum(x["settled"] for x in subjects), "resume": resume,
+                "resume_command": manual_command(resume), "resume_state": self._wait_resume_state(row)}
+
+    def _wait_row(self, wid: str, scope: Scope = ALL):
+        row = self.conn.execute("SELECT * FROM waits WHERE id=?", (wid,)).fetchone()
+        if not row or not scope.allows(row["space"]):
+            raise ApiError(404, f"no wait {wid}")
+        return row
+
+    def _waits_for(self, subject: str) -> list[dict]:
+        """The waits still waiting for a decision or goal, for its page."""
+        return [self._wait_brief(w) for w in self._waits_naming(subject, " AND status='waiting'")]
+
+    def create_wait(self, body: dict, actor: str, scope: Scope = ALL) -> dict:
+        """`{on: [decision and goal ids], resume}`: wake the session `resume` once, when every decision in `on` is
+        closed and every goal achieved or abandoned. Until then, their outcomes don't wake it one by one. The same
+        session waiting for the same things again gets the wait it has."""
+        raw = _opt_type(body, "on", list)
+        if not raw:
+            raise ApiError(400, "on: the decisions (D-12) and goals (G-7) to wait for")
+        ids = list(dict.fromkeys(norm_subject(x) for x in raw))
+        resume = _resume(body.get("resume"))
+        if not resume:
+            raise ApiError(400, "resume: the session to wake once they're settled ({session_id, agent, machine, "
+                                "cwd}); `decide after` records the one it runs in. Without a session, wait live with "
+                                "`decide wait " + " ".join(ids) + "`")
+        with self.tx():
+            spaces = {(self._goal_row(x, scope) if x.startswith("G-") else self._decision_row(x, scope))["space"]
+                      for x in ids}
+            if len(spaces) > 1:
+                raise ApiError(400, f"{', '.join(ids)} are in different spaces; a wait is for one space")
+            space = spaces.pop()
+            for w in self.conn.execute("SELECT * FROM waits WHERE status='waiting' AND space=?", (space,)).fetchall():
+                if set(json.loads(w["subjects"])) == set(ids) and \
+                        json.loads(w["resume"])["session_id"] == resume["session_id"]:
+                    return self._wait_dict(w)
+            if all(self._settled(x) for x in ids):
+                raise ApiError(409, f"{', '.join(ids)} {'are all' if len(ids) > 1 else 'is'} settled already: there's "
+                                    "nothing to wait for. `decide get` and `decide goal get` say how each went.")
+            num = self.conn.execute("SELECT COALESCE(MAX(num), 0) + 1 FROM waits").fetchone()[0]
+            wid, ts = f"W-{num}", now_iso()
+            seq = self._event(None, "wait.created", actor, {"wait": wid, "on": ids, "resume": resume}, space=space)
+            self.conn.execute("INSERT INTO waits (id, num, space, subjects, resume, created_by, created_seq, created_at) "
+                              "VALUES (?,?,?,?,?,?,?,?)", (wid, num, space, canonical(ids), canonical(resume), actor,
+                                                           seq, ts))
+            return self._wait_dict(self._wait_row(wid))
+
+    def get_wait(self, raw_id: str, scope: Scope = ALL) -> dict:
+        wid = norm_wait_id(raw_id)
+        with self.lock:
+            return self._wait_dict(self._wait_row(wid, scope))
+
+    def list_waits(self, status: str | None = "waiting", subject: str | None = None, scope: Scope = ALL) -> list[dict]:
+        if status not in (None, "all", *WAIT_STATUSES):
+            raise ApiError(400, f"status must be one of {', '.join(WAIT_STATUSES)} or all")
+        cond, args = scope.where("space")
+        if status and status != "all":
+            cond, args = cond + " AND status=?", [*args, status]
+        with self.lock:
+            rows = self.conn.execute(f"SELECT * FROM waits WHERE 1=1{cond} ORDER BY num DESC", args).fetchall()
+            if subject:
+                subject = norm_subject(subject)
+                rows = [w for w in rows if subject in json.loads(w["subjects"])]
+            return [self._wait_dict(w) for w in rows]
+
+    def cancel_wait(self, raw_id: str, body: dict, actor: str, scope: Scope = ALL) -> dict:
+        """Call a wait off. What it held back (outcomes that would have woken the session) counts as heard now, so
+        nothing wakes the session with it later: the answer lists it under `unheard`, for whoever cancelled to read."""
+        wid = norm_wait_id(raw_id)
+        with self.tx():
+            row = self._wait_row(wid, scope)
+            if row["status"] != "waiting":
+                raise ApiError(409, f"{wid} is {row['status']}: there's nothing to call off")
+            held = []
+            for x in json.loads(row["subjects"]):
+                if x.startswith("G-"):
+                    state = (self._proof_view(x, self._goal_row(x)) or {}).get("resume_state") or {}
+                else:
+                    state = self._resume_state(x, self._decision_row(x)) or {}
+                if state.get("status") == "held" and state["wait"]["id"] == wid:
+                    held.append((x, state["trigger_seq"]))
+            seq = self._event(None, "wait.cancelled", actor, {"wait": wid, "note": _opt_type(body, "note", str, "")},
+                              space=row["space"])
+            self.conn.execute("UPDATE waits SET status='cancelled', closed_seq=?, closed_at=? WHERE id=?",
+                              (seq, now_iso(), wid))
+            for x, trigger_seq in held:
+                data = {"trigger_seq": trigger_seq, "note": f"heard when {wid} was cancelled"}
+                if x.startswith("G-"):
+                    self._event(None, "resume.manual", actor, data, goal_id=x)
+                else:
+                    self._event(x, "resume.manual", actor, data)
+            out = self._wait_dict(self._wait_row(wid))
+            return out | {"unheard": [s for s in out["subjects"] if s["id"] in {x for x, _ in held}]}
+
+    def wait_resume_event(self, raw_id: str, body: dict, actor: str, scope: Scope = ALL) -> dict:
+        """The resumer's (or a person's) report on waking a wait's session once it's done."""
+        wid = norm_wait_id(raw_id)
+        kind = body.get("status")
+        if kind not in self.RESUME_EVENTS:
+            raise ApiError(400, f"status must be one of {', '.join(self.RESUME_EVENTS)}")
+        with self.tx():
+            row = self._wait_row(wid, scope)
+            if row["status"] != "done":
+                raise ApiError(409, f"{wid} is {row['status']}: its session is woken once it's done")
+            self._event(None, f"resume.{kind}", actor, {k: v for k, v in body.items() if k != "status"} | {"wait": wid},
+                        space=row["space"])
+            return self._wait_dict(self._wait_row(wid))
+
+    def watch(self, raw_ids: list[str], types: list[str], after: int, timeout: float, actor: str = "api",
+              scope: Scope = ALL) -> dict:
+        """Long-poll several decisions and goals at once (`decide wait D-12 G-7`): their events after `after` that
+        match `types`. Counts as a live wait on each of them, which the resumer leaves to hear for itself."""
+        ids = list(dict.fromkeys(norm_subject(x) for x in raw_ids))
+        if not ids:
+            raise ApiError(400, "on: the decisions and goals to watch")
+        cond, args = scope.where("space")
+        with self.lock:
+            for x in ids:
+                self._goal_row(x, scope) if x.startswith("G-") else self._decision_row(x, scope)
+        dids, gids = [x for x in ids if x.startswith("D-")], [x for x in ids if x.startswith("G-")]
+        marks = lambda xs: ",".join("?" * len(xs))
+        sql = (f"SELECT * FROM events WHERE seq > ? AND (decision_id IN ({marks(dids)}) OR goal_id IN ({marks(gids)}))"
+               f"{cond} ORDER BY seq")
+        with ExitStack() as stack:
+            if timeout > 0:
+                for x in ids:
+                    stack.enter_context(self._waiting((x, actor, tuple(types))))
+            deadline = time.monotonic() + timeout
+            with self.cond:
+                while True:
+                    evs = [e for e in (self._event_dict(r) for r in self.conn.execute(sql, (after, *dids, *gids, *args)))
+                           if event_matches(types, e["type"])][:200]
+                    remaining = deadline - time.monotonic()
+                    if evs or remaining <= 0:
+                        return {"events": evs, "cursor": evs[-1]["seq"] if evs else self.cursor()}
+                    self.cond.wait(remaining)
+
     def resumes_waiting(self, machine: str, scope: Scope = ALL) -> list[dict]:
         """The decisions and goals whose session on `machine` the resumer is still to wake, but waits to, because
         something else runs it. A restarted resumer picks these up again: what it was told it has handled."""
@@ -2427,6 +2718,11 @@ class Store:
                     if resume and resume.get("machine") == machine and (state or {}).get("status") == "waiting":
                         out.append({"id": row["id"], "trigger_seq": state["trigger_seq"], "reason":
                                     (state.get("detail") or {}).get("reason")})
+            for row in self.conn.execute(f"SELECT * FROM waits WHERE status='done'{cond} ORDER BY num", args).fetchall():
+                state = self._wait_resume_state(row)
+                if json.loads(row["resume"]).get("machine") == machine and state["status"] == "waiting":
+                    out.append({"id": row["id"], "trigger_seq": state["trigger_seq"], "reason":
+                                (state.get("detail") or {}).get("reason")})
         return out
 
     def resumer_heartbeat(self, body: dict, actor: str, scope: Scope = ALL) -> dict:
@@ -2595,7 +2891,11 @@ class Store:
                 add(json.loads(row["resume"]), row)
             for row in self.conn.execute("SELECT * FROM goals WHERE proof IS NOT NULL" + cond, args).fetchall():
                 add(json.loads(row["proof"]).get("resume"), row)
-            done = {r[0] for r in self.conn.execute("SELECT session_id FROM feedback_asks")}
+            # A session with a wait still waiting, or still to be woken when it's done, isn't done.
+            busy = {json.loads(w["resume"])["session_id"] for w in self.conn.execute(
+                "SELECT * FROM waits WHERE status != 'cancelled'" + cond, args).fetchall()
+                if w["status"] == "waiting" or self._wait_resume_state(w)["status"] in (*WAKE_DUE, "started")}
+            done = {r[0] for r in self.conn.execute("SELECT session_id FROM feedback_asks")} | busy
             done |= {json.loads(r[0])["session_id"] for r in self.conn.execute(
                 "SELECT session FROM feedback WHERE session IS NOT NULL")}
             now, due = datetime.now(timezone.utc), []
