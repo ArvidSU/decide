@@ -41,6 +41,8 @@ const S = {
   feedback: [],       // what agents sent about Decisions itself
   feedbackAsks: [],   // the sessions most recently asked for it
   feedbackStatus: "open",
+  session: null,      // the session page: one agent session's summary and history
+  sessions: [],       // the sessions page
 };
 
 // It goes in the Authorization header, which fetch() refuses outright if it has spaces or non-ASCII.
@@ -686,6 +688,8 @@ async function poll() {
           // The goal page and the map show decisions too, so any change can matter there.
           await (S.goal ? loadGoal(S.goal.id) : renderMap());
         } else if (location.pathname === "/feedback" && !dialogOpen()) renderFeedback();
+        else if (S.session && location.pathname.startsWith("/s/") && !dialogOpen()) await loadSession(S.session.session_id);
+        else if (location.pathname === "/sessions" && !dialogOpen()) await renderSessions();
       }
       if (S.offline) { S.offline = false; $("#conn").hidden = true; await loadList(); if (S.d && !isTyping()) await loadDecision(S.d.id, { keepSelection: true }); }
     } catch {
@@ -726,10 +730,15 @@ async function route() {
     S.d = null;
     if (gm) return await loadGoal(decodeURIComponent(gm[1]));
     S.goal = null;
+    const sm = path.match(/^\/s\/([^/]+)/);
+    if (!sm) S.session = null;
+    else if (S.session?.session_id !== decodeURIComponent(sm[1])) renderSkeleton();
     renderSidebar();
     if (path === "/map") return await renderMap();
     if (path === "/settings") return await renderSettings();
     if (path === "/feedback") return renderFeedback();
+    if (path === "/sessions") return await renderSessions();
+    if (sm) return await loadSession(decodeURIComponent(sm[1]));
     const first = S.list.filter((d) => actionable(d) && inSpace(d)).sort(byDeadline)[0];
     if (first) return navigate(`/d/${first.id}`, true);
     const proof = S.goals.filter((g) => proofWaiting(g) && inSpace(g)).sort(byProofSince)[0];
@@ -780,6 +789,7 @@ function renderSidebar() {
     btn.title = `Feedback from agents on Decisions${openFeedback ? `: ${openFeedback} open` : ""}`;
   }
   $("#feedback-btn").classList.toggle("active", location.pathname === "/feedback");
+  $("#sessions-btn").classList.toggle("active", location.pathname === "/sessions" || location.pathname.startsWith("/s/"));
   document.title = (waiting ? `(${waiting}) ` : "") + (S.d ? `${S.d.id} · ${S.d.title}` : S.goal ? `${S.goal.id} · ${S.goal.title}`
     : location.pathname === "/map" ? "Map" : location.pathname === "/feedback" ? "Feedback" : "Decisions");
   setHtml($("#mb-title"), `Decisions${waiting ? `<span class="n" aria-label="${waiting} waiting on you">${waiting}</span>` : ""}`);
@@ -919,7 +929,7 @@ function renderFeedback() {
   const shown = all.filter((f) => S.feedbackStatus === "all" || f.status === S.feedbackStatus);
   const count = (st) => st === "all" ? all.length : all.filter((f) => f.status === st).length;
   const asks = S.feedbackAsks.filter(inSpace);
-  const from = (f) => f.session ? `${esc(f.session.agent)} session on ${esc(f.session.machine)}` : esc(f.actor);
+  const from = (f) => f.session ? `${sessionLink(f.session)} on ${esc(f.session.machine)}` : esc(f.actor);
   const main = $("#main");
   const scroll = main.querySelector(".feedback-page") ? main.scrollTop : 0;
   main.innerHTML = `<div class="page narrow feedback-page">
@@ -940,7 +950,7 @@ function renderFeedback() {
     ${asks.length ? `<section class="fb-asks"><h2>Sessions asked</h2>
       <div class="panel"><div class="table-scroll"><table class="plain"><tr><th>Session</th><th>Waited on</th><th>Failed commands</th><th>Asked</th><th>Sent</th></tr>
       ${asks.map((a) => { const sent = S.feedback.filter((f) => f.session?.session_id === a.session_id);
-        return `<tr><td>${esc(a.agent)} on ${esc(a.machine)}<div class="muted small mono">${esc(a.session_id)}</div></td>
+        return `<tr><td>${sessionLink(a, `${esc(a.agent)} on ${esc(a.machine)}`)}<div class="muted small mono">${esc(a.session_id)}</div></td>
           <td>${a.about.map((id) => refChip(id)).join(" ")}</td>
           <td>${a.bumps.length ? `<details class="fb-bumps"><summary>${a.bumps.length} failed</summary>${a.bumps.map((b) => `<div class="fb-bump"><code>${esc(b.command)}</code><div class="muted small">${esc(b.error)}</div></div>`).join("")}</details>` : `<span class="muted">—</span>`}</td>
           <td class="nowrap"><span title="${esc(fullTime(a.asked_at))}">${ago(a.asked_at)}</span>${a.status === "failed" ? ` <span class="badge failed">Failed</span>` : a.status === "started" ? ` <span class="badge pending">Asking…</span>` : ""}</td>
@@ -955,6 +965,159 @@ function renderFeedback() {
     if (f && !shown.includes(f)) { S.feedbackStatus = f.status; return renderFeedback(); }
     document.getElementById(target)?.scrollIntoView({ block: "start" });
   }
+}
+
+// ------------------------------------------------------------------ sessions
+
+// An agent session: what it left here (decisions it asked, goals whose proof it owns, waits, feedback), what it's
+// doing now, and everything that happened to any of it.
+const sessionPath = (sid) => `/s/${encodeURIComponent(sid)}`;
+const sessionLink = (r, text) => r?.session_id ? `<a href="${sessionPath(r.session_id)}" data-nav title="Everything this session asked, and what it's doing now">${text || `${esc(r.agent || "agent")} session`}</a>` : "";
+const homeDir = (p) => p.replace(/^\/(Users|home)\/[^/]+/, "~");
+const SESSION_STATE = {
+  working: { label: "Working", cls: "active", ic: "play" },
+  to_wake: { label: "To be resumed", cls: "pending", ic: "clock" },
+  failed: { label: "Resume failed", cls: "failed", ic: "ban" },
+  asks_you: { label: "Waiting on you", cls: "pending", ic: "help" },
+  waiting: { label: "Waiting", cls: "", ic: "clock" },
+  open: { label: "Working toward a goal", cls: "active", ic: "target" },
+  idle: { label: "Idle", cls: "", ic: "check-circle" },
+};
+// Waits have no page of their own: their chip doesn't link anywhere.
+const subjectChip = (id, title) => id.startsWith("W-") ? `<span class="chip ref" title="${esc(title || "")}">${esc(id)}</span>` : refChip(id, title);
+const sessionBadge = (state) => `<span class="badge session-state ${SESSION_STATE[state].cls}">${SESSION_STATE[state].label}</span>`;
+
+async function loadSession(sid) {
+  const s = await api("GET", `/api/sessions/${encodeURIComponent(sid)}`);
+  let resumer;
+  if (s.session.machine) try { resumer = await api("GET", `/api/resumer?machine=${encodeURIComponent(s.session.machine)}`); } catch {}
+  if (decodeURIComponent(location.pathname.slice(3)) !== sid) return;  // you've moved on
+  S.session = s;
+  S.sessionResumer = resumer;
+  renderSession();
+}
+
+// What one thing the session left here means for it now, in a sentence.
+function sessionNowText(x, agent) {
+  const st = x.resume_state || {};
+  switch (x.activity) {
+    case "working": return `The ${agent} session is working on it, resumed <span title="${esc(fullTime(st.since))}">${ago(st.since)}</span>.`;
+    case "to_wake": return st.status === "waiting" ? waitingText(st, agent).text : `To be resumed with the news (${esc(st.trigger || "")}).`;
+    case "failed": return st.status === "capped" ? "The proof failed too many times in a row to resume it again." : `Resuming it failed <span title="${esc(fullTime(st.since))}">${ago(st.since)}</span>${st.detail?.error ? `: ${esc(st.detail.error)}` : ""}.`;
+    case "asks_you":
+      if (x.kind === "decision") return `Open, for you to decide${x.due_at ? `, due in ${esc(until(x.due_at))}` : ""}.`;
+      return x.proof.agreed ? "Its result waits for your verdict." : "Its proof waits for you to agree to it.";
+    case "waiting": return `Resumes once ${subjectLinks(x.subjects.filter((y) => !x.settled.includes(y)))} ${x.subjects.length - x.settled.length > 1 ? "are" : "is"} settled too (${x.settled.length} of ${x.subjects.length}).`;
+    case "open": return "The agent works toward it.";
+  }
+  return "";
+}
+
+// A wait's or feedback's event: they have no decision or goal of their own.
+function sessionEventText(e) {
+  const x = e.data;
+  const quote = (t) => (t ? `<div class="sub">“${esc(t)}”</div>` : "");
+  switch (e.type) {
+    case "wait.created": return `made <strong>${esc(x.wait)}</strong>: resume the session once ${subjectLinks(x.on)} ${x.on.length > 1 ? "are" : "is"} settled`;
+    case "wait.done": return `noted that everything <strong>${esc(x.wait)}</strong> waits for is settled, the last by ${subjectLinks([x.by])}`;
+    case "wait.cancelled": return `called off <strong>${esc(x.wait)}</strong>${quote(x.note)}`;
+    case "feedback.sent": return `sent feedback <a href="/feedback#${esc(x.feedback.id)}" data-nav>${esc(x.feedback.id)}</a>: ${esc(x.feedback.title)}`;
+    case "feedback.asked": return "asked the session for feedback on Decisions";
+    case "feedback.ask_finished": return "finished asking the session for feedback";
+    case "feedback.ask_failed": return `couldn't ask the session for feedback${quote(x.error)}`;
+  }
+  return x.wait ? `<strong>${esc(x.wait)}</strong>: ${goalEventText(e)}` : esc(e.type);
+}
+
+function sessionEventHtml(e, s) {
+  let text, ic, tone, about = e.decision_id || e.goal_id;
+  if (e.decision_id) {
+    const d = s.decisions.find((y) => y.id === e.decision_id);
+    text = eventText(e, d && { options: Object.entries(d.options).map(([id, label]) => ({ id, label })) });
+    ic = EVENT_ICONS[e.type] || "sparkle"; tone = EVENT_TONE[e.type] || "";
+  } else if (e.goal_id) {
+    text = goalEventText(e); ic = goalEventIcon(e); tone = goalEventTone(e);
+  } else {
+    text = sessionEventText(e);
+    ic = { "wait.created": "clock", "wait.done": "check", "wait.cancelled": "ban", "feedback.sent": "message" }[e.type] || EVENT_ICONS[e.type] || "sparkle";
+    tone = e.type === "resume.failed" || e.type === "feedback.ask_failed" ? "bad" : "";
+  }
+  const title = about && (s.decisions.find((y) => y.id === about) || s.goals.find((y) => y.id === about))?.title;
+  return `<li><span class="ic ${tone}">${icon(ic, 14)}</span>
+    <div class="ev">${about ? `${refChip(about, title)} ` : ""}<span class="who">${esc(e.actor)}</span> <span class="what">${text}</span><span class="when" title="${esc(fullTime(e.ts))}">${ago(e.ts)}</span>
+      <details><summary>Technical details</summary><div class="tech">#${e.seq} · ${esc(e.type)} · hash ${esc(e.hash.slice(0, 16))}…</div><pre>${esc(JSON.stringify(e.data, null, 2))}</pre></details></div></li>`;
+}
+
+function renderSession() {
+  const s = S.session, r = s.session, agent = esc(r.agent || "agent");
+  const st = SESSION_STATE[s.state];
+  const lead = s.now[0];
+  const headline = lead ? `${subjectChip(lead.id, lead.title)} ${sessionNowText(lead, agent)}` : s.decisions.length + s.goals.length + s.waits.length
+    ? "Everything it asked is settled, and it has heard about it." : "It has only sent feedback.";
+  const rs = S.sessionResumer;
+  const row = (x) => `<tr><td class="nowrap">${subjectChip(x.id, x.title)}</td><td>${esc(x.title || `Resume once ${x.subjects.join(", ")} are settled`)}</td>
+    <td class="nowrap">${x.activity ? sessionBadge(x.activity) : `<span class="badge status ${esc(x.status)}">${esc(x.status)}</span>`}</td>
+    <td class="muted">${x.activity ? sessionNowText(x, agent) : x.outcome?.length ? esc(x.outcome.join(", ")) : ""}</td></tr>`;
+  const settled = [...s.decisions.map((x) => ({ ...x, kind: "decision" })), ...s.goals.map((x) => ({ ...x, kind: "goal" })),
+                   ...s.waits.map((x) => ({ ...x, kind: "wait" }))]
+    .filter((x) => !x.activity).sort((a, b) => (b.updated_at || b.closed_at || "").localeCompare(a.updated_at || a.closed_at || ""));
+  const main = $("#main");
+  const scroll = main.querySelector(".session-page") ? main.scrollTop : 0;
+  main.innerHTML = `<div class="page narrow session-page">
+    <nav class="crumbs" aria-label="Breadcrumb"><a href="/sessions" data-nav class="muted">Sessions</a>${icon("chevron", 14)}<span class="mono">${esc(s.session_id.slice(0, 8))}</span></nav>
+    <div class="d-top"><h1 class="d-title">${agent} session${r.machine ? ` on ${esc(r.machine)}` : ""}</h1>${sessionBadge(s.state)}</div>
+    <div class="status-row">
+      <span class="item"><code title="Session id">${esc(s.session_id)}</code></span>
+      ${r.cwd ? `<span class="item muted">${icon("terminal", 14)}<code>${esc(homeDir(r.cwd))}</code></span>` : ""}
+      ${multiSpace() ? s.spaces.map((x) => `<span class="item">${spaceDot(x)}${esc(x)}</span>`).join("") : ""}
+      <span class="item muted" title="${esc(fullTime(s.first_at))}">first seen ${ago(s.first_at)}</span>
+      <span class="item muted" title="${esc(fullTime(s.last_at))}">last activity ${ago(s.last_at)}</span>
+    </div>
+    <div class="callout ${s.state === "failed" ? "bad" : s.state === "idle" ? "ok" : ["to_wake", "asks_you"].includes(s.state) ? "warn" : ""}">${icon(st.ic, 18)}
+      <div class="callout-main"><div><strong class="c-title">${st.label}</strong> <span class="muted">· ${headline}</span></div>
+        <div class="small">${rs ? `Resumer on ${esc(r.machine)}: ${resumerState(rs, "")}` : ""}${r.permissions ? ` · resumed with <code>${esc(r.permissions)}</code>` : ""}</div></div>
+      <div class="callout-actions"><button class="btn small" data-action="copy-session-resume">${icon("terminal", 14)}${r.resume_command ? "Copy resume command" : "Copy session ID"}</button></div></div>
+    <div class="session-stats">
+      <div><span>Decisions</span><strong>${s.decisions.length}</strong></div>
+      <div><span>Goals</span><strong>${s.goals.length}</strong></div>
+      <div><span>Waits</span><strong>${s.waits.length}</strong></div>
+      <div><span>Times resumed</span><strong>${s.resumes}</strong></div>
+    </div>
+    <section class="block"><div class="block-head"><h2>Now</h2><span class="count">${s.now.length ? `${s.now.length} going on` : "nothing going on"}</span></div>
+      ${s.now.length ? `<div class="panel"><div class="table-scroll"><table class="plain session-now">${s.now.map(row).join("")}</table></div></div>`
+        : `<p class="section-note">Nothing it asked is open, and it isn't being resumed.</p>`}</section>
+    ${settled.length ? `<section class="block"><details class="session-settled"><summary class="block-head"><h2>Settled</h2><span class="count">${settled.length}</span></summary>
+      <div class="panel"><div class="table-scroll"><table class="plain">${settled.map(row).join("")}</table></div></div></details></section>` : ""}
+    ${s.feedback.length || s.feedback_ask ? `<section class="block"><div class="block-head"><h2>Feedback</h2></div>
+      ${s.feedback.map((f) => `<div><a href="/feedback#${esc(f.id)}" data-nav class="chip ref">${esc(f.id)}</a> ${esc(f.title)} <span class="badge">${esc(f.status)}</span></div>`).join("")}
+      ${s.feedback_ask ? `<p class="section-note">Asked for feedback <span title="${esc(fullTime(s.feedback_ask.asked_at))}">${ago(s.feedback_ask.asked_at)}</span> (${esc(s.feedback_ask.status)}).</p>` : ""}</section>` : ""}
+    <section class="block"><div class="block-head"><h2>History</h2><span class="count" title="Every event about what this session asked, newest first">${s.events} event${s.events === 1 ? "" : "s"}${s.history.length < s.events ? `, the latest ${s.history.length} shown` : ""}</span></div>
+      <ul class="timeline">${s.history.map((e) => sessionEventHtml(e, s)).join("")}</ul></section>
+  </div>`;
+  main.scrollTop = scroll;
+  $("#mb-title").textContent = `${r.agent || "Agent"} session`;
+}
+
+async function renderSessions() {
+  const list = (await api("GET", "/api/sessions")).sessions.filter((x) => !S.space || x.spaces.includes(S.space));
+  if (location.pathname !== "/sessions") return;
+  S.sessions = list;
+  const main = $("#main");
+  main.innerHTML = `<div class="page narrow sessions-page">
+    <div class="map-head"><div><h1 class="d-title">Sessions</h1>
+      <p>The agent sessions that asked you something here, the ones with something going on first. Open one for what it's doing now and everything that happened to what it asked.</p></div></div>
+    ${list.length ? `<div class="panel"><div class="table-scroll"><table class="plain sessions-table">
+      <tr><th>Session</th><th>State</th><th>Now</th><th>Resumed</th><th>Last activity</th></tr>
+      ${list.map((x) => `<tr data-href="${sessionPath(x.session_id)}">
+        <td><a href="${sessionPath(x.session_id)}" data-nav>${esc(x.session.agent || "agent")} on ${esc(x.session.machine || "?")}</a>
+          <div class="muted small mono">${esc(x.session_id.slice(0, 8))}${x.session.cwd ? ` · ${esc(homeDir(x.session.cwd))}` : ""}</div></td>
+        <td class="nowrap">${sessionBadge(x.state)}</td>
+        <td>${x.now.map((y) => subjectChip(y.id, y.title)).join(" ") || `<span class="muted">—</span>`}</td>
+        <td class="muted">${x.resumes}×</td>
+        <td class="nowrap muted" title="${esc(fullTime(x.last_at))}">${ago(x.last_at)}</td></tr>`).join("")}
+    </table></div></div>` : `<div class="empty-state"><span class="es-ic">${icon("terminal", 24)}</span><h2>No agent sessions yet</h2>
+      <p>A session shows up here once it asks a decision, proposes a proof, waits with <code>decide after</code> or sends feedback.</p></div>`}
+  </div>`;
 }
 
 // Event types a global webhook can subscribe to, grouped and described.
@@ -1644,7 +1807,7 @@ function resumeHtml(d) {
   }
   const online = resumerState(rs, "");
   return `<div class="callout resume ${cls}">${icon(ic, 18)}
-    <div class="callout-main"><div><strong class="c-title">${title}</strong> <span class="muted">· ${text}</span></div>
+    <div class="callout-main"><div><strong class="c-title">${title}</strong> <span class="muted">· ${text}</span> · ${sessionLink(r, "Session history")}</div>
       <details><summary>Session details</summary><dl class="kv">
         <dt>Agent</dt><dd>${agent}</dd>
         <dt>Session</dt><dd><code>${esc(r.session_id)}</code></dd>
@@ -1916,9 +2079,8 @@ const EVENT_ICONS = {
 };
 const EVENT_TONE = { "decision.resolved": "resolved", "decision.expired": "bad", "resume.failed": "bad" };
 
-function eventText(e) {
-  const d = S.d;
-  const label = (id) => d.options.find((o) => o.id === id)?.label || id;
+function eventText(e, d = S.d) {
+  const label = (id) => d?.options.find((o) => o.id === id)?.label || id;
   const x = e.data;
   const quote = (t) => `<div class="sub">“${esc(t)}”</div>`;
   switch (e.type) {
@@ -2269,6 +2431,10 @@ function issueChangeText([was, now] = [[], []]) {
           unlinked.length ? `unlinked the issue <strong>${esc(unlinked.join(", "))}</strong>` : ""].filter(Boolean).join(" and ");
 }
 
+const GOAL_EVENT_ICONS = { "goal.created": "sparkle", "goal.updated": "pencil", "goal.achieved": "check", "goal.abandoned": "ban", "goal.reactivated": "rotate", "goal.commented": "message", "goal.told": "send", "proof.requested": "play", "proof.started": "play", "proof.passed": "check", "proof.failed": "ban" };
+const goalEventIcon = (e) => GOAL_EVENT_ICONS[e.type] || EVENT_ICONS[e.type] || (e.type.startsWith("proof.") ? "shield" : "sparkle");
+const goalEventTone = (e) => ["goal.achieved", "proof.passed"].includes(e.type) ? "resolved" : ["goal.abandoned", "proof.failed", "resume.failed"].includes(e.type) ? "bad" : "";
+
 function goalEventText(e) {
   const x = e.data;
   const quote = (t) => (t ? `<div class="sub">“${esc(t)}”</div>` : "");
@@ -2346,7 +2512,7 @@ function proofResumeHtml(p) {
     case "held": { const h = heldParts(st.wait, agent); text = `<strong>${h.title}.</strong> ${h.text}`; actions = h.actions || ""; break; }
     case "capped": text = `<strong>The ${agent} session wasn't told:</strong> the proof has failed ${st.failures} times in a row, and the agent is woken for at most ${st.max_failures}. Look into it, or tell the agent yourself; a new proof or a pass starts the count over.`; actions = copyBtn; break;
   }
-  return `${text}${actions ? ` ${actions}` : ""}`;
+  return `${text} ${sessionLink(r, "Session history")}${actions ? ` ${actions}` : ""}`;
 }
 
 // What a proof that waits to be agreed on changed, as diffs against the version last agreed on (or else the one
@@ -2584,7 +2750,7 @@ function renderGoal() {
     <section class="block"><div class="block-head"><h2>Activity</h2><span class="count">${S.goalEvents.length} event${S.goalEvents.length === 1 ? "" : "s"} · tamper-evident</span></div>
       ${composerHtml("goal", g.proof?.resume ? "" : `<p class="section-note">No agent session owns this goal yet (it gets one by proposing a proof), so only an agent waiting on it live hears what you send.</p>`)}
       <ul class="timeline">${[...S.goalEvents].reverse().map((e) => `<li>
-        <span class="ic ${["goal.achieved", "proof.passed"].includes(e.type) ? "resolved" : ["goal.abandoned", "proof.failed"].includes(e.type) ? "bad" : ""}">${icon({ "goal.created": "sparkle", "goal.updated": "pencil", "goal.achieved": "check", "goal.abandoned": "ban", "goal.reactivated": "rotate", "goal.commented": "message", "goal.told": "send", "proof.requested": "play", "proof.started": "play", "proof.passed": "check", "proof.failed": "ban" }[e.type] || (e.type.startsWith("proof.") ? "shield" : "sparkle"), 14)}</span>
+        <span class="ic ${goalEventTone(e)}">${icon(goalEventIcon(e), 14)}</span>
         <div class="ev"><span class="who">${esc(e.actor)}</span> <span class="what">${goalEventText(e)}</span><span class="when" title="${esc(fullTime(e.ts))}">${ago(e.ts)}</span>
           <details><summary>Technical details</summary><div class="tech">#${e.seq} · ${esc(e.type)} · hash ${esc(e.hash.slice(0, 16))}…</div><pre>${esc(JSON.stringify(e.data, null, 2))}</pre></details></div></li>`).join("")}</ul></section>
   </div>`;
@@ -3008,6 +3174,10 @@ document.addEventListener("click", async (e) => {
       return;
     }
     case "mark-resumed": return markResumed();
+    case "copy-session-resume": {
+      const r = S.session.session;
+      return r.resume_command ? copy(r.resume_command, "resume command") : copy(r.session_id, "session ID");
+    }
     case "wait-mark-resumed": {
       const goal = !d && S.goal;
       const run = () => api("POST", `/api/waits/${id}/resume-events`, { status: "manual", trigger_seq: Number(a.dataset.seq) || undefined });
@@ -3356,6 +3526,8 @@ document.addEventListener("keydown", (e) => {
   $("#settings-btn").innerHTML = icon("settings", 16);
   $("#map-btn").innerHTML = icon("map", 16);
   $("#feedback-btn").innerHTML = icon("message", 16);
+  $("#sessions-btn").innerHTML = icon("terminal", 16);
+  $("#mb-sessions").innerHTML = icon("terminal", 18);
   $("#mb-feedback").innerHTML = icon("message", 18);
   $("#mb-map").innerHTML = icon("map", 18);
   $("#logo-mark").innerHTML = icon("check", 14);

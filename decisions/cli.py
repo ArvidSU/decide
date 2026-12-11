@@ -1349,6 +1349,61 @@ def _feedback_line(f: dict) -> str:
     return f"{f['id']:<6} {f['kind']:<12} {f['status']:<10} {f['title']}  ({f['actor']}, {_until(f['created_at'])})"
 
 
+def _session_activity(x: dict) -> str:
+    """What one thing a session left here means for it now (`now` entry of `GET /api/sessions/{id}`)."""
+    st = x.get("resume_state") or {}
+    return {"working": f"the session is working on it (resumed {_until(st.get('since') or '')})",
+            "to_wake": "to be resumed with the news" + (f": waits, {st['detail']['reason']}"
+                                                         if st.get("status") == "waiting" and (st.get("detail") or {}).get("reason") else ""),
+            "failed": "resuming the session failed" + (f": {st['detail']['error']}" if (st.get("detail") or {}).get("error") else ""),
+            "asks_you": "waits for the user" + (f", due {_until(x['due_at'])}" if x.get("due_at") else ""),
+            "waiting": f"resumes once {', '.join(y for y in x.get('subjects', []) if y not in x.get('settled', []))} "
+                       "are settled",
+            "open": "the agent works toward it"}.get(x["activity"], x["activity"])
+
+
+def _session_head(s: dict) -> str:
+    r = s["session"]
+    return (f"{r.get('agent', 'agent')} session {s['session_id']} on {r.get('machine', '?')}  [{s['state']}]  "
+            f"last activity {_until(s['last_at']) if s['last_at'] else 'never'}")
+
+
+def cmd_session(args):
+    """What an agent session (this one, by default) is doing now, and what happened to what it asked."""
+    sid = args.id or (agents.detect_session() or (None, None))[1]
+    if not sid:
+        sys.exit("error: no agent session here to show. Name one: decide session <session id>, or list them with "
+                 "decide sessions")
+    s = Client().call("GET", f"/api/sessions/{urllib.parse.quote(sid, safe='')}?history={args.history}")
+    if args.json:
+        return _print(s)
+    print(_session_head(s))
+    print(f"  {s['url']}")
+    if s["session"].get("cwd"):
+        print(f"  in {s['session']['cwd']}")
+    print(f"  {len(s['decisions'])} decisions, {len(s['goals'])} goals, {len(s['waits'])} waits; "
+          f"resumed {s['resumes']} times")
+    print("\nNow:" if s["now"] else "\nNothing going on: everything it asked is settled, and it has heard.")
+    for x in s["now"]:
+        print(f"  {x['id']:>6}  {x.get('title') or ', '.join(x.get('subjects', []))}  -- {_session_activity(x)}")
+    if s.get("history"):
+        print("\nHistory, newest first:")
+        for e in s["history"]:
+            print(f"  {_until(e['ts']):>10}  {e['decision_id'] or e['goal_id'] or e['data'].get('wait') or '':>6}  "
+                  f"{e['type']:<22} {e['actor']}")
+
+
+def cmd_sessions(args):
+    res = Client().call("GET", f"/api/sessions?limit={args.limit}")
+    if args.json:
+        return _print(res["sessions"])
+    for s in res["sessions"]:
+        now = " ".join(x["id"] for x in s["now"])
+        print(_session_head(s) + (f"  now: {now}" if now else ""))
+    if not res["sessions"]:
+        print("no agent sessions yet")
+
+
 def cmd_feedback_list(args):
     q = urllib.parse.urlencode({"status": args.status} | ({"space": args.space} if args.space else {}))
     res = Client().call("GET", f"/api/feedback?{q}")
@@ -2996,6 +3051,17 @@ def _main(argv):
     s.add_argument("--json", help='instead of the flags: a file, or - for stdin, with [{"id": ..., "attributes": {...}}] '
                                   "(the default without flags)")
     s.set_defaults(fn=cmd_fill)
+
+    s = sub.add_parser("session", help="what an agent session is doing now, and what happened to everything it "
+                                       "asked: its decisions, goals, waits and resumes")
+    s.add_argument("id", nargs="?", help="session id (default: the session this runs in)")
+    s.add_argument("--history", type=int, default=20, metavar="N", help="show its latest N events (default 20)")
+    s.add_argument("--json", action="store_true")
+    s.set_defaults(fn=cmd_session)
+    s = sub.add_parser("sessions", help="the agent sessions that asked something here, busy ones first")
+    s.add_argument("--limit", type=int, default=50)
+    s.add_argument("--json", action="store_true")
+    s.set_defaults(fn=cmd_sessions)
 
     s = sub.add_parser("feedback", help="feedback on Decisions itself: bugs, improvements and feature requests")
     fsub = s.add_subparsers(dest="feedback_cmd", required=True)

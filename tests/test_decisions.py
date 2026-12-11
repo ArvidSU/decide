@@ -1278,6 +1278,79 @@ class DecisionsTest(unittest.TestCase):
         self.call("POST", f"/api/decisions/{did}/reopen", {})
         self.assertEqual(settled(), {"status": "armed"})
 
+    # ---------------------------------------------------------------- sessions
+
+    def test_a_session_summary_shows_what_it_is_doing_now_and_its_history(self):
+        resume = {"session_id": "sess-s", "agent": "claude-code", "machine": "mb", "cwd": self.tmp}
+        other = {"session_id": "sess-o", "agent": "codex", "machine": "mb", "cwd": "/"}
+        d1, d2 = self.create(resume=resume)["id"], self.create(resume=resume, title="Which hat?")["id"]
+        self.create(resume=other)
+        self.create()  # no session
+        gid = self.goal("Ship it")["id"]
+        self.call("PUT", f"/api/goals/{gid}/proof", {"success": "x", "command": "true", "machine": "mb",
+                                                     "resume": resume}, expect=200)
+        self.call("GET", "/api/sessions/nope", expect=404)
+
+        s = self.call("GET", "/api/sessions/sess-s")
+        self.assertEqual((s["session"]["agent"], s["session"]["cwd"], s["spaces"], s["state"]),
+                         ("claude-code", self.tmp, ["default"], "asks_you"))
+        self.assertIn("claude --resume sess-s", s["session"]["resume_command"])
+        self.assertTrue(s["url"].endswith("/s/sess-s"))
+        self.assertEqual([(x["id"], x["activity"]) for x in s["now"]],
+                         [(d1, "asks_you"), (d2, "asks_you"), (gid, "asks_you")])  # a proof to agree to
+        self.assertEqual([d["id"] for d in s["decisions"]], [d1, d2])
+
+        # Deciding wakes it: it's to be woken, then working, then it heard and the decision is no longer news.
+        self.call("POST", f"/api/decisions/{d1}/resolve", {"selected": ["1"]}, actor="me")
+        s = self.call("GET", "/api/sessions/sess-s")
+        self.assertEqual((s["state"], s["now"][0]["id"], s["now"][0]["activity"]), ("to_wake", d1, "to_wake"))
+        seq = s["now"][0]["resume_state"]["trigger_seq"]
+        self.call("POST", f"/api/decisions/{d1}/resume-events", {"status": "started", "trigger_seq": seq},
+                  actor="resumer", expect=201)
+        self.assertEqual(self.call("GET", "/api/sessions/sess-s")["state"], "working")
+        self.call("POST", f"/api/decisions/{d1}/resume-events", {"status": "finished", "trigger_seq": seq},
+                  actor="resumer", expect=201)
+        s = self.call("GET", "/api/sessions/sess-s")
+        self.assertEqual(([x["id"] for x in s["now"]], s["resumes"]), ([d2, gid], 1))
+        self.assertEqual(s["decisions"][0]["outcome"], ["Wool coat"])
+
+        # A wait and feedback are part of it, and their events are in its history; the other session's aren't.
+        w = self.call("POST", "/api/waits", {"on": [d2], "resume": resume}, expect=201)["id"]
+        self.call("POST", "/api/feedback", {"kind": "bug", "title": "x", "session": resume}, expect=201)
+        s = self.call("GET", "/api/sessions/sess-s")
+        self.assertIn((w, "waiting"), [(x["id"], x["activity"]) for x in s["now"]])
+        self.assertEqual([f["id"] for f in s["feedback"]], ["F-1"])
+        types = [e["type"] for e in s["history"]]
+        self.assertEqual(types[:2], ["feedback.sent", "wait.created"])
+        self.assertIn("resume.finished", types)
+        self.assertIn("proof.proposed", types)
+        self.assertEqual({e["decision_id"] for e in s["history"]} - {None}, {d1, d2})
+        self.assertEqual(len(self.call("GET", "/api/sessions/sess-s?history=2")["history"]), 2)
+
+        # The list: every session that left something here, the busy ones first, without their lists.
+        listed = self.call("GET", "/api/sessions")["sessions"]
+        self.assertEqual([(x["session_id"], x["state"]) for x in listed],
+                         [("sess-s", "asks_you"), ("sess-o", "asks_you")])
+        self.assertNotIn("decisions", listed[0])
+        self.call("POST", f"/api/decisions/{d2}/cancel", {"note": "n/a"}, actor="me")
+        self.call("POST", f"/api/waits/{w}/resume-events", {"status": "manual"}, actor="me", expect=201)
+        self.call("PATCH", f"/api/goals/{gid}", {"status": "abandoned"}, actor="me", expect=200)
+        s = self.call("GET", "/api/sessions/sess-s")
+        self.assertEqual((s["state"], s["now"]), ("idle", []))
+        self.assertEqual([x["session_id"] for x in self.call("GET", "/api/sessions")["sessions"]], ["sess-o", "sess-s"])
+
+        # `decide session` shows the session it runs in, or the one named; `decide sessions` lists them.
+        env = os.environ | {"DECISIONS_URL": self.base, "PYTHONPATH": ROOT, "CLAUDE_CODE_SESSION_ID": "sess-s"}
+        env.pop("CODEX_THREAD_ID", None)
+        run = lambda *a: subprocess.run([sys.executable, "-m", "decisions", *a], env=env, capture_output=True,
+                                        text=True, timeout=30)
+        out = run("session").stdout
+        self.assertIn("claude-code session sess-s on mb  [idle]", out)
+        self.assertIn("feedback.sent", out)
+        self.assertIn("[asks_you]", run("session", "sess-o").stdout)
+        self.assertEqual([x["session_id"] for x in json.loads(run("sessions", "--json").stdout)], ["sess-o", "sess-s"])
+        self.assertNotEqual(run("session", "nope").returncode, 0)
+
     # ---------------------------------------------------------------- waits
 
     def test_a_wait_holds_each_outcome_and_wakes_the_session_once(self):

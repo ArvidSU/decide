@@ -452,6 +452,11 @@ FEEDBACK_ASK_EVENTS = {"started": "feedback.asked", "finished": "feedback.ask_fi
 # A session is asked for feedback once everything it waited on has been quiet this long (seconds): it may still
 # be acting on the last thing it heard. And only if that was within FEEDBACK_WINDOW, so a machine that opts in
 # doesn't ask every session there ever was.
+# What something a session left here means for it now, most pressing first: its session is `working` on it
+# (resumed, not reported back), `to_wake` with news, or waking it `failed`; it `asks_you` (an open decision, a proof
+# to agree to or judge); a wait is `waiting`; or it's `open` (a goal the agent works toward). A session's `state` is
+# the first of these anything of it has, or `idle`.
+SESSION_ACTIVITY = ("working", "to_wake", "failed", "asks_you", "waiting", "open")
 FEEDBACK_QUIET = 600
 FEEDBACK_WINDOW = 86400
 MAX_PROOF_SCRIPT = 256 * 1024
@@ -3063,6 +3068,135 @@ class Store:
             row = self.conn.execute("SELECT * FROM feedback_asks WHERE session_id=?", (sid,)).fetchone()
             self._event(None, FEEDBACK_ASK_EVENTS[status], actor, detail, row["space"])
             return self._ask_dict(row)
+
+    # ------------------------------------------------------------------ sessions
+
+    def _session_rows(self, sid: str | None, scope: Scope) -> dict[str, dict[str, list]]:
+        """Everything an agent session left here, by session id (or only `sid`'s): the decisions it asked
+        (`resume`), the goals whose proof it owns, its waits, the feedback it sent, and its asking for feedback."""
+        cond, args = scope.where("space")
+        out: dict[str, dict[str, list]] = {}
+        for part, sql, key in (
+                ("decisions", "SELECT * FROM decisions WHERE resume IS NOT NULL", "$.session_id"),
+                ("goals", "SELECT * FROM goals WHERE proof IS NOT NULL", "$.resume.session_id"),
+                ("waits", "SELECT * FROM waits WHERE 1=1", "$.session_id"),
+                ("feedback", "SELECT * FROM feedback WHERE session IS NOT NULL", "$.session_id")):
+            col = {"decisions": "resume", "goals": "proof", "waits": "resume", "feedback": "session"}[part]
+            match = f" AND json_extract({col}, '{key}')=?" if sid else f" AND json_extract({col}, '{key}') IS NOT NULL"
+            for row in self.conn.execute(sql + match + cond + " ORDER BY created_at", ((sid,) if sid else ()) + tuple(args)):
+                s = json.loads(row[col])
+                out.setdefault((s.get("resume") or {} if part == "goals" else s).get("session_id"), {}).setdefault(
+                    part, []).append(row)
+        for row in self.conn.execute("SELECT * FROM feedback_asks WHERE 1=1" + (" AND session_id=?" if sid else "")
+                                     + cond, ((sid,) if sid else ()) + tuple(args)):
+            out.setdefault(row["session_id"], {}).setdefault("asks", []).append(row)
+        return out
+
+    def _session_identity(self, sid: str, rows: dict[str, list]) -> dict:
+        """Who the session is, as the latest thing it left here says: agent, machine, cwd, permissions."""
+        seen = [(r["created_at"], json.loads(r["resume"])) for r in rows.get("decisions", [])]
+        seen += [(r["updated_at"], json.loads(r["proof"])["resume"]) for r in rows.get("goals", [])]
+        seen += [(r["created_at"], json.loads(r["resume"])) for r in rows.get("waits", [])]
+        seen += [(r["created_at"], json.loads(r["session"])) for r in rows.get("feedback", [])]
+        seen += [(r["asked_at"], {"session_id": sid, "agent": r["agent"], "machine": r["machine"]})
+                 for r in rows.get("asks", [])]
+        resume = max(seen, key=lambda x: x[0])[1]
+        resume = {k: v for k, v in resume.items() if k != "prompt"}
+        return resume | {"resume_command": manual_command(resume)}
+
+    @staticmethod
+    def _activity(kind: str, open_: bool, wake: dict | None, asks_you: str | None) -> str | None:
+        """What a thing a session left here means for it now (SESSION_ACTIVITY), or None once it's all over."""
+        status = (wake or {}).get("status")
+        if status == "started":
+            return "working"
+        if status in WAKE_DUE:
+            return "to_wake"
+        if status in ("failed", "capped"):
+            return "failed"
+        if not open_:
+            return None
+        if asks_you:
+            return "asks_you"
+        return "waiting" if kind == "wait" else "open"
+
+    def _session_dict(self, sid: str, rows: dict[str, list], history: int = 0) -> dict:
+        """A session's summary: who it is, what it's doing now (`state`, `now`), everything it left here, and with
+        `history`, the latest that many events about any of it, newest first."""
+        decisions, goals, waits = [], [], []
+        for row in rows.get("decisions", []):
+            wake = self._resume_state(row["id"], row)
+            open_ = row["status"] == "open"
+            decisions.append({"id": row["id"], "space": row["space"], "title": row["title"], "status": row["status"],
+                              "due_at": row["due_at"], "created_at": row["created_at"],
+                              "updated_at": row["updated_at"], "outcome": self._outcome(row),
+                              "options": self._option_labels(row["id"]), "resume_state": wake,
+                              "activity": self._activity("decision", open_, wake, "decide" if open_ else None)})
+        for row in rows.get("goals", []):
+            p = self._proof_view(row["id"], row)
+            active = row["status"] == "active"
+            ask = active and ("agree" if not p["agreed"] else "verdict" if p["awaiting_verdict"] else None)
+            goals.append({"id": row["id"], "space": row["space"], "title": row["title"], "status": row["status"],
+                          "created_at": row["created_at"], "updated_at": row["updated_at"],
+                          "proof": {"agreed": p["agreed"], "awaiting_verdict": p["awaiting_verdict"],
+                                    "busy": p["busy"], "run": p["run"] and p["run"]["status"]},
+                          "resume_state": p["resume_state"],
+                          "activity": self._activity("goal", active, p["resume_state"], ask or None)})
+        for row in rows.get("waits", []):
+            wake = self._wait_resume_state(row)
+            waits.append(self._wait_brief(row) | {"space": row["space"], "created_at": row["created_at"],
+                                                  "closed_at": row["closed_at"],
+                                                  "activity": self._activity("wait", row["status"] == "waiting",
+                                                                             wake, None)})
+        now = [dict(x, kind=kind) for kind, xs in (("decision", decisions), ("goal", goals), ("wait", waits))
+               for x in xs if x["activity"]]
+        now.sort(key=lambda x: SESSION_ACTIVITY.index(x["activity"]))
+        identity = self._session_identity(sid, rows)
+        spaces = sorted({r["space"] for part in rows.values() for r in part})
+        dids, gids = [d["id"] for d in decisions], [g["id"] for g in goals]
+        wids = [w["id"] for w in waits]
+        marks = lambda xs: ",".join("?" * len(xs)) or "NULL"
+        # Waits and feedback have no column in `events`: their events name them in their data.
+        where = (f"(decision_id IN ({marks(dids)}) OR goal_id IN ({marks(gids)}) OR (decision_id IS NULL AND "
+                 f"goal_id IS NULL AND (json_extract(data, '$.wait') IN ({marks(wids)}) OR (type='feedback.sent' AND "
+                 "json_extract(data, '$.feedback.session.session_id')=?) OR (type LIKE 'feedback.ask%' AND "
+                 "json_extract(data, '$.session_id')=?))))")
+        args = (*dids, *gids, *wids, sid, sid)
+        first, last, count = self.conn.execute(f"SELECT MIN(ts), MAX(ts), COUNT(*) FROM events WHERE {where}",
+                                               args).fetchone()
+        resumes = self.conn.execute(f"SELECT COUNT(*) FROM events WHERE {where} AND type IN "
+                                    "('resume.started', 'resume.manual')", args).fetchone()[0]
+        out = {"session_id": sid, "session": identity, "spaces": spaces,
+               "state": now[0]["activity"] if now else "idle", "now": now,
+               "first_at": first, "last_at": last, "events": count, "resumes": resumes,
+               "decisions": decisions, "goals": goals, "waits": waits,
+               "feedback": [self._feedback_dict(r) for r in rows.get("feedback", [])],
+               "feedback_ask": self._ask_dict(rows["asks"][-1]) if rows.get("asks") else None,
+               "url": f"{self.cfg.public_url}/s/{urllib.parse.quote(sid, safe='')}"}
+        if history:
+            out["history"] = [self._event_dict(r) for r in self.conn.execute(
+                f"SELECT * FROM events WHERE {where} ORDER BY seq DESC LIMIT ?", (*args, history))]
+        return out
+
+    def session(self, sid: str, scope: Scope = ALL, history: int = 500) -> dict:
+        """One agent session: who it is, what it's doing now, and its history here."""
+        sid = str(sid).strip()
+        with self.lock:
+            rows = self._session_rows(sid, scope).get(sid)
+            if not rows:
+                raise ApiError(404, f"no session {sid} here: it asked no decision, owns no proof, made no wait and "
+                                    "sent no feedback")
+            return self._session_dict(sid, rows, history)
+
+    def sessions(self, scope: Scope = ALL, limit: int = 100) -> list[dict]:
+        """The agent sessions that left something here, most recently active first, each as `session` gives it
+        without its history and lists. Those with something going on now come first."""
+        with self.lock:
+            out = [self._session_dict(sid, rows) for sid, rows in self._session_rows(None, scope).items() if sid]
+        out.sort(key=lambda s: s["last_at"] or "", reverse=True)
+        out.sort(key=lambda s: s["state"] == "idle")
+        return [{k: v for k, v in s.items() if k not in ("decisions", "goals", "waits", "feedback")}
+                for s in out[:limit]]
 
     # ------------------------------------------------------------------ spaces and machine tokens
 

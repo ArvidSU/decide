@@ -273,34 +273,54 @@ root:
                                 filterByTags: true
                                 source: { shell: python3 .dash-bored/scripts/decisions-api.py goals, every: 30000, timeoutMs: 10000 }
                       second:
-                        node:
-                          id: feedback-panel
-                          component: ./components/external/core/group
-                          props:
-                            title: Feedback from agents
-                            description: Bugs, improvements and feature requests agents sent about Decisions itself (decide feedback send, or asked for by an opted-in machine's resumer). Open ones lead. Brief agent hands one to the agent to fix.
-                          children:
-                            axis: vertical
-                            first:
+                        axis: vertical
+                        first:
+                          node:
+                            id: sessions-panel
+                            component: ./components/external/core/group
+                            props:
+                              title: Agent sessions
+                              description: Each agent session that asked something here, busy ones first, with what it's doing now (working, to be resumed, waiting on you). Open one for its page with the history of everything it asked.
+                            children:
                               node:
-                                id: feedback-list
+                                id: session-list
                                 component: ./components/external/core/list
                                 props:
                                   sort: source-order
                                   filterByTags: true
-                                  source: { shell: python3 .dash-bored/scripts/decisions-api.py feedback, every: 30000, timeoutMs: 10000 }
+                                  source: { shell: python3 .dash-bored/scripts/decisions-api.py sessions, every: 30000, timeoutMs: 10000 }
                                   itemActions:
                                     - name: Open in browser
                                       action: { run: "component:open-feedback:run", with: { url: "${item.url}" } }
-                                    - name: Brief agent
-                                      action: { run: agent:prompt, with: { prompt: "${item.prompt}" } }
-                            second:
-                              node:
-                                id: open-feedback
-                                component: ./components/external/core/command
-                                props:
-                                  label: Open selected feedback
-                                  command: 'open "$DASH_ITEM_URL"'
+                        second:
+                          node:
+                            id: feedback-panel
+                            component: ./components/external/core/group
+                            props:
+                              title: Feedback from agents
+                              description: Bugs, improvements and feature requests agents sent about Decisions itself (decide feedback send, or asked for by an opted-in machine's resumer). Open ones lead. Brief agent hands one to the agent to fix.
+                            children:
+                              axis: vertical
+                              first:
+                                node:
+                                  id: feedback-list
+                                  component: ./components/external/core/list
+                                  props:
+                                    sort: source-order
+                                    filterByTags: true
+                                    source: { shell: python3 .dash-bored/scripts/decisions-api.py feedback, every: 30000, timeoutMs: 10000 }
+                                    itemActions:
+                                      - name: Open in browser
+                                        action: { run: "component:open-feedback:run", with: { url: "${item.url}" } }
+                                      - name: Brief agent
+                                        action: { run: agent:prompt, with: { prompt: "${item.prompt}" } }
+                              second:
+                                node:
+                                  id: open-feedback
+                                  component: ./components/external/core/command
+                                  props:
+                                    label: Open selected feedback
+                                    command: 'open "$DASH_ITEM_URL"'
                   second:
                     node:
                       id: delivery-panel

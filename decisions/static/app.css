@@ -951,3 +951,17 @@ table.plain { width: 100%; border-collapse: collapse; font-size: 13px; margin-to
 .fb-bump code { font-size: 12px; }
 .fb-asks { margin-top: 36px; }
 .fb-asks > h2 { font-size: 15px; font-weight: 650; margin-bottom: 10px; }
+
+/* The session page: one agent session, what it's doing now, and its history. */
+.session-stats { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px; margin-top: 16px; }
+.session-stats > div { background: var(--sunken); border-radius: var(--radius); padding: 8px 12px; display: flex; flex-direction: column; gap: 2px; }
+.session-stats span { color: var(--muted); font-size: 12.5px; }
+.session-stats strong { font-size: 20px; font-weight: 650; }
+.badge.session-state.active { background: var(--accent-soft); color: var(--accent); }
+.session-now td, .sessions-table td { vertical-align: top; }
+.session-settled > summary { cursor: pointer; list-style: none; }
+.session-settled > summary::-webkit-details-marker { display: none; }
+.session-settled > summary::before { content: "▸"; color: var(--muted); }
+.session-settled[open] > summary::before { content: "▾"; }
+.timeline .ev .chip.ref { margin-right: 2px; }
+@media (max-width: 640px) { .session-stats { grid-template-columns: repeat(2, minmax(0, 1fr)); } }

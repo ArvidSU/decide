@@ -7,7 +7,7 @@ import re
 import traceback
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, unquote, urlparse
 
 from . import __version__, dist, update
 from .config import Config, is_loopback
@@ -461,6 +461,16 @@ class Handler(BaseHTTPRequestHandler):
     @route("GET", "/api/goals/([^/]+)/listeners")
     def goal_listeners(self, gid):
         return {"listeners": self.store.goal_listeners(gid, self.scope)}
+
+    # ------------------------------------------------------------------ sessions
+
+    @route("GET", "/api/sessions")
+    def list_sessions(self):
+        return {"sessions": self.store.sessions(self.scope, int(self.qs.get("limit", [100])[0]))}
+
+    @route("GET", "/api/sessions/([^/]+)")
+    def get_session(self, sid):
+        return self.store.session(unquote(sid), self.scope, int(self.qs.get("history", [500])[0]))
 
     # ------------------------------------------------------------------ waits
 

@@ -3,7 +3,7 @@
 Usage: python3 .dash-bored/scripts/decisions-api.py <view>
 
 Views: server, resumer, chain, deliveries (status JSON); open, recent,
-delivery-list, goals, feedback (list JSON); activity (chart JSON).
+delivery-list, goals, sessions, feedback (list JSON); activity (chart JSON).
 
 Reads the server from DECISIONS_URL (default http://127.0.0.1:8787) and sends
 DECISIONS_TOKEN as a bearer token when set. Read-only; stdlib only and
@@ -263,6 +263,24 @@ def feedback_list():
     out(items)
 
 
+def sessions_list():
+    names = {"working": "working", "to_wake": "to be resumed", "failed": "resume failed", "asks_you": "waiting on you",
+             "waiting": "waiting", "open": "working toward a goal", "idle": "idle"}
+    states = {"working": "running", "to_wake": "pending", "failed": "error", "asks_you": "pending", "waiting": "pending",
+              "open": "running", "idle": "closed"}
+    items = []
+    for s in get("/sessions")["sessions"]:
+        r = s["session"]
+        bits = [names[s["state"]], "last activity " + ago(s["last_at"]), "resumed %d×" % s["resumes"]]
+        if s["now"]:
+            bits.append("now: " + " ".join(x["id"] for x in s["now"]))
+        items.append({"id": s["session_id"], "title": "%s on %s · %s" % (r.get("agent", "agent"), r.get("machine", "?"),
+                                                                        s["session_id"][:8]),
+                      "detail": " · ".join(bits), "state": states[s["state"]], "tags": [names[s["state"]]],
+                      "url": s["url"]})
+    out(items)
+
+
 def activity():
     days = 14
     today = datetime.now(timezone.utc).date()
@@ -293,7 +311,7 @@ def reason(exc):
 
 VIEWS = {"server": server, "resumer": resumer, "chain": chain, "deliveries": deliveries,
          "open": open_list, "recent": recent_list, "delivery-list": delivery_list, "goals": goals_list,
-         "feedback": feedback_list, "activity": activity}
+         "sessions": sessions_list, "feedback": feedback_list, "activity": activity}
 
 if __name__ == "__main__":
     view = sys.argv[1] if len(sys.argv) > 1 else ""
