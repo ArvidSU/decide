@@ -26,7 +26,7 @@ import urllib.parse
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-from . import agents
+from . import agents, turns
 from .config import STATE_DIR, load_config
 from .markdown import FIELDS
 from .store import (FILL_TRIGGERS, MAX_VISUAL, MAX_VISUALS, PROOF_RESUME_TRIGGERS, SPACE_COLORS, TOLD_EVENTS, VISUAL_TYPES,
@@ -1714,11 +1714,13 @@ class _Runs:
 
 
 def _resume_when_free(client: Client, w: dict, command: str | None, log_dir: str, runs: _Runs):
-    """Wake the session once nothing else runs it, if that's still the thing to tell it: by then it may have been
-    resumed by hand, or have something newer to hear, which its own wake-up tells it along with this. Something
-    else runs it while a run of ours for another wake-up is still going, and while it's open somewhere: in the
-    desktop app, a terminal, or a `claude --resume` of the user's. Resuming it then would start a second copy of
-    it, which the user doesn't see, working in the same directory. Until then its state is `waiting`, and says why."""
+    """Wake the session once nothing else is running a turn in it, if that's still the thing to tell it: by then it
+    may have been resumed by hand, or have something newer to hear, which its own wake-up tells it along with this.
+    Something else runs a turn in it while a run of ours for another wake-up is still going, and while it's in the
+    middle of one where it's open: in the desktop app, a terminal, a `claude --resume` of the user's. Two turns at
+    once would be two agents in one conversation and one directory. Open there but idle, it's resumed here, holding
+    the session's lock (`turns`), so a prompt typed there waits for the run, and is then told what it did. Until
+    then its state is `waiting`, and says why."""
     me, sid, seq = threading.current_thread(), w["resume"]["session_id"], w["state"]["trigger_seq"]
     with runs.mutex:
         if w["path"] in runs.queued:
@@ -1743,6 +1745,7 @@ def _resume_when_free(client: Client, w: dict, command: str | None, log_dir: str
                     wait(f"{run['id']}'s resume of the same session is still running (pid {run['pid']}, since "
                          f"{run['since']})", behind=run)
                 lock.acquire()
+            held = live = None
             try:
                 x = client.call("GET", w["path"])
                 state = _wake_state(x)
@@ -1751,15 +1754,29 @@ def _resume_when_free(client: Client, w: dict, command: str | None, log_dir: str
                 if said is None and state["status"] == "waiting":
                     said = (state.get("detail") or {}).get("reason")  # picked up again: don't say it twice
                 wake = _wakeup(x) | {"dirs": w["dirs"]}
-                if not (live := agents.live_session(sid, os.getpid())):
-                    if runs.start_run():
-                        _resume_one(client, wake, command, log_dir, runs)
-                    return
+                # The lock first, then the look: a prompt typed there from now on waits for us.
+                if not turns.claim(sid, w["id"], now_iso()):
+                    held = turns.holding(sid)
+                else:
+                    live = agents.live_session(sid, os.getpid())
+                    if not live or live["busy"] is False:
+                        if runs.start_run():
+                            _resume_one(client, wake, command, log_dir, runs)
+                        else:
+                            turns.release(sid)
+                        return
+                    turns.release(sid)
             finally:
                 lock.release()
-            # Not delivered into the open session (no agent offers a way in), and not run beside it: the prompt
-            # goes with the reason, for the user to paste there, or it's resumed here once that session is closed.
-            wait(f"the session is open in {live['client']} (pid {live['pid']})", live=live, prompt=wake["prompt"])
+            if held:
+                wait(f"{held['id']}'s resume of the same session is still running (pid {held['pid']}, since "
+                     f"{held['since']})", behind={k: held[k] for k in ("id", "pid", "since")})
+            elif live["busy"]:
+                wait(f"the session is in the middle of a turn in {live['client']} (pid {live['pid']})", live=live)
+            else:
+                # Open somewhere that doesn't say whether it's mid-turn (Codex): not run beside it. The prompt goes
+                # with the reason, for the user to paste there, or it's resumed here once that session is closed.
+                wait(f"the session is open in {live['client']} (pid {live['pid']})", live=live, prompt=wake["prompt"])
             time.sleep(RESUME_WAIT_POLL)
     finally:
         with runs.mutex:
@@ -1767,9 +1784,19 @@ def _resume_when_free(client: Client, w: dict, command: str | None, log_dir: str
             runs.idle.discard(me)
 
 
-def _resume_one(client: Client, w: dict, command: str | None, log_dir: str, runs: _Runs | None = None):
+def _resume_one(client: Client, w: dict, command: str | None, log_dir: str, runs: _Runs):
     """Run the agent's resume command for one wake-up (a decision's outcome, or a goal's proof agreed to or run), logging
-    `resume.started` and then `resume.finished` / `resume.failed` against the event that triggered it."""
+    `resume.started` and then `resume.finished` / `resume.failed` against the event that triggered it. Holds the
+    session's lock, which the caller took, and lets go of it when done, leaving what the run did for the session
+    if it's open somewhere, to hear with the next prompt there."""
+    sid, done = w["resume"]["session_id"], None
+    try:
+        done = _run_resume(client, w, command, log_dir, runs)
+    finally:
+        turns.release(sid, done)
+
+
+def _run_resume(client: Client, w: dict, command: str | None, log_dir: str, runs: _Runs) -> dict | None:
     seq = w["state"]["trigger_seq"]
     cwd = w["resume"].get("cwd") or os.path.expanduser("~")
     agent = w["resume"]["agent"]
@@ -1781,29 +1808,30 @@ def _resume_one(client: Client, w: dict, command: str | None, log_dir: str, runs
     if error:
         report("failed", error=error)
         print(f"[resumer] {w['id']}: {error}", flush=True)
-        return
+        return None
     log = os.path.join(log_dir, f"{w['id']}-{seq}.log")
-    env = os.environ | w["env"] | {
+    env = os.environ | w["env"] | {turns.RUN_ENV: "1",
         "RESUME_SESSION_ID": w["resume"]["session_id"], "RESUME_CWD": cwd, "RESUME_AGENT": agent,
         "RESUME_PROMPT": w["prompt"], "RESUME_ADD_DIRS": os.pathsep.join(w.get("dirs", [])),
         "RESUME_PERMISSIONS": w["resume"].get("permissions", "")}
     with open(log, "w") as fh:
         proc = subprocess.Popen(command, shell=True, cwd=cwd, env=env, stdout=fh, stderr=subprocess.STDOUT,
                                 stdin=subprocess.DEVNULL)
+        turns.started(w["resume"]["session_id"], proc.pid, log)
         report("started", pid=proc.pid, log=log)
         print(f"[resumer] {w['id']}: resuming {agent} session {w['resume']['session_id']} (pid {proc.pid}, log {log})",
               flush=True)
-        if runs:
-            runs.running[w["resume"]["session_id"]] = {"id": w["id"], "pid": proc.pid, "since": now_iso()}
+        runs.running[w["resume"]["session_id"]] = {"id": w["id"], "pid": proc.pid, "since": now_iso()}
         try:
             code = proc.wait()
         finally:
-            if runs:
-                runs.running.pop(w["resume"]["session_id"], None)
+            runs.running.pop(w["resume"]["session_id"], None)
     with open(log) as fh:
-        tail = fh.read()[-1500:]
+        output = fh.read()
+    tail = output[-1500:]
     report("finished" if code == 0 else "failed", exit_code=code, log=log, output_tail=tail)
     print(f"[resumer] {w['id']}: exited {code}", flush=True)
+    return {"id": w["id"], "prompt": w["prompt"], "log": log, "output": output[-3000:], "exit_code": code}
 
 
 def _resume_dirs(resume: dict) -> list[str]:
@@ -2058,6 +2086,10 @@ def cmd_resumer_run(args):
 
     me = machine_name()
     os.makedirs(STATE_DIR, exist_ok=True)
+    # A prompt typed into a session while we run it waits for the run, and then hears what it did.
+    if error := turns.ensure_hook():
+        print(f"[resumer] couldn't install the prompt hook in Claude Code's settings ({error}): a session open "
+              f"there can take a turn while it's resumed here, and won't hear what the resume did", flush=True)
     log_dir = os.path.join(STATE_DIR, "resume-logs")
     os.makedirs(log_dir, exist_ok=True)
     cursor_file = os.path.join(STATE_DIR, "resumer.cursor")
@@ -2379,6 +2411,12 @@ def cmd_resumer_install(args):
 
 def cmd_resumer_uninstall(args):
     _uninstall_service(RESUMER_SERVICE)
+    if error := turns.remove_hook():
+        print(f"warning: couldn't remove the prompt hook from Claude Code's settings: {error}", file=sys.stderr)
+
+
+def cmd_hook_prompt(args):
+    turns.run_hook()
 
 
 def cmd_resumer_status(args):
@@ -3029,6 +3067,12 @@ def _main(argv):
     r.set_defaults(fn=cmd_resumer_uninstall)
     r = rsub.add_parser("status", help="is this machine's resumer online?")
     r.set_defaults(fn=cmd_resumer_status)
+
+    s = sub.add_parser("hook", help="Claude Code hooks the resumer installs")
+    hsub = s.add_subparsers(dest="hook_cmd", required=True)
+    h = hsub.add_parser("prompt", help="UserPromptSubmit: hold a prompt while the resumer runs the same session, "
+                                       "and tell an open session what a resume did")
+    h.set_defaults(fn=cmd_hook_prompt)
 
     s = sub.add_parser("ack", help="acknowledge all pending webhook deliveries for a decision")
     s.add_argument("id")

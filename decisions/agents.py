@@ -136,11 +136,12 @@ CLIENTS = {"claude-desktop": "the Claude desktop app", "cli": "a terminal", "cla
 
 
 def live_session(session_id: str, besides: int | None = None) -> dict | None:
-    """A process on this machine that has the session open right now, so resuming it would run a second copy of
-    it: one that Claude Code lists among its running sessions (~/.claude/sessions/<pid>.json, which is how the
-    desktop app's sessions show), or any process whose command line names the session (`claude --resume <id>`,
-    `codex resume <id>`). Processes under `besides` (the resumer, whose own runs and feedback forks name the
-    session too) don't count. {"pid", "client"}: where it runs, for saying so. None if there's none."""
+    """A process on this machine that has the session open right now: one that Claude Code lists among its running
+    sessions (~/.claude/sessions/<pid>.json, which is how the desktop app's sessions show), or any process whose
+    command line names the session (`claude --resume <id>`, `codex resume <id>`). Processes under `besides` (the
+    resumer, whose own runs and feedback forks name the session too) don't count. {"pid", "client", "busy"}: where
+    it runs, for saying so, and whether it's in the middle of a turn: True or False as Claude Code says, None when
+    nothing says (a Codex session, an entry from a Claude Code that doesn't). None if there's none."""
     if not session_id:
         return None
     try:
@@ -153,35 +154,51 @@ def live_session(session_id: str, besides: int | None = None) -> dict | None:
         if len(parts) >= 2 and parts[0].isdigit() and parts[1].isdigit():
             procs[int(parts[0])] = (int(parts[1]), parts[2] if len(parts) > 2 else "")
 
-    def ours(pid: int) -> bool:
-        seen = set()
+    def chain(pid: int) -> list[int]:
+        seen: list[int] = []
         while pid in procs and pid not in seen and pid > 1:
-            if pid == besides:
-                return True
-            seen.add(pid)
+            seen.append(pid)
             pid = procs[pid][0]
-        return False
+        return seen
 
+    ours = lambda pid: besides in chain(pid)
+    found, registered = [], set()
+    for s in registry():
+        pid = s.get("pid")
+        if s.get("sessionId") != session_id or not isinstance(pid, int):
+            continue
+        # An entry outlives a session that crashed: only a process that is still the one that wrote it counts.
+        if pid in procs and not ours(pid) and _started(pid, s.get("procStart")):
+            registered.update(chain(pid))  # and the desktop app's wrapper around it, which names the session too
+            status = s.get("status")
+            found.append({"pid": pid, "client": CLIENTS.get(s.get("entrypoint"), s.get("entrypoint") or "Claude Code"),
+                          "busy": {"busy": True, "idle": False}.get(status)})
+    named = {pid for pid, (_, args) in procs.items()
+             if any(t == session_id or t.endswith("=" + session_id) for t in args.split())
+             and not ours(pid) and pid not in registered}
+    # The outermost of them: the desktop app runs each session's `claude` under a wrapper that names it too.
+    for pid in sorted(named):
+        if procs[pid][0] not in named:
+            args = procs[pid][1]
+            client = "the Claude desktop app" if "/Claude.app/" in args else f"`{os.path.basename(args.split()[0])}`"
+            found.append({"pid": pid, "client": client, "busy": None})
+    # The one that stands in the way most: mid-turn, then not saying, then idle.
+    return min(found, key=lambda x: {True: 0, None: 1, False: 2}[x["busy"]], default=None)
+
+
+def registry() -> list[dict]:
+    """Claude Code's entries for the sessions it runs on this machine (~/.claude/sessions/<pid>.json)."""
     home = os.environ.get("CLAUDE_CONFIG_DIR") or os.path.expanduser("~/.claude")
+    entries = []
     for path in glob.glob(os.path.join(glob.escape(home), "sessions", "*.json")):
         try:
             with open(path) as fh:
                 s = json.load(fh)
         except (OSError, ValueError):
             continue
-        pid = s.get("pid") if isinstance(s, dict) and s.get("sessionId") == session_id else None
-        # An entry outlives a session that crashed: only a process that is still the one that wrote it counts.
-        if isinstance(pid, int) and pid in procs and not ours(pid) and _started(pid, s.get("procStart")):
-            return {"pid": pid, "client": CLIENTS.get(s.get("entrypoint"), s.get("entrypoint") or "Claude Code")}
-    named = {pid for pid, (_, args) in procs.items()
-             if any(t == session_id or t.endswith("=" + session_id) for t in args.split()) and not ours(pid)}
-    # The outermost of them: the desktop app runs each session's `claude` under a wrapper that names it too.
-    for pid in sorted(named):
-        if procs[pid][0] not in named:
-            args = procs[pid][1]
-            client = "the Claude desktop app" if "/Claude.app/" in args else f"`{os.path.basename(args.split()[0])}`"
-            return {"pid": pid, "client": client}
-    return None
+        if isinstance(s, dict):
+            entries.append(s)
+    return entries
 
 
 def _started(pid: int, when: str | None) -> bool:
