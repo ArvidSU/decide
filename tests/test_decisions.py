@@ -844,9 +844,11 @@ class DecisionsTest(unittest.TestCase):
             self.assertNotIn("prompt", st["detail"])
             self.assertIn(f"resume waits: the session is in the middle of a turn in the Claude desktop app",
                           decide("get", d2).stdout)
-            self.assertEqual(self.call("GET", "/api/resumer/waiting?machine=mb")["waiting"],
-                             [{"id": d2, "trigger_seq": st["trigger_seq"], "reason": st["detail"]["reason"]}])
-            self.assertEqual(self.call("GET", "/api/resumer/waiting?machine=other")["waiting"], [])
+            self.assertEqual(self.call("GET", "/api/resumer/due?machine=mb")["due"],
+                             [{"id": d2, "status": "waiting", "trigger": "decision.resolved",
+                               "trigger_seq": st["trigger_seq"], "since": st["since"], "reason": st["detail"]["reason"],
+                               "requested": False}])
+            self.assertEqual(self.call("GET", "/api/resumer/due?machine=other")["due"], [])
             time.sleep(1)
             self.assertEqual(records(), [d1])
             # A restarted resumer picks it up again, without saying it twice.
@@ -872,7 +874,7 @@ class DecisionsTest(unittest.TestCase):
             self.assertEqual(records(), [d1, d2, d3])
             waits = [e for e in self.call("GET", f"/api/decisions/{d2}/events")["events"] if e["type"] == "resume.waiting"]
             self.assertEqual(len(waits), 1)
-            self.assertEqual(self.call("GET", "/api/resumer/waiting?machine=mb")["waiting"], [])
+            self.assertEqual(self.call("GET", "/api/resumer/due?machine=mb")["due"], [])
             with mock.patch.object(config, "STATE_DIR", state):
                 self.assertIsNone(turns.holding("sess-w"))
             # Open somewhere that doesn't say whether it's mid-turn (a Codex session, say): not run beside it.
@@ -902,6 +904,172 @@ class DecisionsTest(unittest.TestCase):
             self.assertEqual(until(d5, "skipped")["status"], "skipped")
         finally:
             app.kill(); app.wait()
+            resumer.terminate(); resumer.wait()
+
+    def test_an_agents_usage_limit_says_when_it_resets(self):
+        from zoneinfo import ZoneInfo
+        from decisions import agents
+        sthlm = ZoneInfo("Europe/Stockholm")
+        now = datetime(2026, 12, 11, 14, 53, tzinfo=sthlm).timestamp()
+        at = lambda out: (lambda t: t and datetime.fromtimestamp(t, sthlm).strftime("%m-%d %H:%M"))(
+            agents.usage_limit(out, now))
+        # Claude Code says when, in a time zone.
+        self.assertEqual(at("Merged FIB-1752.\n\nYou've hit your 5-hour limit · resets 4:50pm (Europe/Stockholm)"),
+                         "12-11 16:50")
+        self.assertEqual(at("You've hit your 5-hour limit · resets 2pm (Europe/Stockholm)"), "12-12 14:00")
+        self.assertEqual(at("You've hit your limit · resets 3am (America/New_York)"), "12-12 09:00")
+        self.assertEqual(at("You've hit your weekly limit · resets Dec 15, 9am (Europe/Stockholm)"), "12-15 09:00")
+        self.assertEqual(agents.usage_limit("Claude AI usage limit reached|1797000000", now), 1797000000)
+        # Codex says how long, or until when.
+        self.assertEqual(at("You've hit your usage limit. Upgrade to Pro or try again in 2 hours 5 minutes."),
+                         "12-11 16:58")
+        self.assertEqual(at("You've hit your usage limit. Try again at 4:05 PM."), "12-11 16:05")
+        # Not saying when: half an hour.
+        self.assertEqual(at("You've hit your limit"), "12-11 15:23")
+        # Only the end of the output counts: an agent talking about limits earlier didn't stop on one.
+        self.assertIsNone(agents.usage_limit("You've hit your limit · resets 4pm" + "\nmore work" * 100, now))
+        self.assertIsNone(agents.usage_limit("all done", now))
+        # A resumed run lets the subagents it started finish; the resumer's own environment can say otherwise.
+        self.assertEqual(agents.RUN_ENV, {"CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS": "0"})
+        # On a Mac, the machine stays awake while a run lives; elsewhere nothing is started.
+        with mock.patch.object(agents.sys, "platform", "darwin"), \
+                mock.patch.object(agents.shutil, "which", return_value="/usr/bin/caffeinate"), \
+                mock.patch.object(agents.subprocess, "Popen") as popen:
+            agents.keep_awake(4242)
+        self.assertEqual(popen.call_args[0][0], ["/usr/bin/caffeinate", "-i", "-s", "-w", "4242"])
+        with mock.patch.object(agents.sys, "platform", "linux"):
+            self.assertIsNone(agents.keep_awake(4242))
+
+    def test_resumer_waits_out_an_agents_usage_limit_and_then_runs_it_again(self):
+        out, state = os.path.join(self.tmp, "resumed.txt"), os.path.join(self.tmp, "state")
+        tripped = os.path.join(self.tmp, "tripped")
+        env = os.environ | {"DECISIONS_URL": self.base, "PYTHONPATH": ROOT, "DECISIONS_STATE_DIR": state,
+                            "DECISIONS_MACHINE": "mb", "DECISIONS_RESUME_WAIT_POLL": "0.3",
+                            "DECISIONS_LIMIT_GRACE": "0"}
+        env.pop("CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS", None)
+        def create(session, title):
+            return subprocess.run([sys.executable, "-m", "decisions", "create", "--title", title, "-o", "A", "-q"],
+                                  env=env | {"CLAUDE_CODE_SESSION_ID": session}, cwd=self.tmp, capture_output=True,
+                                  text=True).stdout.strip()
+        get = lambda i: self.call("GET", f"/api/decisions/{i}")["resume_state"]
+        def until(i, ok, timeout=20):
+            for _ in range(int(timeout * 10)):
+                if ok(st := get(i)):
+                    return st
+                time.sleep(0.1)
+            self.fail(f"{i}: {get(i)}")
+        # The first run stops on the usage limit, which resets in 3 seconds; after that runs go through.
+        cmd = (f'if mkdir {tripped} 2>/dev/null; then echo "Working on it."; '
+               f'echo "You\'ve hit your usage limit. Try again in 3 seconds."; exit 1; fi; '
+               f'echo "$DECISION_ID|$CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS" >> {out}')
+        resumer = subprocess.Popen([sys.executable, "-m", "decisions", "resumer", "run", "--command", cmd], env=env,
+                                   stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        try:
+            resumer.stdout.readline()
+            d1, d2 = create("sess-a", "First"), create("sess-b", "Second")
+            self.call("POST", f"/api/decisions/{d1}/resolve", {"selected": ["1"]}, actor="me")
+            # Not failed: it waits for the limit to reset, and says when.
+            st = until(d1, lambda s: s["status"] == "waiting")
+            self.assertIn("the claude-code usage limit is reached; it's resumed when the limit resets, at",
+                          st["detail"]["reason"])
+            self.assertEqual(st["detail"]["exit_code"], 1)
+            self.assertIn("You've hit your usage limit", st["detail"]["output_tail"])
+            self.assertTrue(st["detail"]["limited_until"].endswith("Z"))
+            # Another session of the same agent doesn't try meanwhile: it would only hit the limit too.
+            self.call("POST", f"/api/decisions/{d2}/resolve", {"selected": ["1"]}, actor="me")
+            st2 = until(d2, lambda s: s["status"] == "waiting")
+            self.assertEqual(st2["detail"]["reason"], st["detail"]["reason"])
+            self.assertIn(f"resume waits: {st['detail']['reason']}",
+                          subprocess.run([sys.executable, "-m", "decisions", "get", d2], env=env, capture_output=True,
+                                         text=True).stdout)
+            # Once it resets, both run, and their subagents may finish.
+            until(d1, lambda s: s["status"] == "finished")
+            until(d2, lambda s: s["status"] == "finished")
+            with open(out) as fh:
+                self.assertEqual(sorted(fh.read().splitlines()), sorted([f"{d1}|0", f"{d2}|0"]))
+            types = [e["type"] for e in self.call("GET", f"/api/decisions/{d1}/events")["events"]
+                     if e["type"].startswith("resume.")]
+            self.assertEqual(types, ["resume.started", "resume.waiting", "resume.started", "resume.finished"])
+            self.assertNotIn("resume.failed", [e["type"] for e in self.call("GET", f"/api/decisions/{d2}/events")["events"]])
+        finally:
+            resumer.terminate(); resumer.wait()
+
+    def test_resumer_picks_up_news_it_missed_and_resumes_again_when_asked(self):
+        out, state = os.path.join(self.tmp, "resumed.txt"), os.path.join(self.tmp, "state")
+        failing = os.path.join(self.tmp, "failing")
+        env = os.environ | {"DECISIONS_URL": self.base, "PYTHONPATH": ROOT, "DECISIONS_STATE_DIR": state,
+                            "DECISIONS_MACHINE": "mb", "CLAUDE_CODE_SESSION_ID": "sess-m",
+                            "DECISIONS_RESUME_WAIT_POLL": "0.3", "DECISIONS_RESUMER_BEAT": "0.5",
+                            "DECISIONS_SWEEP_GRACE": "1"}
+        decide = lambda *a: subprocess.run([sys.executable, "-m", "decisions", *a], env=env, cwd=self.tmp,
+                                           capture_output=True, text=True)
+        get = lambda i: self.call("GET", f"/api/decisions/{i}")["resume_state"]
+        def until(i, ok, timeout=20):
+            for _ in range(int(timeout * 10)):
+                if ok(st := get(i)):
+                    return st
+                time.sleep(0.1)
+            self.fail(f"{i}: {get(i)}")
+        def lines():
+            with open(out) as fh:
+                return fh.read().splitlines()
+        cmd = f'sleep 1; [ -e {failing} ] && exit 3; echo "$DECISION_ID|$DECISION_EVENT" >> {out}'
+        start = lambda: subprocess.Popen([sys.executable, "-m", "decisions", "resumer", "run", "--command", cmd],
+                                         env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        # News the feed never brought: the resumer's cursor is already past it (the connection dropped, say).
+        d1 = decide("create", "--title", "Missed", "-o", "A", "-q").stdout.strip()
+        self.call("POST", f"/api/decisions/{d1}/resolve", {"selected": ["1"]}, actor="me")
+        os.makedirs(state)
+        cfg = self.call("GET", "/api/config")
+        with open(os.path.join(state, "resumer.cursor"), "w") as fh:
+            fh.write(f"{cfg['cursor']} {cfg['log']}")
+        self.assertEqual(self.call("GET", "/api/resumer/due?machine=mb")["due"][0]["id"], d1)
+        self.assertEqual(self.call("GET", "/api/resumer/due?machine=other")["due"], [])
+        resumer = start()
+        try:
+            resumer.stdout.readline()
+            until(d1, lambda s: s["status"] == "finished")
+            self.assertEqual(lines(), [f"{d1}|decision.resolved"])
+            # News for a decision whose last news is still being told isn't dropped: it's told right after.
+            d2 = decide("create", "--title", "Twice", "-o", "A", "-q").stdout.strip()
+            self.call("POST", f"/api/decisions/{d2}/resolve", {"selected": ["1"]}, actor="me")
+            until(d2, lambda s: s["status"] == "started")
+            self.call("POST", f"/api/decisions/{d2}/comments", {"text": "Also do the docs."}, actor="me", expect=201)
+            until(d2, lambda s: s["trigger"] == "decision.told" and s["status"] == "finished")
+            self.assertEqual(lines()[1:], [f"{d2}|decision.resolved", f"{d2}|decision.told"])
+
+            # A resume that failed runs again when you ask for it, with the same news.
+            open(failing, "w").close()
+            d3 = decide("create", "--title", "Flaky", "-o", "A", "-q").stdout.strip()
+            self.assertIn("nothing to tell it", self.call("POST", f"/api/decisions/{d3}/resume-events",
+                                                          {"status": "requested"}, expect=409)["error"])
+            self.call("POST", f"/api/decisions/{d3}/resolve", {"selected": ["1"]}, actor="me")
+            st = until(d3, lambda s: s["status"] == "failed")
+            self.assertIn(f"`decide resume {d3}` runs it again", decide("get", d3).stdout)
+            self.assertIn("newer news", self.call("POST", f"/api/decisions/{d3}/resume-events",
+                                                  {"status": "requested", "trigger_seq": st["trigger_seq"] - 1},
+                                                  expect=409)["error"])
+            os.remove(failing)
+            said = decide("resume", d3.lower(), "--note", "the limit reset")
+            self.assertEqual(said.returncode, 0, said.stderr)
+            self.assertIn(f"{d3}: the claude-code session sess-m is resumed again with decision.resolved, by the "
+                          f"resumer on mb within 0.5s", said.stdout)
+            st = until(d3, lambda s: s["status"] == "finished")
+            self.assertEqual(st["trigger_seq"], until(d3, bool)["trigger_seq"])
+            self.assertEqual(lines()[-1], f"{d3}|decision.resolved")
+            asked = [e for e in self.call("GET", f"/api/decisions/{d3}/events")["events"]
+                     if e["type"] == "resume.requested"]
+            self.assertEqual([(e["actor"], e["data"]) for e in asked],
+                             [("claude-code", {"trigger_seq": st["trigger_seq"], "note": "the limit reset"})])
+            # One that finished can be told again too; one being told right now can't.
+            self.call("POST", f"/api/decisions/{d3}/resume-events", {"status": "requested"}, actor="me")
+            self.assertTrue(get(d3)["requested"])
+            until(d3, lambda s: s["status"] == "started")
+            self.assertIn("right now", self.call("POST", f"/api/decisions/{d3}/resume-events",
+                                                 {"status": "requested"}, expect=409)["error"])
+            until(d3, lambda s: s["status"] == "finished")
+            self.assertEqual(lines()[-2:], [f"{d3}|decision.resolved"] * 2)
+        finally:
             resumer.terminate(); resumer.wait()
 
     def test_resumer_reads_a_new_event_log_from_the_start(self):
@@ -2582,6 +2750,16 @@ class DecisionsTest(unittest.TestCase):
         resumed("finished")
         fail()
         self.assertEqual((state()["status"], state()["failures"]), ("capped", 4))
+        # You can have it resumed anyway: then it's due, capped or not, until the resumer reports in.
+        self.call("POST", f"/api/goals/{gid}/resume-events", {"status": "requested", "note": "look at it"}, actor="me",
+                  expect=201)
+        self.assertEqual((state()["status"], state()["requested"]["actor"], state()["requested"]["note"]),
+                         ("pending", "me", "look at it"))
+        resumed("started", pid=2)
+        self.assertIn("right now", self.call("POST", f"/api/goals/{gid}/resume-events", {"status": "requested"},
+                                             actor="me", expect=409)["error"])
+        resumed("finished")
+        self.assertEqual(state()["status"], "finished")
         # Proposing the proof anew resets it, and agreeing to that is news again; passing arms nothing further
         # and achieves the goal.
         self.call("PUT", f"/api/goals/{gid}/proof", spec | {"command": "./prove2.sh"}, expect=200)

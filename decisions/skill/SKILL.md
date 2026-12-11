@@ -191,6 +191,8 @@ A goal in a wait doesn't need a proof of yours: wait for a goal another session 
 
 `decide session` shows where everything you asked here stands: what's open, what you haven't been resumed with yet, your waits, and what happened, newest first. Use it when you're resumed and lost track, or before you ask something you may have asked already.
 
+When the user asks you to poke or resume sessions that weren't resumed (a resume failed, or never happened), `decide sessions` lists them with where each stands, and `decide resume D-12 G-7 W-3` has the resumer on each session's machine run it again with the latest news. A session waiting for an agent's usage limit to reset is resumed by itself when it does.
+
 If you have more to do while the user is still around, wait live instead, in the background: `decide wait D-12 D-13 G-9` (or `decide wait W-3`). It exits with `event: wait.done` and every outcome once they're all settled, or early with the event when one of them needs you (`decision.told`, `goal.told`, `attributes.requested`, `options.suggested`, `dependency.edited`, or what `--on` says); then run the `to keep waiting: …` line it ends with.
 
 ## 3. Fill in what the user asked for

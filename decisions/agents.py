@@ -13,8 +13,13 @@ import json
 import os
 import re
 import shlex
+import shutil
 import subprocess
+import sys
+import time
 from dataclasses import dataclass
+from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 
 @dataclass(frozen=True)
@@ -47,6 +52,76 @@ AGENTS = {a.name: a for a in [
 
 # The cross-agent skills location, for agents not listed above.
 SHARED_SKILLS_DIR = "~/.agents/skills"
+
+# What a resumed run gets in its environment, unless the resumer's own environment says otherwise. Claude Code in
+# print mode stops the background subagents a turn started 10 minutes after the turn ends; 0 lets them finish, as
+# they would in an open session. The resumer runs one turn per session at a time, so nothing waits on it but
+# that session's next wake-up.
+RUN_ENV = {"CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS": "0"}
+
+# How an agent says a run ended on its usage limit, at the end of its output: Claude Code ("You've hit your 5-hour
+# limit · resets 4:50pm (Europe/Stockholm)", "Claude AI usage limit reached|<epoch>") and Codex ("You've hit your
+# usage limit. … try again in 2 hours 5 minutes").
+USAGE_LIMIT = re.compile(r"(?i)you(?:'|’)ve hit your (?:[\w-]+ )*?limit|usage limit reached")
+USAGE_LIMIT_TAIL = 600  # characters at the end of the output the message must be in: not the agent's own words
+USAGE_LIMIT_RETRY = 30 * 60  # seconds to wait when the message doesn't say when the limit resets
+_MONTHS = {m: i for i, m in enumerate(("jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov",
+                                       "dec"), 1)}
+_CLOCK = r"(?P<h>\d{1,2})(?::(?P<m>\d{2}))?\s*(?P<ap>[ap])?\.?m?\.?"
+_RESETS = re.compile(r"(?i)\bresets\s+(?:at\s+|on\s+)?(?:(?P<mon>[a-z]{3})[a-z]*\.?\s+(?P<day>\d{1,2})(?:st|nd|rd|th)?"
+                     r",?\s+(?:at\s+)?)?" + _CLOCK + r"(?:\s*\((?P<tz>[A-Za-z_]+(?:/[A-Za-z0-9_+-]+)*)\))?")
+_TRY_AT = re.compile(r"(?i)\btry again at\s+" + _CLOCK)
+_TRY_IN = re.compile(r"(?i)\btry again in\s+((?:\d+\s*[a-z]+[\s,]*(?:and\s+)?)+)")
+_EPOCH = re.compile(r"(?i)limit reached\|(\d{9,11})")
+_UNITS = {"d": 86400, "h": 3600, "m": 60, "s": 1}
+
+
+def usage_limit(output: str, now: float | None = None) -> float | None:
+    """When the agent's usage limit resets, as epoch seconds, if its output ends saying a run stopped on it (a time
+    `USAGE_LIMIT_RETRY` from now when it doesn't say when). None if the run didn't end on one."""
+    tail = output[-USAGE_LIMIT_TAIL:]
+    if not USAGE_LIMIT.search(tail):
+        return None
+    now = time.time() if now is None else now
+    if m := _EPOCH.search(tail):
+        return float(m[1])
+    if m := _TRY_IN.search(tail):
+        secs = sum(int(n) * _UNITS.get(unit[0].lower(), 0) for n, unit in re.findall(r"(\d+)\s*([a-z]+)", m[1], re.I))
+        if secs:
+            return now + secs
+    if m := (_RESETS.search(tail) or _TRY_AT.search(tail)):
+        try:
+            tz = ZoneInfo(m["tz"]) if m.groupdict().get("tz") else None
+        except (ZoneInfoNotFoundError, ValueError):
+            tz = None
+        here = datetime.fromtimestamp(now, tz).astimezone(tz) if tz else datetime.fromtimestamp(now).astimezone()
+        hour = int(m["h"]) % 12 + (12 if (m["ap"] or "").lower() == "p" else 0) if m["ap"] else int(m["h"])
+        if hour < 24 and int(m["m"] or 0) < 60:
+            at = here.replace(hour=hour, minute=int(m["m"] or 0), second=0, microsecond=0)
+            if m.groupdict().get("mon") and m["mon"].lower() in _MONTHS:
+                try:
+                    at = at.replace(month=_MONTHS[m["mon"].lower()], day=int(m["day"]))
+                except ValueError:
+                    pass
+                if at < here - timedelta(days=1):
+                    at = at.replace(year=at.year + 1)
+            elif at <= here:
+                at += timedelta(days=1)
+            return at.timestamp()
+    return now + USAGE_LIMIT_RETRY
+
+
+def keep_awake(pid: int) -> subprocess.Popen | None:
+    """Keep the machine from sleeping while process `pid` runs: a resume or a proof shouldn't freeze halfway because
+    the lid was closed. On a Mac, `caffeinate` holds off idle sleep, and on power system sleep too, lid closed or
+    not, until `pid` exits. Elsewhere nothing (None)."""
+    if sys.platform != "darwin" or not (exe := shutil.which("caffeinate")):
+        return None
+    try:
+        return subprocess.Popen([exe, "-i", "-s", "-w", str(pid)], stdin=subprocess.DEVNULL,
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except OSError:
+        return None
 
 
 def detect_session() -> tuple[str, str] | None:

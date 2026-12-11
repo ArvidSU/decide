@@ -1382,11 +1382,18 @@ class Store:
         return None
 
     def _wake_state(self, col: str, subject: str, trigger: str, seq: int, since: str) -> dict:
-        """`pending` until a `resume.*` reports on waking the session for the trigger event, then that report."""
+        """`pending` until a `resume.*` reports on waking the session for the trigger event, then that report;
+        `pending` again, with `requested`, after someone asked for it to be woken again (`resume.requested`)."""
         state = {"status": "pending", "trigger": trigger, "trigger_seq": seq, "since": since}
         if ev := self._resumed(col, subject, seq):
-            state |= {"status": ev["type"].split(".", 1)[1], "since": ev["ts"], "actor": ev["actor"],
-                      "detail": json.loads(ev["data"])}
+            if ev["type"] == "resume.requested":
+                # Someone asked for it to be woken again with this news: due again, from then.
+                note = json.loads(ev["data"]).get("note")
+                state |= {"since": ev["ts"], "requested": {"actor": ev["actor"], "ts": ev["ts"]}
+                          | ({"note": note} if note else {})}
+            else:
+                state |= {"status": ev["type"].split(".", 1)[1], "since": ev["ts"], "actor": ev["actor"],
+                          "detail": json.loads(ev["data"])}
         return state
 
     def _with_comments(self, col: str, subject: str, state: dict, after: int, upstream_for: str | None = None) -> dict:
@@ -2059,9 +2066,10 @@ class Store:
             "failures": failures, "max_failures": PROOF_RESUME_FAILURES}
         if w := self._holding_wait(gid, proof["resume"], trigger, seq):
             return self._held_state(state, w)
-        if state["status"] in WAKE_DUE and failures > PROOF_RESUME_FAILURES:
+        if state["status"] in WAKE_DUE and failures > PROOF_RESUME_FAILURES and not state.get("requested"):
             state["status"] = "capped"
-        elif state["status"] in WAKE_DUE and trigger == "proof.agreed" and proof.get("ready"):
+        elif state["status"] in WAKE_DUE and trigger == "proof.agreed" and proof.get("ready") \
+                and not state.get("requested"):
             # It flagged the goal ready, so it knows: there's nothing left to tell it until the result.
             return {"status": "armed"}
         return state
@@ -2572,7 +2580,23 @@ class Store:
 
     # `skipped`: what the resumer left alone because the agent is still waiting on it live (`decide wait`).
     # `waiting`: what it hasn't run yet because something else runs the session (see `WAKE_DUE`).
-    RESUME_EVENTS = ("started", "finished", "failed", "manual", "skipped", "waiting")
+    RESUME_EVENTS = ("started", "finished", "failed", "manual", "skipped", "waiting", "requested")
+
+    @staticmethod
+    def _resume_request(subject: str, state: dict | None, body: dict) -> dict:
+        """What a request to wake a session again (`requested`, a person's "Resume again") records: the news it's
+        about, the latest there is to tell. Refused when there's nothing to tell, when it's being told right now,
+        and when the request was about older news."""
+        state = state or {}
+        if not state.get("trigger") or state.get("status") in ("armed", "held", "cancelled"):
+            why = f"it waits for {state['wait']['id']}" if state.get("status") == "held" else "there's nothing to tell it"
+            raise ApiError(409, f"{subject}'s session can't be resumed now: {why}")
+        if state["status"] == "started":
+            raise ApiError(409, f"{subject}'s session is being resumed right now")
+        if body.get("trigger_seq") not in (None, state["trigger_seq"]):
+            raise ApiError(409, f"{subject} has newer news for its session than you asked about: look again")
+        note = _opt_type(body, "note", str, "").strip()
+        return {"trigger_seq": state["trigger_seq"]} | ({"note": note} if note else {})
 
     def resume_event(self, raw_id: str, body: dict, actor: str, scope: Scope = ALL) -> dict:
         did = norm_id(raw_id)
@@ -2583,8 +2607,10 @@ class Store:
             row = self._decision_row(did, scope)
             if not row["resume"]:
                 raise ApiError(400, f"{did} has no resume target")
+            data = (self._resume_request(did, self._resume_state(did, row), body) if kind == "requested" else
+                    {k: v for k, v in body.items() if k != "status"})
             self._touch(did)
-            self._event(did, f"resume.{kind}", actor, {k: v for k, v in body.items() if k != "status"})
+            self._event(did, f"resume.{kind}", actor, data)
             return self._decision_dict(did)
 
     def goal_resume_event(self, raw_id: str, body: dict, actor: str, scope: Scope = ALL) -> dict:
@@ -2598,7 +2624,9 @@ class Store:
             _, proof = self._proof_row(gid, scope)
             if not proof.get("resume"):
                 raise ApiError(400, f"{gid}'s proof has no resume target")
-            self._event(None, f"resume.{kind}", actor, {k: v for k, v in body.items() if k != "status"}, goal_id=gid)
+            data = (self._resume_request(gid, self._proof_view(gid, self._goal_row(gid, scope))["resume_state"], body)
+                    if kind == "requested" else {k: v for k, v in body.items() if k != "status"})
+            self._event(None, f"resume.{kind}", actor, data, goal_id=gid)
             return self._goal_dict(gid)
 
     # ------------------------------------------------------------------ waits: resumed once several things settle
@@ -2790,8 +2818,9 @@ class Store:
             row = self._wait_row(wid, scope)
             if row["status"] != "done":
                 raise ApiError(409, f"{wid} is {row['status']}: its session is woken once it's done")
-            self._event(None, f"resume.{kind}", actor, {k: v for k, v in body.items() if k != "status"} | {"wait": wid},
-                        space=row["space"])
+            data = (self._resume_request(wid, self._wait_resume_state(row), body) if kind == "requested" else
+                    {k: v for k, v in body.items() if k != "status"})
+            self._event(None, f"resume.{kind}", actor, data | {"wait": wid}, space=row["space"])
             return self._wait_dict(self._wait_row(wid))
 
     def watch(self, raw_ids: list[str], types: list[str], after: int, timeout: float, actor: str = "api",
@@ -2823,30 +2852,45 @@ class Store:
                         return {"events": evs, "cursor": evs[-1]["seq"] if evs else self.cursor()}
                     self.cond.wait(remaining)
 
-    def resumes_waiting(self, machine: str, scope: Scope = ALL) -> list[dict]:
-        """The decisions and goals whose session on `machine` the resumer is still to wake, but waits to, because
-        something else runs it. A restarted resumer picks these up again: what it was told it has handled."""
+    def resumes_due(self, machine: str, max_age: float | None = None, scope: Scope = ALL) -> list[dict]:
+        """The decisions, goals and waits whose session on `machine` is still to be woken: `waiting` (held off
+        because something else runs it, or for the agent's usage limit) and `pending` (not picked up yet, or asked
+        to be resumed again: `requested`). A pending one is only listed if its news came within `max_age` seconds
+        (when given) or it was asked for again. The resumer picks these up when it starts, and any its event feed
+        missed: one woken while a run of it was still going on, one whose event came while the connection was
+        down. `since`: when it became due, for the resumer to leave a fresh one to its feed."""
         cond, args = scope.where("space")
+        cutoff = (datetime.now(timezone.utc) - timedelta(seconds=max_age)).isoformat(timespec="milliseconds") \
+            .replace("+00:00", "Z") if max_age else ""
         out = []
         with self.lock:
             for col, table in (("decision_id", "decisions"), ("goal_id", "goals")):
+                # Held off once, or with something recent: the rest have nothing left to wake their session with.
                 for row in self.conn.execute(
                         f"SELECT * FROM {table} WHERE id IN (SELECT DISTINCT {col} FROM events WHERE "
-                        f"type='resume.waiting'){cond} ORDER BY id", args).fetchall():
+                        f"type IN ('resume.waiting', 'resume.requested') OR ts>=?){cond} ORDER BY id",
+                        (cutoff, *args)).fetchall():
                     if table == "goals":
                         p = self._proof_view(row["id"], row)
                         resume, state = p and p.get("resume"), p and p.get("resume_state")
                     else:
                         resume, state = json.loads(row["resume"] or "null"), self._resume_state(row["id"], row)
-                    if resume and resume.get("machine") == machine and (state or {}).get("status") == "waiting":
-                        out.append({"id": row["id"], "trigger_seq": state["trigger_seq"], "reason":
-                                    (state.get("detail") or {}).get("reason")})
+                    if resume and resume.get("machine") == machine:
+                        out += self._due(row["id"], state, cutoff)
             for row in self.conn.execute(f"SELECT * FROM waits WHERE status='done'{cond} ORDER BY num", args).fetchall():
-                state = self._wait_resume_state(row)
-                if json.loads(row["resume"]).get("machine") == machine and state["status"] == "waiting":
-                    out.append({"id": row["id"], "trigger_seq": state["trigger_seq"], "reason":
-                                (state.get("detail") or {}).get("reason")})
+                if json.loads(row["resume"]).get("machine") == machine:
+                    out += self._due(row["id"], self._wait_resume_state(row), cutoff)
         return out
+
+    @staticmethod
+    def _due(subject: str, state: dict | None, cutoff: str) -> list[dict]:
+        state = state or {}
+        if state.get("status") not in WAKE_DUE or (
+                state["status"] == "pending" and not state.get("requested") and state["since"] < cutoff):
+            return []
+        return [{"id": subject, "status": state["status"], "trigger": state["trigger"],
+                 "trigger_seq": state["trigger_seq"], "since": state["since"],
+                 "reason": (state.get("detail") or {}).get("reason"), "requested": bool(state.get("requested"))}]
 
     def resumer_heartbeat(self, body: dict, actor: str, scope: Scope = ALL) -> dict:
         machine = str(body.get("machine") or body.get("host") or "default")

@@ -333,9 +333,14 @@ class Handler(BaseHTTPRequestHandler):
         return self.store.resumer_heartbeat(self._body(), self.actor, self.scope) | {
             "server_build": dist.fingerprint(), "log": self.store.log_id(), "cursor": self.store.cursor()}
 
-    @route("GET", "/api/resumer/waiting")
-    def resumes_waiting(self):
-        return {"waiting": self.store.resumes_waiting(self.qs.get("machine", [""])[0], self.scope)}
+    @route("GET", "/api/resumer/due")
+    def resumes_due(self):
+        days = self.qs.get("max_age_days", [""])[0]
+        try:
+            max_age = float(days) * 86400 if days else None
+        except ValueError:
+            raise ApiError(400, "max_age_days must be a number")
+        return {"due": self.store.resumes_due(self.qs.get("machine", [""])[0], max_age, self.scope)}
 
     @route("GET", "/api/resumer")
     def resumer(self):
