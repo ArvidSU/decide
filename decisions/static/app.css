@@ -558,6 +558,10 @@ textarea.input { height: auto; padding: 8px 10px; }
 .timeline .who { font-weight: 600; }
 .timeline .when { color: var(--faint); font-size: 13px; margin-left: 6px; white-space: nowrap; }
 .timeline .comment { background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 8px 12px; margin-top: 6px; white-space: pre-wrap; }
+.timeline pre.diff { background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 8px 12px; margin: 6px 0 0; white-space: pre-wrap; font-size: 12px; }
+.timeline pre.diff span { display: block; min-height: 1em; }
+.timeline pre.diff .add { color: var(--good); }
+.timeline pre.diff .del { color: var(--bad); }
 .timeline .sub { color: var(--muted); font-size: 13px; margin-top: 2px; }
 .timeline details { margin-top: 2px; }
 .timeline details summary { color: var(--faint); font-size: 12px; cursor: pointer; width: fit-content; border-radius: 4px; }

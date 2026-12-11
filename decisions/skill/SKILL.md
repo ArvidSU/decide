@@ -127,6 +127,22 @@ The user's attention is the scarce resource. Never make them decide something th
 
 Say in `context` how the decisions relate, so the user sees it while deciding the upstream one.
 
+**Declare dependencies you find later too.** Whenever you have two or more of your decisions open at once (and `decide after` asks you this when you wait for them together), think it through: could one's answer change the other's options, or make it moot? Then say so, `decide edit D-13 --depends-on D-12` (or `=redis` for the option it hangs on; `--drop-depends-on D-12` takes it back). A dependency you only describe in prose or a comment does nothing: the user may answer the downstream one first.
+
+While both are open, an edit to D-12 (its title, context, options, visuals or pick rule) **reaches you as D-13's session**: you're resumed with what changed, as a diff (`[decisions] D-13 … depends on a decision that was edited`), or a live `decide wait D-13` exits with `event: dependency.edited` and the diff. Check that D-13 still fits: its context, its options, and the options its `when` names. Fix D-13 itself if it doesn't, then end your turn (or keep waiting). Edits made from your own session don't wake you: you know about them.
+
+### Keep an open decision accurate
+
+Until it's decided, the decision page is what the user decides from. When what you know changes (an option turns out impossible, a new one appears, a price moves, the question itself shifts), **change the decision, don't comment on it**:
+
+```sh
+decide edit D-12 --title "…" --context "…"           # the question and its context
+decide edit D-12 -o "Valkey" --describe "…" --attr price=0 --drop-option memcached
+decide fill D-12 -o redis --label "Redis 7" --describe "…" --attr risk=low
+```
+
+`decide edit` adds options with the same flags as `decide create` (`-o LABEL --id --describe --url --image --attr --estimate --unknown`). Comments are only for answering the user in words; a comment that says "ignore option 2" or "the real question is…" leaves the page wrong. `decide comment` on an open decision reminds you of this.
+
 ## 2. Wait — without blocking yourself
 
 Run this **in the background** if your agent can (e.g. Claude Code's `run_in_background: true`), so you are re-invoked when it exits and can keep working meanwhile. Otherwise run it in the foreground; it has no time limit:
@@ -162,7 +178,7 @@ It prints a wait, `W-3`, and records this session as `decide create` does (same 
 
 A goal in a wait doesn't need a proof of yours: wait for a goal another session or the user is achieving the same way. `decide get W-3` shows where it stands. If you no longer need it, `decide after --cancel W-3`: it prints any outcome it held back that you haven't heard.
 
-If you have more to do while the user is still around, wait live instead, in the background: `decide wait D-12 D-13 G-9` (or `decide wait W-3`). It exits with `event: wait.done` and every outcome once they're all settled, or early with the event when one of them needs you (`decision.told`, `goal.told`, `attributes.requested`, `options.suggested`, or what `--on` says); then run the `to keep waiting: …` line it ends with.
+If you have more to do while the user is still around, wait live instead, in the background: `decide wait D-12 D-13 G-9` (or `decide wait W-3`). It exits with `event: wait.done` and every outcome once they're all settled, or early with the event when one of them needs you (`decision.told`, `goal.told`, `attributes.requested`, `options.suggested`, `dependency.edited`, or what `--on` says); then run the `to keep waiting: …` line it ends with.
 
 ## 3. Fill in what the user asked for
 
@@ -180,7 +196,7 @@ Then run the `to keep waiting: …` command from the previous `decide wait` outp
 
 ### Comments from the user
 
-Besides picking an option, the user can comment on a decision or a goal as a whole: "less text", "show me a mockup", "try another approach", "the proof's script should also check X". A comment they send to you reaches you like the outcome does: as `event: decision.told` (or `goal.told`) from `decide wait` / `decide goal wait`, or a resumed session whose prompt quotes it. Do what it asks: edit the decision (`decide edit`, `decide fill`, its options or visuals), change the work behind it, or for a goal, change the work or its proof (`decide goal proof`, which the user agrees to again). It is not a decision: on an open decision, don't act on the question it asks until it's decided. If the comment needs an answer in words, reply on the page with `decide comment D-12 "…"` (`decide goal comment G-7 "…"`): your comments are for the user to read, and never wake anyone. Then carry on where you were: run the `to keep waiting: …` line again, or end your turn as the prompt says.
+Besides picking an option, the user can comment on a decision or a goal as a whole: "less text", "show me a mockup", "try another approach", "the proof's script should also check X". A comment they send to you reaches you like the outcome does: as `event: decision.told` (or `goal.told`) from `decide wait` / `decide goal wait`, or a resumed session whose prompt quotes it. Do what it asks: edit the decision (`decide edit`, `decide fill`: its title, context, options or visuals), change the work behind it, or for a goal, change the work or its proof (`decide goal proof`, which the user agrees to again). It is not a decision: on an open decision, don't act on the question it asks until it's decided. If the comment needs an answer in words, reply on the page with `decide comment D-12 "…"` (`decide goal comment G-7 "…"`): your comments are for the user to read, and never wake anyone. Then carry on where you were: run the `to keep waiting: …` line again, or end your turn as the prompt says.
 
 The user can also comment without telling you (`decision.commented` / `goal.commented`): notes for themselves, which no wait or webhook hears. `decide get` doesn't list comments; read the decision's events (`/api/decisions/D-12/events`) only if the user points you at one.
 

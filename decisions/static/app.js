@@ -962,7 +962,7 @@ const HOOK_EVENTS = {
   "Outcome": { "decision.resolved": "Decided", "decision.expired": "Expired undecided", "decision.cancelled": "Cancelled", "decision.reopened": "Reopened" },
   "Activity": { "decision.created": "Created", "decision.updated": "Edited or deadline moved", "decision.told": "Commented for the agent", "attributes.requested": "Attributes requested" },
   "Options": { "options.added": "Options added", "options.suggested": "Options suggested", "options.updated": "Options updated", "options.excluded": "Options ruled out" },
-  "Dependencies": { "decision.unblocked": "Unlocked: what it waited on is settled", "dependency.changed": "Something it depends on changed" },
+  "Dependencies": { "decision.unblocked": "Unlocked: what it waited on is settled", "dependency.changed": "Something it depends on changed", "dependency.edited": "Something it depends on was edited while open" },
   "Goals": { "goal.created": "Goal created", "goal.updated": "Goal edited", "goal.achieved": "Goal achieved", "goal.abandoned": "Goal abandoned", "goal.reactivated": "Goal active again", "goal.told": "Commented for the agent" },
   "Proof": { "proof.proposed": "Proof proposed", "proof.changed": "Proof changed", "proof.agreed": "Proof agreed on", "proof.ready": "Flagged ready to prove", "proof.requested": "Proof asked for", "proof.ran": "Result waiting for a verdict", "proof.passed": "Proof passed", "proof.failed": "Proof failed" },
 };
@@ -1603,11 +1603,13 @@ function resumeHtml(d) {
   const where = r.machine ? ` on ${esc(r.machine)}` : "";
   const stale = st && st.status === "pending" && (Date.now() - new Date(st.since).getTime() > 60000 || !rs.online);
   const expired = st?.trigger === "decision.expired", told = st?.trigger === "decision.told";
+  const upstream = st?.trigger === "dependency.edited";
   // While it's open, the resumer wakes the session to fill in what you asked for, or with your comment; it resumes
   // again when you decide.
   const fill = d.status === "open" && ["options.suggested", "attributes.requested"].includes(st?.trigger);
-  const again = d.status === "open" && (fill || told);
-  const why = expired ? " to tell it this expired" : told ? " with your comment" : fill ? " to fill in what you asked for" : "";
+  const again = d.status === "open" && (fill || told || upstream);
+  const why = expired ? " to tell it this expired" : told ? " with your comment" : fill ? " to fill in what you asked for" :
+    upstream ? " to check this still fits what it depends on" : "";
   const copyBtn = (primary) => `<button class="btn small ${primary ? "primary" : ""}" data-action="copy-resume">${icon("terminal", 14)}${d.resume_command ? "Copy resume command" : "Copy session ID"}</button>`;
   let cls = "", ic = "play", title, text = "", actions = "";
   switch (st?.status === "skipped" ? "armed" : st?.status) {
@@ -1908,7 +1910,7 @@ const EVENT_ICONS = {
   "decision.cancelled": "ban", "decision.expired": "clock", "decision.commented": "message", "decision.told": "send", "options.added": "plus", "options.suggested": "plus", "options.updated": "pencil",
   "option.removed": "minus", "options.excluded": "x", "options.included": "undo", "attributes.requested": "help",
   "attributes.request_cancelled": "ban", "webhook.acked": "check", "webhook.redelivered": "send",
-  "decision.unblocked": "unlock", "dependency.changed": "link", "resume.started": "play", "resume.finished": "check", "resume.failed": "ban", "resume.skipped": "play", "resume.manual": "check", "resume.waiting": "clock",
+  "decision.unblocked": "unlock", "dependency.changed": "link", "dependency.edited": "link", "resume.started": "play", "resume.finished": "check", "resume.failed": "ban", "resume.skipped": "play", "resume.manual": "check", "resume.waiting": "clock",
 };
 const EVENT_TONE = { "decision.resolved": "resolved", "decision.expired": "bad", "resume.failed": "bad" };
 
@@ -1938,6 +1940,7 @@ function eventText(e) {
     case "decision.expired": return `expired it: nobody decided before the deadline`;
     case "decision.unblocked": return `unlocked it${x.after ? `: <strong>${esc(x.after)}</strong> is settled` : ""}${x.due_at ? `, so its deadline starts: <span title="${esc(fullTime(x.due_at))}">${esc(whenTime(x.due_at))}</span>` : ""}`;
     case "dependency.changed": return `noted that <strong>${esc(x.decision)}</strong> ${x.status === "open" ? "was reopened" : x.status === "resolved" ? "was decided" : `was ${esc(x.status)}`}`;
+    case "dependency.edited": return `noted that <strong>${esc(x.decision)}</strong>, which this depends on, was edited by ${esc(x.by)}${x.session ? " (from this decision's own session)" : ""}<pre class="diff">${x.diff.map((l) => `<span class="${/^\s*\+/.test(l) ? "add" : /^\s*-/.test(l) ? "del" : ""}">${esc(l)}</span>`).join("")}</pre>`;
     case "decision.cancelled": return `cancelled it${x.note ? quote(x.note) : ""}`;
     case "decision.commented": return `commented<div class="comment">${esc(x.text)}</div>`;
     case "decision.told": return `commented, for the agent<div class="comment">${esc(x.text)}</div>`;

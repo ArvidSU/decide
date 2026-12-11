@@ -77,10 +77,11 @@ class DecisionsTest(unittest.TestCase):
         self.httpd.shutdown()
         self.httpd.server_close()
 
-    def call(self, method, path, body=None, actor="agent", expect=None):
+    def call(self, method, path, body=None, actor="agent", expect=None, session=None):
         req = urllib.request.Request(self.base + path, method=method,
                                      data=json.dumps(body).encode() if body is not None else None,
-                                     headers={"Content-Type": "application/json", "X-Actor": actor})
+                                     headers={"Content-Type": "application/json", "X-Actor": actor,
+                                              **({"X-Session": session} if session else {})})
         try:
             with urllib.request.urlopen(req, timeout=15) as r:
                 status, text = r.status, r.read().decode()
@@ -1359,6 +1360,141 @@ class DecisionsTest(unittest.TestCase):
         done = subprocess.run([sys.executable, "-m", "decisions", "wait", d1, gid], env=env, capture_output=True,
                               text=True, timeout=10)
         self.assertTrue(done.stdout.startswith("event: wait.done"))
+
+    # ---------------------------------------------------------------- keeping open decisions accurate
+
+    def test_editing_an_open_decision_tells_those_that_depend_on_it(self):
+        mine = {"session_id": "sess-a", "agent": "claude-code", "machine": "mb", "cwd": self.tmp}
+        b = self.create(title="Which fabric?")["id"]
+        a = self.create(title="Which jacket?", resume=mine, depends_on=[{"decision": b}])["id"]
+        state = lambda: self.call("GET", f"/api/decisions/{a}")["resume_state"]
+        edits = lambda: [e for e in self.call("GET", f"/api/decisions/{a}/events")["events"] if e["type"] == "dependency.edited"]
+        # One edit of what's being decided, options and all, is one piece of news, with what changed.
+        self.call("PATCH", f"/api/decisions/{b}", {
+            "title": "Which fabric for autumn?", "context": "For **autumn**.\nIt rains a lot.",
+            "add_options": [{"label": "Fleece", "description": "Warm when wet", "attributes": {"price": 500}}],
+            "remove_options": ["sku-3"]}, actor="me", expect=200)
+        (ev,) = edits()
+        self.assertEqual((ev["actor"], ev["data"]["decision"], ev["data"]["title"], ev["data"]["by"]),
+                         ("dependency", b, "Which fabric for autumn?", "me"))
+        self.assertEqual(ev["data"]["diff"], [
+            'title: "Which fabric?" → "Which fabric for autumn?"', "context:", "  @@ -1 +1,2 @@", "   For **autumn**.",
+            "  +It rains a lot.", '- option "sku-3": Parka  (price=3100)',
+            '+ option "3": Fleece — Warm when wet  (price=500)'])
+        st = state()
+        self.assertEqual((st["status"], st["trigger"], st["trigger_seq"], [u["decision"] for u in st["updates"]]),
+                         ("pending", "dependency.edited", ev["seq"], [b]))
+        # What isn't about the question (its deadline, its tags) isn't news.
+        self.call("PATCH", f"/api/decisions/{b}", {"due_at": "2099-01-01T00:00:00Z", "tags": ["x"]}, actor="me")
+        self.assertEqual(len(edits()), 1)
+        # An edit by the dependent's own session is logged, but isn't news for it: it made it.
+        self.call("PATCH", f"/api/decisions/{b}/options/1", {"label": "Merino wool"}, session="sess-a", expect=200)
+        self.assertEqual(len(edits()), 2)
+        self.assertEqual(edits()[-1]["data"]["session"], "sess-a")
+        self.assertEqual(state()["trigger_seq"], ev["seq"])
+        # Everything it hasn't heard comes along in one wake-up.
+        self.call("PATCH", f"/api/decisions/{b}/options", [{"id": "2", "attributes": {"price": 950}}], actor="me")
+        st = state()
+        self.assertEqual([u["diff"] for u in st["updates"]], [ev["data"]["diff"], ['option "2" (Rain shell): price 900 → 950']])
+        self.assertNotIn("session", st["updates"][0])
+        self.call("DELETE", f"/api/decisions/{b}/options/2", actor="me", expect=200)
+        self.assertEqual(edits()[-1]["data"]["diff"], ['- option "2": Rain shell  (color=green, price=950)'])
+        # Once it's decided, it isn't being tended any more: its dependents follow its outcome instead.
+        self.call("POST", f"/api/decisions/{b}/resolve", {"selected": ["1"]}, actor="me", expect=200)
+        n = len(edits())
+        self.call("PATCH", f"/api/decisions/{b}", {"title": "Typo fixed"}, actor="me", expect=200)
+        self.assertEqual(len(edits()), n)
+        self.assertTrue(self.call("GET", "/api/events/verify")["ok"])
+
+    def test_decide_edit_tends_options_and_dependencies(self):
+        env = os.environ | {"DECISIONS_URL": self.base, "PYTHONPATH": ROOT, "DECISIONS_ACTOR": "agent"}
+        env.pop("CLAUDE_CODE_SESSION_ID", None)
+        run = lambda *a: subprocess.run([sys.executable, "-m", "decisions", *a], env=env, cwd=self.tmp,
+                                        capture_output=True, text=True, timeout=30)
+        b, a = self.create(title="Which fabric?")["id"], self.create()["id"]
+        out = run("edit", a, "--depends-on", f"{b}=1,2")
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertEqual([(x["decision"], x["when"]) for x in self.call("GET", f"/api/decisions/{a}")["depends_on"]],
+                         [(b, ["1", "2"])])
+        # A live wait hears an edit to what it depends on, with what changed.
+        waiter = subprocess.Popen([sys.executable, "-m", "decisions", "wait", a], env=env, stdout=subprocess.PIPE,
+                                  stderr=subprocess.PIPE, text=True)
+        for _ in range(50):
+            if self.call("GET", f"/api/decisions/{a}/listeners")["listeners"]:
+                break
+            time.sleep(0.1)
+        out = run("edit", b, "-o", "Fleece", "--describe", "Warm when wet", "--attr", "price=500", "--drop-option", "sku-3")
+        self.assertEqual(out.returncode, 0, out.stderr)
+        heard, err = waiter.communicate(timeout=10)
+        self.assertTrue(heard.startswith(f'event: dependency.edited\n{b} "Which fabric?", edited by agent:\n'), heard + err)
+        self.assertIn('  + option "3": Fleece — Warm when wet  (price=500)', heard)
+        self.assertIn(f"Check that {a} still asks the right question", heard)
+        self.assertEqual([o["label"] for o in self.call("GET", f"/api/decisions/{b}")["options"]],
+                         ["Wool coat", "Rain shell", "Fleece"])
+        out = run("fill", b, "-o", "1", "--label", "Merino wool", "--describe", "Itchy")
+        self.assertEqual(out.returncode, 0, out.stderr)
+        o = self.call("GET", f"/api/decisions/{b}")["options"][0]
+        self.assertEqual((o["label"], o["description"]), ("Merino wool", "Itchy"))
+        self.assertEqual(run("edit", a, "--drop-depends-on", b).returncode, 0)
+        self.assertEqual(self.call("GET", f"/api/decisions/{a}")["depends_on"], [])
+        self.assertIn(f"doesn't depend on {b}", run("edit", a, "--drop-depends-on", b).stderr)
+        # A comment on an open decision is no place to change it: decide comment says where.
+        out = run("comment", a, "Actually, also consider fleece.")
+        self.assertIn(f"{a} is still open", out.stderr)
+        self.assertIn(f"decide edit {a}", out.stderr)
+        self.call("POST", f"/api/decisions/{a}/resolve", {"selected": ["1"]}, actor="me", expect=200)
+        self.assertEqual(run("comment", a, "Done.").stderr, "")
+
+    def test_decide_after_asks_whether_the_decisions_depend_on_each_other(self):
+        env = os.environ | {"DECISIONS_URL": self.base, "PYTHONPATH": ROOT, "CLAUDE_CODE_SESSION_ID": "sess-n"}
+        run = lambda *a: subprocess.run([sys.executable, "-m", "decisions", *a], env=env, cwd=self.tmp,
+                                        capture_output=True, text=True, timeout=30)
+        d1 = run("create", "-q", "--title", "Which cache?", "-o", "Redis", "--id", "redis", "-o", "CDN").stdout.strip()
+        d2 = run("create", "-q", "--title", "Which client library?", "-o", "redis-py").stdout.strip()
+        gid = self.goal("Fast search")["id"]
+        out = run("after", d1, d2, gid, "-q")
+        self.assertEqual(out.stdout.strip(), "W-1")
+        self.assertIn(f'think through whether these depend on each other: {d1} "Which cache?", {d2} "Which client '
+                      f'library?" are open side by side', out.stderr)
+        self.assertIn(f"decide edit {d2} --depends-on {d1}=redis  {d2} only applies if {d1} picks redis", out.stderr)
+        self.assertEqual(run("edit", d2, "--depends-on", f"{d1}=redis").returncode, 0)
+        out = run("after", d1, d2, gid, "-q")
+        self.assertEqual((out.stdout.strip(), out.stderr), ("W-1", ""))
+
+    def test_resumer_tells_the_dependent_session_what_changed_upstream(self):
+        state = os.path.join(self.tmp, "state")
+        out = os.path.join(self.tmp, "resumed.txt")
+        env = os.environ | {"DECISIONS_URL": self.base, "PYTHONPATH": ROOT, "DECISIONS_STATE_DIR": state,
+                            "CLAUDE_CODE_SESSION_ID": "sess-a"}
+        run = lambda *a: subprocess.run([sys.executable, "-m", "decisions", *a], env=env, cwd=self.tmp,
+                                        capture_output=True, text=True, timeout=30)
+        b = self.create(title="Which fabric?")["id"]
+        a = run("create", "-q", "--title", "Which jacket?", "-o", "Coat", "--depends-on", b).stdout.strip()
+        resumer = subprocess.Popen(
+            [sys.executable, "-m", "decisions", "resumer", "run", "--command",
+             f'echo "$DECISION_EVENT|$RESUME_PROMPT" | tr "\\n" " " >> {out}; echo >> {out}'],
+            env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        try:
+            resumer.stdout.readline()
+            # This session's own edit to what it depends on: it knows, so it isn't woken.
+            self.assertEqual(run("edit", b, "--title", "Which fabric, really?").returncode, 0)
+            # The user's edit is news.
+            self.call("PATCH", f"/api/decisions/{b}/options/1", {"label": "Merino wool"}, actor="me", expect=200)
+            deadline = time.time() + 10
+            while self.call("GET", f"/api/decisions/{a}")["resume_state"]["status"] != "finished" and time.time() < deadline:
+                time.sleep(0.1)
+            self.assertEqual(self.call("GET", f"/api/decisions/{a}")["resume_state"]["trigger"], "dependency.edited")
+            time.sleep(0.3)
+        finally:
+            resumer.terminate(); resumer.wait()
+        self.assertTrue(os.path.exists(out), resumer.stdout.read())
+        lines = open(out).read().splitlines()
+        self.assertEqual(len(lines), 1)
+        self.assertTrue(lines[0].startswith(f'dependency.edited|[decisions] {a} "Which jacket?" depends on a decision '
+                                            f'that was edited while both are still open: {b} "Which fabric, really?", '
+                                            f'edited by me:   option "1": label "Wool coat" → "Merino wool"'), lines[0])
+        self.assertIn("not in a comment", lines[0])
+        self.assertIn("you'll be resumed when it's decided", lines[0])
 
     # ---------------------------------------------------------------- comments
 

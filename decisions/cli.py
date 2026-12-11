@@ -74,6 +74,8 @@ class Client:
             headers["Authorization"] = f"Bearer {self.token}"
         if self.actor:
             headers["X-Actor"] = self.actor
+        if session := agents.detect_session():
+            headers["X-Session"] = session[1]
         data = json.dumps(body).encode() if body is not None else None
         req = urllib.request.Request(self.url + path, data=data, method=method, headers=headers)
         try:
@@ -383,7 +385,7 @@ class _OptionPart(argparse.Action):
         if not items:
             parser.error(f"{option_string} describes an option: put it after the --option it belongs to")
         item = items[-1]
-        if self.dest in ("describe", "url", "image", "option_id"):
+        if self.dest in ("describe", "url", "image", "option_id", "label"):
             item[{"describe": "description", "option_id": "id"}.get(self.dest, self.dest)] = value
             return
         key, sep, raw = value.partition("=")
@@ -433,6 +435,7 @@ def _option_flags(s, start: str):
     else:
         s.add_argument("--option", "-o", action=_OptionPart, const="id", metavar="ID",
                        help="the option to change (repeatable); the flags below, up to the next --option, change it")
+        s.add_argument("--label", action=_OptionPart, metavar="TEXT", help="rename the option")
     s.add_argument("--describe", action=_OptionPart, metavar="TEXT", help="the option's description (markdown)")
     s.add_argument("--url", action=_OptionPart, help="the option's link")
     s.add_argument("--image", action=_OptionPart, metavar="FILE|URL",
@@ -505,8 +508,27 @@ def cmd_edit(args):
         body["context"] = args.context
     if args.due:
         body["due_at"] = _parse_due(args.due)
-    if args.visual or args.context:
+    if args.options_spec:
+        body["options"] = args.options_spec  # for _attach_images, then sent as add_options
+    if args.visual or args.context or args.options_spec:
         _attach_images(body, args.visual or [], {v["path"] for v in c.call("GET", path)["visuals"]})
+    if args.options_spec:
+        body["add_options"] = body.pop("options")
+    if args.drop_option:
+        body["remove_options"] = args.drop_option
+    if args.depends_on or args.drop_depends_on:
+        deps = {x["decision"]: {"decision": x["decision"], "when": x["when"], "note": x.get("note") or ""}
+                for x in c.call("GET", path)["depends_on"]}
+        for raw in args.drop_depends_on or []:
+            up = f"D-{int(re.sub(r'(?i)^d-?', '', raw))}" if re.fullmatch(r"(?i)(d-?)?\d+", raw) else raw
+            if not deps.pop(up, None):
+                sys.exit(f"error: {args.id} doesn't depend on {raw}")
+        for dep in args.depends_on or []:
+            up, _, when = dep.partition("=")
+            up = f"D-{int(re.sub(r'(?i)^d-?', '', up))}" if re.fullmatch(r"(?i)(d-?)?\d+", up) else up
+            deps[up] = {"decision": up, "when": when.split(",") if when else None,
+                        "note": (deps.get(up) or {}).get("note", "")}
+        body["depends_on"] = list(deps.values())
     if args.drop_visual:
         body["remove_visuals"] = [os.path.relpath(p) for p in args.drop_visual]
     if args.no_resume:
@@ -527,8 +549,9 @@ def cmd_edit(args):
                 {"add_dirs": _add_dirs(args.add_dir)} if args.add_dir else {})
         body["resume"] = target
     if not body:
-        sys.exit("error: nothing to change; give --title, --context, --due, --visual, --drop-visual, --cwd, --add-dir, "
-                 "--no-add-dirs, --session or --no-resume")
+        sys.exit("error: nothing to change; give --title, --context, --option, --drop-option, --depends-on, "
+                 "--drop-depends-on, --due, --visual, --drop-visual, --cwd, --add-dir, --no-add-dirs, --session or "
+                 "--no-resume. To change an option that's there, use `decide fill`")
     print(_summary(c.call("PATCH", path, body)))
 
 
@@ -736,8 +759,15 @@ def cmd_goal_comment(args):
 
 
 def cmd_comment(args):
-    c = Client().call("POST", f"/api/decisions/{args.id}/comments", {"text": args.text, "quiet": True})
-    print(f"commented on {args.id.upper()} (#{c['seq']})")
+    client = Client()
+    c = client.call("POST", f"/api/decisions/{args.id}/comments", {"text": args.text, "quiet": True})
+    d = client.call("GET", f"/api/decisions/{args.id}")
+    print(f"commented on {d['id']} (#{c['seq']})")
+    if d["status"] == "open":
+        print(f"{d['id']} is still open, and the user decides from what it asks and offers, not from its comments. If "
+              f"what you wrote changes the question, the context or the options, change the decision itself: `decide "
+              f"edit {d['id']}` (--title, --context, -o to add an option, --drop-option, --depends-on) or `decide fill "
+              f"{d['id']} -o ID` (an option's --label, --describe, --attr).", file=sys.stderr)
 
 
 def cmd_goal_wait(args):
@@ -888,10 +918,43 @@ def cmd_after(args):
         target["prompt"] = args.prompt
     w = c.call("POST", "/api/waits", {"on": args.ids, "resume": target})
     print(w["id"] if args.quiet else _wait_summary(w))
+    if nudge := _dependency_nudge(c, [x for x in w["subjects"] if x["kind"] == "decision" and not x["settled"]]):
+        print(nudge, file=sys.stderr)
+
+
+def _dependency_nudge(c: Client, open_: list[dict]) -> str | None:
+    """Open decisions waited for together with no dependency between them: the user may answer them in any order.
+    Asks the agent to think through whether one hangs on another, and how to say so."""
+    if len(open_) < 2:
+        return None
+    ds = {x["id"]: c.call("GET", f"/api/decisions/{x['id']}") for x in open_}
+    group = {i: i for i in ds}  # union-find over the dependencies among them
+    find = lambda i: i if group[i] == i else find(group[i])
+    for i, d in ds.items():
+        for x in d["depends_on"]:
+            if x["decision"] in ds:
+                group[find(i)] = find(x["decision"])
+    apart = {}
+    for i in ds:
+        apart.setdefault(find(i), []).append(i)
+    if len(apart) < 2:
+        return None
+    firsts = [ids[0] for ids in apart.values()]
+    up, down = ds[firsts[0]], ds[firsts[1]]
+    opt = next((o["id"] for o in up["options"] if not o["excluded"]), "OPTION")
+    names = ", ".join(f'{i} "{ds[i]["title"]}"' for i in firsts)
+    return (f"Before you end your turn, think through whether these depend on each other: {names} are open side "
+            f"by side, with no dependency between them, so the user may answer them in any order. If one's answer "
+            f"could change another's options, or make it moot, say so: the user then gets them in order, and the one "
+            f"that depends is told whenever the other is edited.\n"
+            f"  decide edit {down['id']} --depends-on {up['id']}        any outcome of {up['id']} matters to {down['id']}\n"
+            f"  decide edit {down['id']} --depends-on {up['id']}={opt}  {down['id']} only applies if {up['id']} picks {opt}\n"
+            f"If two only make sense together, merge them into one decision whose options are the combinations. If "
+            f"they're independent, there's nothing to do.")
 
 
 # What a live wait on several things acts on unless --on says otherwise: what needs an answer while they're open.
-WAIT_ACT_ON = "decision.told,goal.told,attributes.requested,options.suggested"
+WAIT_ACT_ON = "decision.told,goal.told,attributes.requested,options.suggested,dependency.edited"
 
 
 def _wait_many(args, ids: list[str]):
@@ -936,6 +999,8 @@ def _wait_many(args, ids: list[str]):
                     print(f"event: {ev['type']} on {subject}")
                     if ev["type"] in TOLD_EVENTS:
                         print(f"{ev['actor']} commented, for you: {ev['data']['text']}")
+                    if ev["type"] == "dependency.edited":
+                        print(_upstream_lines([ev["data"]]) + "\n" + _upstream_check(subject))
                     if subject.startswith("D-"):
                         print(_summary(c.call("GET", f"/api/decisions/{subject}")))
                     print("\nWhere they all stand:\n" + "\n".join(_subject_line(x) for x in now))
@@ -958,7 +1023,8 @@ def cmd_wait(args):
     """
     if len(args.id) > 1 or not re.fullmatch(r"(?i)(d-?)?\d+", args.id[0]):
         return _wait_many(args, args.id)
-    args.id, args.on = args.id[0], args.on or "decision.resolved,decision.cancelled,decision.expired,decision.told"
+    args.id, args.on = args.id[0], args.on or ("decision.resolved,decision.cancelled,decision.expired,decision.told,"
+                                               "dependency.edited")
     c = Client()
     types = args.on.split(",")
     deadline = time.monotonic() + args.timeout if args.timeout else None
@@ -992,6 +1058,8 @@ def cmd_wait(args):
         print(f"event: {etype}")
         if etype == "decision.told":
             print(f"{res['event']['actor']} commented, for you: {res['event']['data']['text']}")
+        if etype == "dependency.edited":
+            print(_upstream_lines([res["event"]["data"]]) + "\n" + _upstream_check(d["id"]))
         print(_summary(d))
         if d["status"] == "open":
             print(f"\nto keep waiting: decide wait {d['id']} --on {args.on} --after {res['cursor']}")
@@ -1300,10 +1368,39 @@ def _comment_lines(state: dict) -> str:
     return "\n".join(f'- {c["actor"]}: {c["text"]}' for c in state.get("comments") or [])
 
 
+def _upstream_lines(updates: list[dict]) -> str:
+    """Edits to decisions this one depends on (`dependency.edited` data), as an agent reads them."""
+    return "\n".join(f'{u["decision"]} "{u["title"]}", edited by {u["by"]}:\n' + "\n".join("  " + x for x in u["diff"])
+                     for u in updates)
+
+
+def _upstream_check(did: str) -> str:
+    return (f'Check that {did} still asks the right question, with the right options, given that: its context, its '
+            f'options, and the options its dependency names (`decide get {did}` shows them). If it doesn\'t, change '
+            f'{did} itself now (`decide edit {did} --context … -o … --drop-option …`, `decide fill {did} -o ID --label '
+            f'…`), not in a comment: the user decides from the page. If it still fits, leave it.')
+
+
+def _upstream_prompt(d: dict) -> str:
+    """What the session behind a decision is told when one it depends on was edited while both are open."""
+    st, did = d["resume_state"], d["id"]
+    out = (f'[decisions] {did} "{d["title"]}" depends on a decision that was edited while both are still open:\n'
+           f'{_upstream_lines(st.get("updates") or [])}\n\n{_upstream_check(did)}')
+    if st.get("comments"):
+        out += (f"\n\nThe user also sent you comments on {did} that you haven't heard yet; do what they ask:\n"
+                f"{_comment_lines(st)}")
+    if st.get("also"):
+        return out + "\n\nThere's also this, which you haven't heard yet:\n\n" + _decision_news(d)
+    return out + (f'\n\nIt\'s undecided: don\'t act on it yet. Then end your turn without waiting: you\'ll be '
+                  f'resumed when it\'s decided. Full details: `decide get {did} --json`.')
+
+
 def _resume_prompt(d: dict) -> str:
-    """What the session that asked is told: the outcome, a request to fill values in, or comments the user sent
-    it, with whatever of the first two it hasn't heard yet."""
+    """What the session that asked is told: the outcome, a request to fill values in, an edit to a decision it
+    depends on, or comments the user sent it, with whatever of the first two it hasn't heard yet."""
     st = d["resume_state"]
+    if st["trigger"] == "dependency.edited":
+        return _upstream_prompt(d)
     if st["trigger"] != "decision.told":
         news = _decision_news(d)
         if st.get("comments"):
@@ -1311,6 +1408,9 @@ def _resume_prompt(d: dict) -> str:
         return news
     head = (f'[decisions] {d["id"]} "{d["title"]}": the user commented on the decision as a whole, for you:\n'
             f'{_comment_lines(st)}\n\n')
+    if st.get("updates"):
+        head += (f'A decision it depends on was also edited, which you haven\'t heard yet:\n'
+                 f'{_upstream_lines(st["updates"])}\n{_upstream_check(d["id"])}\n\n')
     if st.get("also"):
         return head + "Do what it asks. There's also this, which you haven't heard yet:\n\n" + _decision_news(d)
     reply = f'If it needs an answer in words, reply with `decide comment {d["id"]} "…"`.'
@@ -1951,7 +2051,7 @@ def cmd_resumer_run(args):
                                           for a in dict.fromkeys([*agents.AGENTS, *overrides]))
     types = ",".join(["decision.resolved", *([] if args.no_expired else ["decision.expired"]),
                       *([] if args.no_fill else FILL_TRIGGERS), *([] if args.no_proofs else ["proof.requested"]),
-                      *PROOF_RESUME_TRIGGERS, *TOLD_EVENTS, "wait.done"])
+                      *PROOF_RESUME_TRIGGERS, *TOLD_EVENTS, "wait.done", "dependency.edited"])
 
     def wake_up(wake: dict):
         dirs = _resume_dirs(wake["resume"])
@@ -2032,7 +2132,8 @@ def cmd_resumer_run(args):
                     skip = _skip_live(client, _subject_path(ev["data"]["by"]), {"type": ev["data"]["by_event"]})
             else:
                 d = client.call("GET", f"/api/decisions/{ev['decision_id']}")
-                if d.get("resume_state"):
+                # Nothing to tell (`armed`): e.g. an edit upstream that this session made itself.
+                if (d.get("resume_state") or {}).get("trigger"):
                     wake = _decision_wakeup(d)
                     skip = (_skip_fill(client, d) if ev["type"] in FILL_TRIGGERS else
                             _skip_live(client, wake["path"], ev))
@@ -2608,10 +2709,18 @@ def _main(argv):
     s.add_argument("--cwd", metavar="DIR", help="directory to resume the session in (default: the current one)")
     s.set_defaults(fn=cmd_create)
 
-    s = sub.add_parser("edit", help="change a decision's title, context, visuals, deadline or resume target")
+    s = sub.add_parser("edit", help="change what a decision asks while it's open (title, context, options, what it "
+                                    "depends on, visuals), its deadline or resume target. Decisions that depend on it "
+                                    "are told what changed")
     s.add_argument("id")
     s.add_argument("--title")
     s.add_argument("--context")
+    _option_flags(s, "label")
+    s.add_argument("--drop-option", action="append", metavar="ID", help="remove an option (repeatable)")
+    s.add_argument("--depends-on", action="append", metavar="D-N[=OPT,...]",
+                   help="lock it until decision D-N is decided; with =OPT,... it only applies if D-N picks one of those "
+                        "options, and is cancelled otherwise (repeatable; replaces what it said about D-N before)")
+    s.add_argument("--drop-depends-on", action="append", metavar="D-N", help="stop depending on D-N (repeatable)")
     s.add_argument("--visual", action="append", metavar="PATH[=CAPTION]",
                    help="add an image or HTML page, or replace the one at the same path (repeatable)")
     s.add_argument("--drop-visual", action="append", metavar="PATH", help="remove a visual (repeatable)")
@@ -2752,7 +2861,7 @@ def _main(argv):
                    help="a decision; or several decisions and goals (or a wait, W-3), to wait until every decision is "
                         "closed and every goal achieved or abandoned")
     s.add_argument("--on", help="comma-separated event types to wake on. One decision: default "
-                                "decision.resolved,decision.cancelled,decision.expired,decision.told; add "
+                                "decision.resolved,decision.cancelled,decision.expired,decision.told,dependency.edited; add "
                                 "attributes.requested,options.suggested. Several: what ends the wait early, default "
                                 f"{WAIT_ACT_ON}")
     s.add_argument("--after", type=int, help="only events after this cursor (from a previous wait)")
@@ -2788,7 +2897,7 @@ def _main(argv):
 
     s = sub.add_parser("watch", help="wait for a decision via its own throwaway webhook; optionally run a command")
     s.add_argument("id")
-    s.add_argument("--on", default="decision.resolved,decision.cancelled,decision.expired,decision.told",
+    s.add_argument("--on", default="decision.resolved,decision.cancelled,decision.expired,decision.told,dependency.edited",
                    help="comma-separated event types, e.g. add attributes.requested,options.suggested")
     s.add_argument("--exec", help="shell command to run on the event; decision data is in DECISION_* env vars")
     s.add_argument("--forever", action="store_true", help="keep handling events instead of exiting after one")
@@ -2805,7 +2914,8 @@ def _main(argv):
     s.add_argument("text")
     s.set_defaults(fn=cmd_comment)
 
-    s = sub.add_parser("fill", help="set option attributes, e.g. answering an attribute request")
+    s = sub.add_parser("fill", help="change the options there are: their attributes (e.g. answering an attribute "
+                                    "request), label, description, link or picture")
     s.add_argument("id")
     _option_flags(s, "id")
     s.add_argument("--json", help='instead of the flags: a file, or - for stdin, with [{"id": ..., "attributes": {...}}] '

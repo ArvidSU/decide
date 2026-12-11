@@ -74,6 +74,11 @@ class Handler(BaseHTTPRequestHandler):
     def actor(self) -> str:
         return (self.headers.get("X-Actor") or "").strip()[:100] or "api"
 
+    @property
+    def session(self) -> str | None:
+        """The agent session the request comes from (`decide` sends it), so an edit isn't news for that session."""
+        return (self.headers.get("X-Session") or "").strip()[:200] or None
+
     def _scope(self) -> Scope | None:
         auth = self.headers.get("Authorization", "")
         supplied = auth[7:] if auth.startswith("Bearer ") else self.headers.get("X-Api-Key", "")
@@ -280,7 +285,7 @@ class Handler(BaseHTTPRequestHandler):
 
     @route("PATCH", "/api/decisions/([^/]+)")
     def update_decision(self, did):
-        return self.store.update_decision(did, self._body(), self.actor, self.scope)
+        return self.store.update_decision(did, self._body(), self.actor, self.scope, self.session)
 
     @route("GET", "/api/decisions/([^/]+)/markdown")
     def markdown(self, did):
@@ -312,7 +317,8 @@ class Handler(BaseHTTPRequestHandler):
         g = lambda k, d=None: self.qs.get(k, [d])[0]
         after = g("after")
         return self.store.wait_decision(
-            did, _types(self.qs, ["decision.resolved", "decision.cancelled", "decision.expired", "decision.told"]),
+            did, _types(self.qs, ["decision.resolved", "decision.cancelled", "decision.expired", "decision.told",
+                                  "dependency.edited"]),
             int(after) if after not in (None, "") else None,
             min(float(g("timeout", 60)), MAX_WAIT), self.actor, self.scope)
 
@@ -504,19 +510,19 @@ class Handler(BaseHTTPRequestHandler):
 
     @route("POST", "/api/decisions/([^/]+)/options")
     def add_options(self, did):
-        return 201, self.store.add_options(did, self._body(), self.actor, self.scope)
+        return 201, self.store.add_options(did, self._body(), self.actor, self.scope, self.session)
 
     @route("PATCH", "/api/decisions/([^/]+)/options")
     def update_options(self, did):
-        return self.store.update_options(did, self._body(), self.actor, self.scope)
+        return self.store.update_options(did, self._body(), self.actor, self.scope, self.session)
 
     @route("PATCH", "/api/decisions/([^/]+)/options/([^/]+)")
     def update_option(self, did, oid):
-        return self.store.update_option(did, oid, self._body(), self.actor, self.scope)
+        return self.store.update_option(did, oid, self._body(), self.actor, self.scope, self.session)
 
     @route("DELETE", "/api/decisions/([^/]+)/options/([^/]+)")
     def remove_option(self, did, oid):
-        return self.store.remove_option(did, oid, self.actor, self.scope)
+        return self.store.remove_option(did, oid, self.actor, self.scope, self.session)
 
     @route("POST", "/api/decisions/([^/]+)/exclude")
     def exclude(self, did):

@@ -388,6 +388,7 @@ DEFAULT_WEBHOOK_EVENTS = [
     "options.suggested",
     "decision.told",
     "goal.told",
+    "dependency.edited",
 ]
 STATUSES = ("open", "resolved", "cancelled", "expired")
 # The event that put a decision in each closed status. `expired` = nobody decided before due_at;
@@ -402,6 +403,12 @@ FILL_TRIGGERS = ("options.suggested", "attributes.requested")
 # only a listener that names it exactly hears it (`*` and `decision.*` don't). Comments from before this
 # distinction are all `decision.commented`, and nobody was told about them either.
 TOLD_EVENTS = ("decision.told", "goal.told")
+# A decision this one depends on was edited while both are open: its question, context or options changed. Logged
+# on the dependent with what changed (`diff`), it wakes the dependent's session to check it still fits, the way a
+# comment does, unless that session made the edit (`session`).
+UPSTREAM_EDITED = "dependency.edited"
+# The fields of a decision whose change is news for the decisions that depend on it.
+CONTENT_FIELDS = ("title", "context", "attributes", "min_select", "max_select", "visuals")
 QUIET_EVENTS = ("decision.commented", "goal.commented")
 DEADLINE_ACTOR = "deadline"
 # Actor for what a decision's dependencies do to it: cancel it when it no longer applies, unlock it.
@@ -844,6 +851,73 @@ def _resume(value) -> dict | None:
     return out | ({"add_dirs": list(dict.fromkeys(dirs))} if dirs else {})
 
 
+def _short(value, limit: int = 120) -> str:
+    text = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)
+    text = " ".join(str(text).split())
+    return text if len(text) <= limit else text[:limit - 1] + "…"
+
+
+def _text_diff(old: str | None, new: str | None, limit: int = 40) -> list[str]:
+    """A unified diff of two texts, without its file header, cut at `limit` lines."""
+    lines = list(difflib.unified_diff((old or "").splitlines(), (new or "").splitlines(), lineterm="", n=1))[2:]
+    return lines[:limit] + ([f"… {len(lines) - limit} more lines"] if len(lines) > limit else [])
+
+
+def _pick_rule(mn, mx) -> str:
+    return "any number" if mx is None and not mn else f"exactly {mn}" if mn == mx else (
+        f"at least {mn}" if mx is None else f"{mn} to {mx}")
+
+
+def _option_line(sign: str, o: dict, whose: str = "") -> str:
+    line = f'{sign} option "{o["id"]}": {o["label"]}{whose}'
+    if o.get("description"):
+        line += f" — {_short(o['description'], 160)}"
+    if o.get("attributes"):
+        line += "  (" + ", ".join(f"{k}={_short(v, 40)}" for k, v in o["attributes"].items()) + ")"
+    return line
+
+
+def decision_edit_diff(changes: dict) -> list[str]:
+    """What an edit (`decision.updated` changes) changed in what's being decided, as lines for an agent to read.
+    Changes elsewhere (the deadline, tags, the resume target) aren't news for the decisions that depend on it."""
+    out = []
+    if "title" in changes:
+        out.append(f'title: "{changes["title"][0]}" → "{changes["title"][1]}"')
+    if "context" in changes:
+        out += ["context:", *("  " + line for line in _text_diff(*changes["context"]))]
+    if "attributes" in changes:
+        old, new = changes["attributes"]
+        for k in sorted(set(old) | set(new)):
+            if old.get(k) != new.get(k):
+                out.append(f"attribute {k}: " + ("removed" if k not in new else "added" if k not in old else
+                                                  f"{_short(old[k])} → {_short(new[k])}"))
+    if "min_select" in changes or "max_select" in changes:
+        mn, mx = changes.get("min_select"), changes.get("max_select")
+        out.append(f"pick: {_pick_rule(mn[0], mx[0])} → {_pick_rule(mn[1], mx[1])}")
+    if "visuals" in changes:
+        old, new = ({v["path"]: v["sha256"] for v in side} for side in changes["visuals"])
+        out += [f"+ visual {p}" for p in new if p not in old] + [f"- visual {p}" for p in old if p not in new] + [
+            f"~ visual {p} changed" for p in new if p in old and old[p] != new[p]]
+    return out
+
+
+def options_edit_diff(changes: dict, labels: dict) -> list[str]:
+    """What patches to options ({id: changes}) changed, as lines for an agent to read."""
+    out = []
+    for oid, ch in changes.items():
+        name = f'option "{oid}" ({labels.get(oid, oid)})'
+        if "label" in ch:
+            out.append(f'option "{oid}": label "{ch["label"][0]}" → "{ch["label"][1]}"')
+        if "description" in ch:
+            out += [f"{name}: description", *("  " + line for line in _text_diff(*ch["description"], limit=20))]
+        for f in ("url", "image"):
+            if f in ch:
+                out.append(f"{name}: {f} {_short(ch[f][0])} → {_short(ch[f][1])}")
+        for k, (a, b) in sorted((ch.get("attributes") or {}).items()):
+            out.append(f"{name}: {k} {_short(a, 60)} → {_short(b, 60)}")
+    return out
+
+
 class Store:
     def __init__(self, cfg: Config, path: str | None = None):
         self.cfg = cfg
@@ -1271,9 +1345,11 @@ class Store:
                 "SELECT * FROM events WHERE decision_id=? AND type=? ORDER BY seq DESC", (did, trigger))
                 if "resumer" not in json.loads(ev["data"]).get("silenced", ())), None)
         state = self._wake_state("decision_id", did, res["type"], res["seq"], res["ts"]) if res else {"status": "armed"}
-        if res and (w := self._holding_wait(did, json.loads(row["resume"]), res["type"], res["seq"])):
+        resume = json.loads(row["resume"])
+        if res and (w := self._holding_wait(did, resume, res["type"], res["seq"])):
             state = self._held_state(state, w)
-        return self._with_comments("decision_id", did, state, start)
+        return self._with_comments("decision_id", did, state, start,
+                                   resume["session_id"] if row["status"] == "open" else None)
 
     def _resumed(self, col: str, subject: str, trigger_seq: int):
         """The latest report on waking the session for event `trigger_seq`: a `resume.*` after it that names it
@@ -1295,14 +1371,20 @@ class Store:
                       "detail": json.loads(ev["data"])}
         return state
 
-    def _with_comments(self, col: str, subject: str, state: dict, after: int) -> dict:
+    def _with_comments(self, col: str, subject: str, state: dict, after: int, upstream_for: str | None = None) -> dict:
         """A comment sent to the agent (`*.told`) since `after`, and after what `state` is about, is the latest
-        thing to wake its session with. What it hadn't been woken with yet comes along (`also`), so one wake-up
-        tells it everything. `comments`: what was sent to it that it hasn't heard, since it was last woken (or
-        a live wait was left to hear it), while it's still to be woken."""
-        told = self.conn.execute(
-            f"SELECT * FROM events WHERE {col}=? AND type IN ('decision.told', 'goal.told') AND seq>? "
-            "ORDER BY seq DESC LIMIT 1", (subject, max(after, state.get("trigger_seq") or 0))).fetchone()
+        thing to wake its session with; so is an edit to a decision it depends on (`dependency.edited`), with
+        `upstream_for` the session to tell (None: not while it's closed), except an edit that session made itself.
+        What it hadn't been woken with yet comes along (`also`), so one wake-up tells it everything. `comments`
+        and `updates`: what was sent to it, and the edits upstream, that it hasn't heard since it was last woken
+        (or a live wait was left to hear it), while it's still to be woken."""
+        types = ("decision.told", "goal.told", *((UPSTREAM_EDITED,) if upstream_for else ()))
+        own = lambda r: r["type"] == UPSTREAM_EDITED and json.loads(r["data"]).get("session") == upstream_for
+        rows = lambda lo, hi=None: [r for r in self.conn.execute(
+            f"SELECT * FROM events WHERE {col}=? AND type IN ({','.join('?' * len(types))}) AND seq>?"
+            + (" AND seq<=?" if hi is not None else "") + " ORDER BY seq",
+            (subject, *types, lo, *((hi,) if hi is not None else ()))) if not own(r)]
+        told = (rows(max(after, state.get("trigger_seq") or 0)) or [None])[-1]
         if told:
             earlier = state
             state = self._wake_state(col, subject, told["type"], told["seq"], told["ts"])
@@ -1315,11 +1397,13 @@ class Store:
             heard = self.conn.execute(
                 f"SELECT COALESCE(MAX(seq), 0) FROM events WHERE {col}=? AND seq<? AND type IN "
                 "('resume.started', 'resume.manual', 'resume.skipped')", (subject, state["trigger_seq"])).fetchone()[0]
+            unheard = rows(heard, state["trigger_seq"])
             if comments := [{"seq": r["seq"], "ts": r["ts"], "actor": r["actor"], "text": json.loads(r["data"])["text"]}
-                            for r in self.conn.execute(
-                                f"SELECT * FROM events WHERE {col}=? AND type IN ('decision.told', 'goal.told') AND "
-                                "seq>? AND seq<=? ORDER BY seq", (subject, heard, state["trigger_seq"]))]:
+                            for r in unheard if r["type"] != UPSTREAM_EDITED]:
                 state["comments"] = comments
+            if updates := [{"seq": r["seq"], "ts": r["ts"]} | json.loads(r["data"])
+                           for r in unheard if r["type"] == UPSTREAM_EDITED]:
+                state["updates"] = [{k: v for k, v in u.items() if k != "session"} for u in updates]
         return state
 
     @staticmethod
@@ -1454,10 +1538,16 @@ class Store:
                      "goals": [g["goal"] for g in d["goals"]]})
         return out
 
-    def update_decision(self, raw_id: str, body: dict, actor: str, scope: Scope = ALL) -> dict:
+    def update_decision(self, raw_id: str, body: dict, actor: str, scope: Scope = ALL, session: str | None = None) -> dict:
+        """Edit fields; also `add_options` (as POST /options) and `remove_options` (ids), so one edit of what's
+        being decided is one piece of news for the decisions that depend on it."""
         did = norm_id(raw_id)
         with self.tx():
             row = self._decision_row(did, scope)
+            news = []
+            # Options go before the visuals they show are removed, and are added after the visuals they show.
+            for oid in _opt_type(body, "remove_options", list, []):
+                news += self._remove_option(did, str(oid), actor)
             changes = {}
             sets = {}
             for field, kinds in (("title", str), ("context", str), ("source", str), ("due_at", str)):
@@ -1543,7 +1633,22 @@ class Store:
                 # Dropping the last dependency it was waiting on lets it be decided now.
                 if "depends_on" in changes and row["status"] == "open" and was_waiting and not self._open_upstreams(did):
                     self._unlock(did, None)
+            if body.get("add_options"):
+                news += self._add_options(did, _opt_type(body, "add_options", list), actor)
+            self._tell_dependents(did, actor, session, decision_edit_diff(changes) + news)
             return self._decision_dict(did)
+
+    def _tell_dependents(self, did: str, actor: str, session: str | None, diff: list[str]):
+        """`did` was just edited (`diff`): while it's open, each open decision that depends on it logs
+        `dependency.edited` with what changed, which wakes that decision's session to check it still fits."""
+        row = self._decision_row(did)
+        if not diff or row["status"] != "open":
+            return
+        for (dep,) in self.conn.execute("SELECT decision_id FROM dependencies WHERE depends_on=? ORDER BY decision_id",
+                                        (did,)).fetchall():
+            if self._decision_row(dep)["status"] == "open":
+                self._event(dep, UPSTREAM_EDITED, DEPENDENCY_ACTOR, {"decision": did, "title": row["title"], "by": actor,
+                                                                     "diff": diff} | ({"session": session} if session else {}))
 
     def resolve(self, raw_id: str, body: dict, actor: str, scope: Scope = ALL) -> dict:
         did = norm_id(raw_id)
@@ -3190,23 +3295,28 @@ class Store:
         self.conn.execute("UPDATE decisions SET next_option=? WHERE id=?", (nxt, did))
         return added
 
-    def add_options(self, raw_id: str, body, actor: str, scope: Scope = ALL) -> dict:
+    def add_options(self, raw_id: str, body, actor: str, scope: Scope = ALL, session: str | None = None) -> dict:
         did = norm_id(raw_id)
         items = body if isinstance(body, list) else body.get("options", [body])
         with self.tx():
             self._decision_row(did, scope)
-            added = self._insert_options(did, items, actor)
-            self._touch(did)
-            opts = [self._option_dict(r) for r in self.conn.execute(
-                f"SELECT * FROM options WHERE decision_id=? AND id IN ({','.join('?' * len(added))})",
-                (did, *added))] if added else []
-            # Options the user suggested ask the requester to fill them in, so they get their own event.
-            suggested = [o for o in opts if o["suggested_by"]]
-            if len(suggested) < len(opts) or not opts:
-                self._event(did, "options.added", actor, {"options": [o for o in opts if not o["suggested_by"]]})
-            if suggested:
-                self._event(did, "options.suggested", actor, {"options": suggested})
+            self._tell_dependents(did, actor, session, self._add_options(did, items, actor))
             return self._decision_dict(did)
+
+    def _add_options(self, did: str, items: list, actor: str) -> list[str]:
+        """Add options and log them; returns what changed, for the decisions that depend on it."""
+        added = self._insert_options(did, items, actor)
+        self._touch(did)
+        opts = [self._option_dict(r) for r in self.conn.execute(
+            f"SELECT * FROM options WHERE decision_id=? AND id IN ({','.join('?' * len(added))})",
+            (did, *added))] if added else []
+        # Options the user suggested ask the requester to fill them in, so they get their own event.
+        suggested = [o for o in opts if o["suggested_by"]]
+        if len(suggested) < len(opts) or not opts:
+            self._event(did, "options.added", actor, {"options": [o for o in opts if not o["suggested_by"]]})
+        if suggested:
+            self._event(did, "options.suggested", actor, {"options": suggested})
+        return [_option_line("+", o, " (the user's own)" if o["suggested_by"] else "") for o in opts]
 
     def _apply_option_patch(self, did: str, oid: str, patch: dict) -> dict | None:
         row = self.conn.execute("SELECT * FROM options WHERE decision_id=? AND id=?", (did, oid)).fetchone()
@@ -3245,7 +3355,11 @@ class Store:
             (*sets.values(), did, oid))
         return changes
 
-    def update_option(self, raw_id: str, oid: str, patch: dict, actor: str, scope: Scope = ALL) -> dict:
+    def _option_labels(self, did: str) -> dict:
+        return dict(self.conn.execute("SELECT id, label FROM options WHERE decision_id=?", (did,)).fetchall())
+
+    def update_option(self, raw_id: str, oid: str, patch: dict, actor: str, scope: Scope = ALL,
+                      session: str | None = None) -> dict:
         did = norm_id(raw_id)
         with self.tx():
             self._decision_row(did, scope)
@@ -3253,9 +3367,10 @@ class Store:
             if changes:
                 self._touch(did)
                 self._event(did, "options.updated", actor, {"options": {oid: changes}})
+                self._tell_dependents(did, actor, session, options_edit_diff({oid: changes}, self._option_labels(did)))
             return self._decision_dict(did)
 
-    def update_options(self, raw_id: str, body, actor: str, scope: Scope = ALL) -> dict:
+    def update_options(self, raw_id: str, body, actor: str, scope: Scope = ALL, session: str | None = None) -> dict:
         """Bulk patch: [{id, attributes?, label?, ...}]. Handy for filling requested attributes."""
         did = norm_id(raw_id)
         items = body if isinstance(body, list) else body.get("options")
@@ -3273,19 +3388,25 @@ class Store:
             if all_changes:
                 self._touch(did)
                 self._event(did, "options.updated", actor, {"options": all_changes})
+                self._tell_dependents(did, actor, session, options_edit_diff(all_changes, self._option_labels(did)))
             return self._decision_dict(did)
 
-    def remove_option(self, raw_id: str, oid: str, actor: str, scope: Scope = ALL) -> dict:
+    def remove_option(self, raw_id: str, oid: str, actor: str, scope: Scope = ALL, session: str | None = None) -> dict:
         did = norm_id(raw_id)
         with self.tx():
             self._decision_row(did, scope)
-            row = self.conn.execute("SELECT * FROM options WHERE decision_id=? AND id=?", (did, oid)).fetchone()
-            if not row:
-                raise ApiError(404, f"no option {oid!r} in {did}")
-            self.conn.execute("DELETE FROM options WHERE decision_id=? AND id=?", (did, oid))
-            self._touch(did)
-            self._event(did, "option.removed", actor, {"option": self._option_dict(row)})
+            self._tell_dependents(did, actor, session, self._remove_option(did, oid, actor))
             return self._decision_dict(did)
+
+    def _remove_option(self, did: str, oid: str, actor: str) -> list[str]:
+        row = self.conn.execute("SELECT * FROM options WHERE decision_id=? AND id=?", (did, oid)).fetchone()
+        if not row:
+            raise ApiError(404, f"no option {oid!r} in {did}")
+        self.conn.execute("DELETE FROM options WHERE decision_id=? AND id=?", (did, oid))
+        self._touch(did)
+        option = self._option_dict(row)
+        self._event(did, "option.removed", actor, {"option": option})
+        return [_option_line("-", option)]
 
     def set_excluded(self, raw_id: str, body: dict, excluded: bool, actor: str, scope: Scope = ALL) -> dict:
         did = norm_id(raw_id)
