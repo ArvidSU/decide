@@ -1947,7 +1947,7 @@ def _run_resume(client: Client, w: dict, command: str | None, log_dir: str, runs
         report("started", pid=proc.pid, log=log)
         print(f"[resumer] {w['id']}: resuming {agent} session {w['resume']['session_id']} (pid {proc.pid}, log {log})",
               flush=True)
-        runs.running[w["resume"]["session_id"]] = {"id": w["id"], "pid": proc.pid, "since": now_iso()}
+        runs.running[w["resume"]["session_id"]] = {"id": w["id"], "pid": proc.pid, "since": now_iso(), "agent": agent}
         try:
             code = proc.wait()
         finally:
@@ -1970,6 +1970,13 @@ def _run_resume(client: Client, w: dict, command: str | None, log_dir: str, runs
     report("finished" if code == 0 else "failed", exit_code=code, log=log, output_tail=tail)
     print(f"[resumer] {w['id']}: exited {code}", flush=True)
     return {"id": w["id"], "prompt": w["prompt"], "log": log, "output": output[-3000:], "exit_code": code}
+
+
+def _run_reports(runs: _Runs) -> list[dict]:
+    """The runs going on here, with what each session's transcript says it's doing, for the heartbeat: the pages
+    show it while the run lasts."""
+    return [{"id": r["id"], "pid": r["pid"], "since": r["since"], "session_id": sid}
+            | (agents.activity(r.get("agent", ""), sid) or {}) for sid, r in list(runs.running.items())]
 
 
 def _clock(ts: float) -> str:
@@ -2281,7 +2288,7 @@ def cmd_resumer_run(args):
             try:
                 beat = client.call("POST", "/api/resumer/heartbeat",
                                    {"pid": os.getpid(), "machine": me, "command": described, "build": update.running,
-                                    "commit": update.commit})
+                                    "commit": update.commit, "runs": _run_reports(runs)})
                 last_beat = time.monotonic()
                 if (checked := _check_cursor(cursor, log, beat)) != (cursor, log):
                     cursor, log = checked
@@ -2582,7 +2589,7 @@ def cmd_resumer_uninstall(args):
 
 
 def cmd_hook_prompt(args):
-    turns.run_hook()
+    turns.run_hook(Client().url)
 
 
 def cmd_resumer_status(args):

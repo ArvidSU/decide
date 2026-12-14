@@ -168,15 +168,10 @@ def detect_permissions(agent: str, session_id: str) -> str | None:
     """What the session may do right now, as the agent records it in the session's transcript: Claude Code's
     permission mode (default, acceptEdits, auto, plan, bypassPermissions, …), Codex's sandbox mode (read-only,
     workspace-write, danger-full-access). None if the transcript isn't on this machine or doesn't say."""
-    if not session_id or "/" in session_id or session_id.startswith("."):
-        return None
+    files = _transcripts(agent, session_id)
     if agent == "claude-code":
-        home = os.environ.get("CLAUDE_CONFIG_DIR") or os.path.expanduser("~/.claude")
-        files = glob.glob(os.path.join(glob.escape(home), "projects", "*", glob.escape(session_id) + ".jsonl"))
         found = _last(files, re.compile(rb'"permissionMode"\s*:\s*"([^"]+)"'))
     elif agent == "codex":
-        home = os.environ.get("CODEX_HOME") or os.path.expanduser("~/.codex")
-        files = glob.glob(os.path.join(glob.escape(home), "sessions", "*", "*", "*", f"*{glob.escape(session_id)}.jsonl"))
         # Older Codex writes the sandbox policy; newer a permission profile (":workspace", …).
         found = _last(files, re.compile(rb'"(?:sandbox_policy"\s*:\s*\{\s*"type"|active_permission_profile"\s*:\s*'
                                         rb'\{\s*"id")\s*:\s*"([^"]+)"'))
@@ -185,6 +180,115 @@ def detect_permissions(agent: str, session_id: str) -> str | None:
     else:
         return None
     return found if found and PERMISSIONS.fullmatch(found) else None
+
+
+def _transcripts(agent: str, session_id: str) -> list[str]:
+    """The files on this machine the agent keeps the session's transcript in."""
+    if not session_id or "/" in session_id or session_id.startswith("."):
+        return []
+    if agent == "claude-code":
+        home = os.environ.get("CLAUDE_CONFIG_DIR") or os.path.expanduser("~/.claude")
+        return glob.glob(os.path.join(glob.escape(home), "projects", "*", glob.escape(session_id) + ".jsonl"))
+    if agent == "codex":
+        home = os.environ.get("CODEX_HOME") or os.path.expanduser("~/.codex")
+        return glob.glob(os.path.join(glob.escape(home), "sessions", "*", "*", "*", f"*{glob.escape(session_id)}.jsonl"))
+    return []
+
+
+ACTIVITY_TAIL = 1 << 20  # bytes at the end of a transcript to look at for what the session did last
+
+
+def _tool_text(name: str, args) -> str:
+    """A tool call in a line: what its caller said it does, else the command it runs, else its name."""
+    if isinstance(args, str):
+        try:
+            args = json.loads(args)
+        except ValueError:
+            args = {}
+    if not isinstance(args, dict):
+        args = {}
+    cmd = args.get("command") or args.get("cmd")
+    cmd = " ".join(map(str, cmd)) if isinstance(cmd, list) else cmd
+    text = args.get("description") or cmd or args.get("file_path") or args.get("path") or args.get("url") or ""
+    text = " ".join(str(text).split())
+    return f"{name}: {text}" if text and name not in ("Bash", "shell", "exec_command") else text or name
+
+
+def activity(agent: str, session_id: str) -> dict | None:
+    """What the session's transcript says it did last: {"at": when it last wrote to it (ISO), "said": the latest
+    thing it wrote to the user, "doing": the tool call it is in the middle of, if any, "waiting": the background
+    tasks it started that haven't ended (Claude Code's)}. Claude Code's and Codex's transcripts. None if the
+    session's transcript isn't on this machine."""
+    files = _transcripts(agent, session_id)
+    if not files:
+        return None
+    path = max(files, key=os.path.getmtime)
+    try:
+        mtime = os.path.getmtime(path)
+        with open(path, "rb") as fh:
+            size = fh.seek(0, os.SEEK_END)
+            fh.seek(max(0, size - ACTIVITY_TAIL))
+            lines = fh.read().splitlines()[1 if size > ACTIVITY_TAIL else 0:]
+    except OSError:
+        return None
+    said, calls, done, background, ended, tasks = None, {}, set(), {}, set(), {}
+    for line in lines:
+        if b"<task-notification>" in line:  # a background task ended; the notification names the call
+            ended.update(m.decode() for m in re.findall(rb"<tool-use-id>([\w-]+)</tool-use-id>", line))
+        try:
+            e = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(e, dict):
+            continue
+        msg = e.get("message") if isinstance(e.get("message"), dict) else {}
+        payload = e.get("payload") if isinstance(e.get("payload"), dict) else {}
+        blocks = msg.get("content") if isinstance(msg.get("content"), list) else []
+        if e.get("type") == "assistant":  # Claude Code
+            for b in blocks:
+                if not isinstance(b, dict):
+                    continue
+                if b.get("type") == "text" and b.get("text", "").strip():
+                    said = b["text"]
+                elif b.get("type") == "tool_use" and b.get("name") == "TaskStop":  # ends a background task
+                    ended.add(tasks.get(str((b.get("input") or {}).get("task_id"))))
+                elif b.get("type") == "tool_use" and b.get("id"):
+                    text = _tool_text(str(b.get("name") or "tool"), b.get("input"))
+                    if isinstance(b.get("input"), dict) and b["input"].get("run_in_background"):
+                        background[b["id"]] = text
+                    else:
+                        calls[b["id"]] = text
+        elif e.get("type") == "user":
+            for b in blocks:
+                if isinstance(b, dict) and b.get("type") == "tool_result":
+                    done.add(b.get("tool_use_id"))
+                    if b.get("tool_use_id") in background and (m := re.search(r"in background with ID: (\w+)",
+                                                                                json.dumps(b.get("content")))):
+                        tasks[m.group(1)] = b["tool_use_id"]
+        elif e.get("type") == "response_item":  # Codex
+            kind = payload.get("type")
+            if kind == "message" and payload.get("role") == "assistant":
+                text = "".join(c.get("text", "") for c in payload.get("content") or [] if isinstance(c, dict))
+                said = text if text.strip() else said
+            elif kind in ("function_call", "custom_tool_call", "local_shell_call") and payload.get("call_id"):
+                calls[payload["call_id"]] = _tool_text(str(payload.get("name") or "shell"),
+                                                       payload.get("arguments") or payload.get("input")
+                                                       or payload.get("action"))
+            elif kind in ("function_call_output", "custom_tool_call_output", "local_shell_call_output"):
+                done.add(payload.get("call_id"))
+    doing = next((text for cid, text in reversed(calls.items()) if cid not in done), None)
+    at = datetime.fromtimestamp(mtime, ZoneInfo("UTC")).isoformat(timespec="seconds").replace("+00:00", "Z")
+    # A background call's result comes at once, saying it started: only the notification says it ended.
+    waiting = [_squeeze(text, 200) for cid, text in background.items() if cid not in ended][-3:]
+    return {"at": at, "said": _squeeze(said, 600), "doing": _squeeze(doing, 300), "waiting": waiting}
+
+
+def _squeeze(text: str | None, n: int) -> str | None:
+    """`text` on fewer lines, its first `n` characters."""
+    if not text or not text.strip():
+        return None
+    text = re.sub(r"\n\s*\n+", "\n", text.strip())
+    return text if len(text) <= n else text[:n].rstrip() + "…"
 
 
 def _last(files: list[str], pattern: re.Pattern) -> str | None:

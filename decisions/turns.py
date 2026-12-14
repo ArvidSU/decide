@@ -20,6 +20,8 @@ import shlex
 import subprocess
 import sys
 import time
+import urllib.parse
+from datetime import datetime
 
 from . import agents, config
 
@@ -156,20 +158,54 @@ def _clip(text: str, n: int, end: bool = False) -> str:
     return text if len(text) <= n else ("…" + text[-n:] if end else text[:n] + "…")
 
 
-def prompt_hook(event: dict) -> dict | None:
+def _ago(iso: str | None) -> str | None:
+    """How long ago an ISO time was, in words: "40 s", "12 min", "1 h 5 min"."""
+    try:
+        secs = max(0, int(time.time() - datetime.fromisoformat(str(iso).replace("Z", "+00:00")).timestamp()))
+    except ValueError:
+        return None
+    if secs < 60:
+        return f"{secs} s"
+    h, m = divmod(secs // 60, 60)
+    return f"{h} h {m} min" if h else f"{m} min"
+
+
+def doing_text(act: dict | None) -> str:
+    """What a session's transcript says it's doing (`agents.activity`), in a sentence or two; "" if nothing."""
+    if not act:
+        return ""
+    parts, ago = [], _ago(act.get("at"))
+    if act.get("said"):
+        parts.append(f"It last wrote{f' {ago} ago' if ago else ''}: \u201c{act['said']}\u201d")
+    elif ago:
+        parts.append(f"It last wrote to its transcript {ago} ago.")
+    if act.get("doing"):
+        parts.append(f"It's running: {act['doing']}.")
+    if act.get("waiting"):
+        parts.append(f"It waits on: {'; '.join(act['waiting'])}.")
+    return " ".join(p if p.endswith((".", "\u201d")) else p + "." for p in parts)
+
+
+def prompt_hook(event: dict, url: str | None = None) -> dict | None:
     """What the `UserPromptSubmit` hook answers a prompt typed into a session (`event` is what Claude Code sends
-    it): turn it away while a run of the resumer's goes on in the same session, or bring in what runs that ended
-    while the session was open here did. None: nothing to say."""
+    it): turn it away while a run of the resumer's goes on in the same session, saying what that run is doing, or
+    bring in what runs that ended while the session was open here did. `url`: the server's, to link the session's
+    page. None: nothing to say."""
     sid = event.get("session_id")
     if os.environ.get(RUN_ENV) or not isinstance(sid, str) or not sid:
         return None
     if run := holding(sid):
-        where = f"; its output goes to {run['log']}" if run.get("log") else ""
+        took = _ago(run.get("since"))
+        doing = doing_text(agents.activity("claude-code", sid))
+        follow = [f"at {url.rstrip('/')}/s/{urllib.parse.quote(sid, safe='')}"] if url else []
+        follow += [f"in {run['log']}"] if run.get("log") else []
         return {"decision": "block", "reason":
-                f"Decisions is resuming this session in the background right now, with {run['id']} (pid "
-                f"{run['pid']}, since {run['since']}{where}). Two turns at once would work in the same "
-                f"conversation and files, so your message wasn't sent. Send it again once that run is done: "
-                f"this session is then told what it did."}
+                f"Decisions is running this session in the background right now, for {run['id']} (pid "
+                f"{run['pid']}, since {run['since']}{f', {took} ago' if took else ''}). "
+                f"{doing + ' ' if doing else ''}"
+                f"Two turns at once would work in the same conversation and files, so your message wasn't sent. "
+                f"Send it again once that run is done: this session is then told what it did."
+                f"{' Follow the run ' + ' or '.join(follow) + '.' if follow else ''}"}
     if not (window := _window(sid)) or not (news := _unheard(sid, window)):
         return None
     parts = ["[decisions] While this session was open here, the Decisions resumer ran it in the background. "
@@ -184,10 +220,10 @@ def prompt_hook(event: dict) -> dict | None:
                              f"that did."}
 
 
-def run_hook() -> None:
+def run_hook(url: str | None = None) -> None:
     """`decide hook prompt`: read the event from stdin, answer on stdout. Never fails a prompt over itself."""
     try:
-        answer = prompt_hook(json.load(sys.stdin))
+        answer = prompt_hook(json.load(sys.stdin), url)
     except Exception:
         answer = None
     if answer:

@@ -719,6 +719,43 @@ class DecisionsTest(unittest.TestCase):
             else:
                 os.environ["CLAUDE_CONFIG_DIR"] = old
 
+    def test_a_sessions_transcript_says_what_it_is_doing(self):
+        from decisions import agents
+        claude, codex = os.path.join(self.tmp, "claude-act"), os.path.join(self.tmp, "codex-act")
+        os.makedirs(os.path.join(claude, "projects", "p"))
+        os.makedirs(os.path.join(codex, "sessions", "2026", "12", "14"))
+        a = lambda *blocks: {"type": "assistant", "message": {"content": list(blocks)}}
+        u = lambda *blocks: {"type": "user", "message": {"content": list(blocks)}}
+        bash = lambda i, cmd, **x: {"type": "tool_use", "id": i, "name": "Bash", "input": {"command": cmd} | x}
+        result = lambda i, text="ok": {"type": "tool_result", "tool_use_id": i, "content": text}
+        bg = lambda i, task, desc: [a(bash(i, "gh run watch", description=desc, run_in_background=True)),
+                                    u(result(i, f"Command running in background with ID: {task}. Output is ..."))]
+        lines = [a({"type": "text", "text": "Tagging beta1."}), *bg("b1", "k1", "Watch rc1"), *bg("b2", "k2", "Poll"),
+                 *bg("b3", "k3", "Watch beta1"),
+                 {"type": "queue-operation", "content": "<task-notification>\n<task-id>k1</task-id>\n"
+                                                        "<tool-use-id>b1</tool-use-id>\n<status>completed</status>"},
+                 a({"type": "tool_use", "id": "s1", "name": "TaskStop", "input": {"task_id": "k2"}}), u(result("s1")),
+                 a(bash("f1", "ls")), u(result("f1")),
+                 a({"type": "text", "text": "Waiting for beta1.\n\n\nThen stable."}),
+                 a(bash("f2", "make release", description="Publish stable"))]
+        with open(os.path.join(claude, "projects", "p", "sess-a.jsonl"), "w") as fh:
+            fh.write("".join(json.dumps(x) + "\n" for x in lines) + "not json\n")
+        with mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": claude, "CODEX_HOME": codex}):
+            act = agents.activity("claude-code", "sess-a")
+            self.assertEqual((act["said"], act["doing"], act["waiting"]),
+                             ("Waiting for beta1.\nThen stable.", "Publish stable", ["Watch beta1"]))
+            self.assertRegex(act["at"], r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$")
+            self.assertIsNone(agents.activity("claude-code", "elsewhere"))
+            self.assertIsNone(agents.activity("claude-code", "../sess-a"))
+            with open(os.path.join(codex, "sessions", "2026", "12", "14", "rollout-x-thr-a.jsonl"), "w") as fh:
+                for x in [{"type": "response_item", "payload": {"type": "message", "role": "assistant",
+                                                                "content": [{"type": "output_text", "text": "Running the tests."}]}},
+                          {"type": "response_item", "payload": {"type": "function_call", "name": "shell", "call_id": "c1",
+                                                                "arguments": json.dumps({"command": ["pytest", "-q"]})}}]:
+                    fh.write(json.dumps(x) + "\n")
+            act = agents.activity("codex", "thr-a")
+            self.assertEqual((act["said"], act["doing"], act["waiting"]), ("Running the tests.", "pytest -q", []))
+
     def test_the_prompt_hook_holds_a_prompt_while_a_resume_runs_and_then_tells_what_it_did(self):
         from decisions import config, turns
         state, home = os.path.join(self.tmp, "state"), os.path.join(self.tmp, "claude-hook")
@@ -733,8 +770,20 @@ class DecisionsTest(unittest.TestCase):
                 turns.started("s1", run.pid, "/logs/D-1-5.log")
                 held = turns.prompt_hook({"session_id": "s1", "prompt": "hi"})
                 self.assertEqual(held["decision"], "block")
-                self.assertIn(f"with D-1 (pid {run.pid}, since 2026-12-11T10:00:00Z; its output goes to "
-                              f"/logs/D-1-5.log)", held["reason"])
+                self.assertIn(f"for D-1 (pid {run.pid}, since 2026-12-11T10:00:00Z, ", held["reason"])
+                self.assertTrue(held["reason"].endswith("Follow the run in /logs/D-1-5.log."), held["reason"])
+                # It says what the run is doing, from the session's transcript, and where to follow it.
+                os.makedirs(os.path.join(home, "projects", "p"))
+                with open(os.path.join(home, "projects", "p", "s1.jsonl"), "w") as fh:
+                    fh.write(json.dumps({"type": "assistant", "message": {"content": [
+                        {"type": "text", "text": "Tagged beta1. Waiting for its runs."},
+                        {"type": "tool_use", "id": "t1", "name": "Bash",
+                         "input": {"command": "gh run watch 7", "description": "Wait for beta1's runs",
+                                   "run_in_background": True}}]}}) + "\n")
+                held = turns.prompt_hook({"session_id": "s1", "prompt": "hi"}, "http://decide:8787/")
+                self.assertIn("ago: \u201cTagged beta1. Waiting for its runs.\u201d It waits on: Wait for beta1's runs.",
+                              held["reason"])
+                self.assertIn("Follow the run at http://decide:8787/s/s1 or in /logs/D-1-5.log.", held["reason"])
                 # The run's own prompt goes through.
                 with mock.patch.dict(os.environ, {turns.RUN_ENV: "1"}):
                     self.assertIsNone(turns.prompt_hook({"session_id": "s1"}))
@@ -759,7 +808,7 @@ class DecisionsTest(unittest.TestCase):
             with mock.patch.object(turns, "_window", return_value=(os.getpid(), time.time() + 1)):
                 self.assertIsNone(turns.prompt_hook({"session_id": "s1", "prompt": "later"}))
             # Installing the hook keeps the user's own hooks and settings, and doesn't add it twice.
-            os.makedirs(home)
+            os.makedirs(home, exist_ok=True)
             mine = {"hooks": [{"type": "command", "command": "my-hook"}]}
             with open(os.path.join(home, "settings.json"), "w") as fh:
                 json.dump({"model": "opus", "hooks": {"UserPromptSubmit": [mine], "Stop": [mine]}}, fh)
@@ -1447,6 +1496,47 @@ class DecisionsTest(unittest.TestCase):
         self.assertEqual(settled(), {"status": "armed"})
 
     # ---------------------------------------------------------------- sessions
+
+    def test_a_running_resume_shows_what_its_resumers_heartbeat_says_it_is_doing(self):
+        resume = {"session_id": "sess-p", "agent": "claude-code", "machine": "mb", "cwd": self.tmp}
+        did = self.create(resume=resume)["id"]
+        self.call("POST", f"/api/decisions/{did}/resolve", {"selected": ["1"]}, actor="me")
+        seq = self.call("GET", f"/api/decisions/{did}")["resume_state"]["trigger_seq"]
+        self.call("POST", f"/api/decisions/{did}/resume-events", {"status": "started", "trigger_seq": seq, "pid": 41},
+                  actor="resumer", expect=201)
+        beat = lambda runs, machine="mb": self.call("POST", "/api/resumer/heartbeat",
+                                                    {"pid": 1, "machine": machine, "runs": runs}, actor="resumer")
+        state = lambda: self.call("GET", f"/api/decisions/{did}")["resume_state"]
+        self.assertNotIn("progress", state())
+        run = {"id": did, "pid": 41, "since": "2026-12-14T11:48:26Z", "session_id": "sess-p",
+               "at": "2026-12-14T12:57:47Z", "said": "Waiting for beta1's runs.", "doing": None,
+               "waiting": ["Wait for beta1 integration and e2e runs"]}
+        beat([run])
+        p = state()["progress"]
+        self.assertEqual((p["said"], p["doing"], p["waiting"], p["at"]),
+                         ("Waiting for beta1's runs.", None, ["Wait for beta1 integration and e2e runs"],
+                          "2026-12-14T12:57:47Z"))
+        self.assertIn("reported", p)
+        # The session page has it too, and it isn't an event: the log isn't a heartbeat.
+        s = self.call("GET", "/api/sessions/sess-p")
+        self.assertEqual(s["now"][0]["resume_state"]["progress"]["said"], "Waiting for beta1's runs.")
+        self.assertFalse([e for e in s["history"] if "progress" in json.dumps(e["data"])])
+        # Another run's report (another pid) isn't this one's; another machine's heartbeat leaves it alone.
+        beat([run | {"pid": 42}], "other")
+        self.assertEqual(state()["progress"]["said"], "Waiting for beta1's runs.")
+        beat([run | {"pid": 42}])
+        self.assertNotIn("progress", state())
+        beat([run])
+        # A heartbeat without it: the run is over, or the resumer lost it.
+        beat([])
+        self.assertNotIn("progress", state())
+        beat([run])
+        with mock.patch("decisions.store.RUN_PROGRESS_TTL", -1):
+            self.assertNotIn("progress", state())
+        # Once it's finished, it says so instead.
+        self.call("POST", f"/api/decisions/{did}/resume-events", {"status": "finished", "trigger_seq": seq},
+                  actor="resumer", expect=201)
+        self.assertNotIn("progress", state())
 
     def test_a_session_summary_shows_what_it_is_doing_now_and_its_history(self):
         resume = {"session_id": "sess-s", "agent": "claude-code", "machine": "mb", "cwd": self.tmp}

@@ -1001,7 +1001,7 @@ async function loadSession(sid) {
 function sessionNowText(x, agent) {
   const st = x.resume_state || {};
   switch (x.activity) {
-    case "working": return `The ${agent} session is working on it, resumed <span title="${esc(fullTime(st.since))}">${ago(st.since)}</span>.`;
+    case "working": return `The ${agent} session is working on it, resumed <span title="${esc(fullTime(st.since))}">${ago(st.since)}</span>.${progressHtml(st)}`;
     case "to_wake": return st.status === "waiting" ? waitingText(st, agent).text : `To be resumed with the news (${esc(st.trigger || "")}).${requestedText(st)}`;
     case "failed": return st.status === "capped" ? "The proof failed too many times in a row to resume it again." : `Resuming it failed <span title="${esc(fullTime(st.since))}">${ago(st.since)}</span>${st.detail?.error ? `: ${esc(st.detail.error)}` : ""}.`;
     case "asks_you":
@@ -1728,6 +1728,17 @@ const resumerPath = (d) => "/api/resumer" + (d?.resume?.machine ? `?machine=${en
 const againBtn = (id, st, primary = true) => `<button class="btn small ${primary ? "primary" : ""}" data-action="resume-again" data-id="${esc(id)}" data-seq="${st?.trigger_seq || ""}" title="The resumer on the session's machine runs it again, with the latest news">${icon("play", 14)}Resume again</button>`;
 const requestedText = (st) => st.requested ? ` ${esc(st.requested.actor)} asked for it again <span title="${esc(fullTime(st.requested.ts))}">${ago(st.requested.ts)}</span>${st.requested.note ? `: “${esc(st.requested.note)}”` : ""}.` : "";
 
+// What a run that's going on says it's doing: the latest thing it wrote, the tool call it's in and the background
+// tasks it waits on, as the resumer read them from the session's transcript at its last heartbeat.
+function progressHtml(st) {
+  const p = st?.status === "started" && st.progress;
+  if (!p) return "";
+  const bits = [];
+  if (p.doing) bits.push(`<div>Running <code>${esc(p.doing)}</code></div>`);
+  if (p.waiting?.length) bits.push(`<div>Waits on ${p.waiting.map((x) => `<code>${esc(x)}</code>`).join(", ")}</div>`);
+  return `<div class="run-progress">${p.said ? `<div class="said"><span class="muted">Last wrote <span title="${esc(fullTime(p.at))}">${ago(p.at)}</span>:</span> ${esc(p.said)}</div>` : p.at ? `<div class="muted">Last active <span title="${esc(fullTime(p.at))}">${ago(p.at)}</span></div>` : ""}${bits.join("")}</div>`;
+}
+
 function waitingText(st, agent, why = "") {
   const x = st.detail || {};
   if (x.live?.busy) return { text: `The ${agent} session is in the middle of a turn in ${esc(x.live.client)} (pid ${esc(x.live.pid)}). It's resumed here as soon as that turn ends${why}, and the open session hears what it did with your next message there.` };
@@ -1820,6 +1831,7 @@ function resumeHtml(d) {
   const online = resumerState(rs, "");
   return `<div class="callout resume ${cls}">${icon(ic, 18)}
     <div class="callout-main"><div><strong class="c-title">${title}</strong> <span class="muted">· ${text}</span> · ${sessionLink(r, "Session history")}</div>
+      ${progressHtml(st?.status === "held" ? st.wait.resume_state : st)}
       <details><summary>Session details</summary><dl class="kv">
         <dt>Agent</dt><dd>${agent}</dd>
         <dt>Session</dt><dd><code>${esc(r.session_id)}</code></dd>
@@ -2526,7 +2538,7 @@ function proofResumeHtml(p) {
     case "held": { const h = heldParts(st.wait, agent); text = `<strong>${h.title}.</strong> ${h.text}`; actions = h.actions || ""; break; }
     case "capped": text = `<strong>The ${agent} session wasn't told:</strong> the proof has failed ${st.failures} times in a row, and the agent is woken for at most ${st.max_failures}. Look into it, or resume it anyway; a new proof or a pass starts the count over.`; actions = againBtn(S.goal.id, st, false) + " " + copyBtn; break;
   }
-  return `${text} ${sessionLink(r, "Session history")}${actions ? ` ${actions}` : ""}`;
+  return `${text} ${sessionLink(r, "Session history")}${actions ? ` ${actions}` : ""}${progressHtml(st.status === "held" ? st.wait.resume_state : st)}`;
 }
 
 // What a proof that waits to be agreed on changed, as diffs against the version last agreed on (or else the one
@@ -3466,6 +3478,20 @@ setInterval(async () => {
     setHtml($("#resume-card"), resumeHtml(S.d));
   } catch {}
 }, 5000);
+
+// A run that's going on reports what it's doing with the resumer's heartbeats, which no event announces: look
+// again now and then while the page shows one.
+const running = (st) => (st?.status === "held" ? st.wait.resume_state : st)?.status === "started";
+setInterval(async () => {
+  if (document.hidden || dialogOpen() || isTyping()) return;
+  try {
+    if (S.d && running(S.d.resume_state)) {
+      const d = await api("GET", `/api/decisions/${S.d.id}`);
+      if (S.d?.id === d.id) { S.d.resume_state = d.resume_state; setHtml($("#resume-card"), resumeHtml(S.d)); }
+    } else if (S.goal && running(S.goal.proof?.resume_state)) await loadGoal(S.goal.id);
+    else if (S.session && location.pathname.startsWith("/s/") && S.session.state === "working") await loadSession(S.session.session_id);
+  } catch {}
+}, 20000);
 
 // Countdowns tick without waiting for an event.
 setInterval(() => {

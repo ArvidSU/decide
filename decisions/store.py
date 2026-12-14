@@ -441,6 +441,8 @@ WAIT_STATUSES = ("waiting", "done", "cancelled")
 PROOF_TIMEOUT = 3600
 # A run that hasn't reported back this long (seconds) after its timeout is given up on, so it can be asked for again.
 PROOF_GRACE = 300
+# Seconds a run's progress from a resumer's heartbeat is shown: a few heartbeats, then it's old news.
+RUN_PROGRESS_TTL = 120
 FEEDBACK_KINDS = ("bug", "improvement", "feature")
 # `reported`: passed on to the app's developers, and waiting on them.
 FEEDBACK_STATUSES = ("open", "reported", "done", "dismissed")
@@ -942,6 +944,9 @@ class Store:
         # Last heartbeat per machine from resumer daemons (`decide resumer run`). In memory only, so they're
         # all unseen for a moment after the server starts, until each one's next heartbeat.
         self.resumers: dict[str, dict] = {}
+        # What each run the resumers have going says it's doing, by the subject it was woken for, as their last
+        # heartbeats told. In memory only: it's news, not history.
+        self.run_progress: dict[tuple[str, str], dict] = {}  # (machine, subject) -> what its run says
         self.started = time.time()
         # Who is long-polling which decision right now: (decision, actor, types) -> info. In memory only.
         self.waiters: dict[tuple, dict] = {}
@@ -1394,7 +1399,17 @@ class Store:
             else:
                 state |= {"status": ev["type"].split(".", 1)[1], "since": ev["ts"], "actor": ev["actor"],
                           "detail": json.loads(ev["data"])}
+                if state["status"] == "started" and (p := self._run_progress(subject, state["detail"].get("pid"))):
+                    state["progress"] = p
         return state
+
+    def _run_progress(self, subject: str, pid) -> dict | None:
+        """What the run that's waking the session for `subject` (process `pid`) says it's doing, as its resumer's
+        last heartbeat told: {"at", "said", "doing", "waiting", "reported"}. None if no heartbeat told lately."""
+        p = next((p for (_, s), p in self.run_progress.items() if s == subject and p["pid"] == pid), None)
+        if not p or time.time() - p["ts"] > RUN_PROGRESS_TTL:
+            return None
+        return {k: v for k, v in p.items() if k not in ("pid", "ts")}
 
     def _with_comments(self, col: str, subject: str, state: dict, after: int, upstream_for: str | None = None) -> dict:
         """A comment sent to the agent (`*.told`) since `after`, and after what `state` is about, is the latest
@@ -2894,7 +2909,15 @@ class Store:
 
     def resumer_heartbeat(self, body: dict, actor: str, scope: Scope = ALL) -> dict:
         machine = str(body.get("machine") or body.get("host") or "default")
+        clip = lambda x, n: str(x)[:n] if x else None
+        runs = {(machine, r["id"]): {"pid": r.get("pid"), "ts": time.time(), "reported": now_iso(),
+                          "at": clip(r.get("at"), 40), "said": clip(r.get("said"), 1000),
+                          "doing": clip(r.get("doing"), 400),
+                          "waiting": [clip(x, 300) for x in r.get("waiting") or [] if x][:3]
+                          if isinstance(r.get("waiting"), list) else []}
+                for r in body.get("runs") or [] if isinstance(r, dict) and isinstance(r.get("id"), str)}
         with self.lock:
+            self.run_progress = {k: v for k, v in self.run_progress.items() if k[0] != machine} | runs
             self.resumers[machine] = {"name": actor, "pid": body.get("pid"), "machine": machine,
                                       "command": body.get("command"), "build": body.get("build"),
                                       "commit": body.get("commit") if isinstance(body.get("commit"), dict) else None,

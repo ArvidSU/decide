@@ -260,6 +260,9 @@ h5.md-h, h6.md-h { font-size: 14.5px; }
 .callout > .i, .callout .c-ic { color: var(--muted); }
 .callout-main { flex: 1 1 300px; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
 .callout-main .small { color: var(--muted); font-size: 13.5px; }
+.run-progress { margin-top: 4px; padding-left: 10px; border-left: 2px solid var(--border-strong); font-size: 13px; line-height: 18px; display: flex; flex-direction: column; gap: 2px; }
+.run-progress .said { display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; white-space: pre-line; }
+.run-progress code { font-size: 12px; overflow-wrap: anywhere; }
 .callout-actions { display: flex; gap: 6px; flex: none; align-items: center; margin-left: auto; }
 .callout.soon { background: var(--warn-soft); border-color: transparent; }
 .callout.soon > .i, .callout.soon .deadline-left { color: var(--warn); }
