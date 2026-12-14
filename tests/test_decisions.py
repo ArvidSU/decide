@@ -724,7 +724,7 @@ class DecisionsTest(unittest.TestCase):
         claude, codex = os.path.join(self.tmp, "claude-act"), os.path.join(self.tmp, "codex-act")
         os.makedirs(os.path.join(claude, "projects", "p"))
         os.makedirs(os.path.join(codex, "sessions", "2026", "12", "14"))
-        a = lambda *blocks: {"type": "assistant", "message": {"content": list(blocks)}}
+        a = lambda *blocks: {"type": "assistant", "timestamp": "2026-12-12T07:14:15.123Z", "message": {"content": list(blocks)}}
         u = lambda *blocks: {"type": "user", "message": {"content": list(blocks)}}
         bash = lambda i, cmd, **x: {"type": "tool_use", "id": i, "name": "Bash", "input": {"command": cmd} | x}
         result = lambda i, text="ok": {"type": "tool_result", "tool_use_id": i, "content": text}
@@ -739,12 +739,14 @@ class DecisionsTest(unittest.TestCase):
                  a({"type": "text", "text": "Waiting for beta1.\n\n\nThen stable."}),
                  a(bash("f2", "make release", description="Publish stable"))]
         with open(os.path.join(claude, "projects", "p", "sess-a.jsonl"), "w") as fh:
-            fh.write("".join(json.dumps(x) + "\n" for x in lines) + "not json\n")
+            fh.write("".join(json.dumps(x) + "\n" for x in lines) + "not json\n"
+                     + json.dumps({"type": "cost-state", "timestamp": "2026-12-14T13:19:00Z"}) + "\n")
         with mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": claude, "CODEX_HOME": codex}):
             act = agents.activity("claude-code", "sess-a")
             self.assertEqual((act["said"], act["doing"], act["waiting"]),
                              ("Waiting for beta1.\nThen stable.", "Publish stable", ["Watch beta1"]))
-            self.assertRegex(act["at"], r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$")
+            # When it last did something, not when the agent last wrote its bookkeeping to the file.
+            self.assertEqual(act["at"], "2026-12-12T07:14:15Z")
             self.assertIsNone(agents.activity("claude-code", "elsewhere"))
             self.assertIsNone(agents.activity("claude-code", "../sess-a"))
             with open(os.path.join(codex, "sessions", "2026", "12", "14", "rollout-x-thr-a.jsonl"), "w") as fh:
@@ -914,13 +916,28 @@ class DecisionsTest(unittest.TestCase):
                 self.assertEqual(turns.prompt_hook({"session_id": "sess-w"})["decision"], "block")
             # Another outcome for the same session while that run goes on waits for it, and says so.
             d3 = decide("create", "--title", "Third", "-o", "Y", "-q").stdout.strip()
+            d5 = decide("create", "--title", "Fifth", "-o", "Y", "-q").stdout.strip()
             self.call("POST", f"/api/decisions/{d3}/resolve", {"selected": ["1"]}, actor="me")
+            self.call("POST", f"/api/decisions/{d5}/resolve", {"selected": ["1"]}, actor="me")
             st = until(d3, "waiting")
+            self.assertEqual(st["detail"]["behind"], {k: st["detail"]["behind"][k] for k in ("id", "pid", "since")})
             self.assertEqual(st["detail"]["behind"]["id"], d2)
             self.assertIn(f"{d2}'s resume of the same session is still running", st["detail"]["reason"])
+            self.assertEqual(until(d5, "waiting")["detail"]["behind"]["id"], d2)
             self.assertEqual(until(d2, "finished", 10)["status"], "finished")
-            self.assertEqual(until(d3, "finished", 10)["status"], "finished")
-            self.assertEqual(records(), [d1, d2, d3])
+            # One of them goes next, and the other says it now waits for that one, not for the one that ended.
+            deadline = time.time() + 5
+            while "started" not in (get(d3)["resume_state"]["status"], get(d5)["resume_state"]["status"]):
+                self.assertLess(time.time(), deadline)
+                time.sleep(0.1)
+            first, second = (d3, d5) if get(d3)["resume_state"]["status"] == "started" else (d5, d3)
+            while get(second)["resume_state"]["detail"]["behind"]["id"] != first and time.time() < deadline:
+                time.sleep(0.1)
+            self.assertIn(f"{first}'s resume of the same session is still running",
+                          get(second)["resume_state"]["detail"]["reason"])
+            self.assertEqual(until(first, "finished", 10)["status"], "finished")
+            self.assertEqual(until(second, "finished", 10)["status"], "finished")
+            self.assertEqual(records(), [d1, d2, first, second])
             waits = [e for e in self.call("GET", f"/api/decisions/{d2}/events")["events"] if e["type"] == "resume.waiting"]
             self.assertEqual(len(waits), 1)
             self.assertEqual(self.call("GET", "/api/resumer/due?machine=mb")["due"], [])
@@ -939,7 +956,7 @@ class DecisionsTest(unittest.TestCase):
                       {"status": "manual", "trigger_seq": st["trigger_seq"]}, actor="me")
             app.kill(); app.wait()
             time.sleep(1.5)
-            self.assertEqual((records(), get(d4)["resume_state"]["status"]), ([d1, d2, d3], "manual"))
+            self.assertEqual((records(), get(d4)["resume_state"]["status"]), ([d1, d2, first, second], "manual"))
             # A session in `decide wait` hears the outcome there, so the resumer leaves it alone.
             d5 = decide("create", "--title", "Fifth", "-o", "Z", "-q").stdout.strip()
             waiter = subprocess.Popen([sys.executable, "-m", "decisions", "wait", d5], env=env,

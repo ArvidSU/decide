@@ -1854,10 +1854,14 @@ def _resume_when_free(client: Client, w: dict, command: str | None, log_dir: str
     try:
         while True:
             if not lock.acquire(blocking=False):
-                if run := runs.running.get(sid):
-                    wait(f"{run['id']}'s resume of the same session is still running (pid {run['pid']}, since "
-                         f"{run['since']})", behind=run)
-                lock.acquire()
+                # Behind another wake-up of ours: say whose, and again when the next one takes its turn first.
+                while True:
+                    if run := runs.running.get(sid):
+                        behind = {k: run[k] for k in ("id", "pid", "since")}
+                        wait(f"{run['id']}'s resume of the same session is still running (pid {run['pid']}, since "
+                             f"{run['since']})", behind=behind)
+                    if lock.acquire(timeout=RESUME_WAIT_POLL):
+                        break
             held = live = limit = None
             try:
                 x = client.call("GET", w["path"])

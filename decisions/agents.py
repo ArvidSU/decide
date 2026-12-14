@@ -215,7 +215,7 @@ def _tool_text(name: str, args) -> str:
 
 
 def activity(agent: str, session_id: str) -> dict | None:
-    """What the session's transcript says it did last: {"at": when it last wrote to it (ISO), "said": the latest
+    """What the session's transcript says it did last: {"at": its latest message's time (ISO), "said": the latest
     thing it wrote to the user, "doing": the tool call it is in the middle of, if any, "waiting": the background
     tasks it started that haven't ended (Claude Code's)}. Claude Code's and Codex's transcripts. None if the
     session's transcript isn't on this machine."""
@@ -231,7 +231,7 @@ def activity(agent: str, session_id: str) -> dict | None:
             lines = fh.read().splitlines()[1 if size > ACTIVITY_TAIL else 0:]
     except OSError:
         return None
-    said, calls, done, background, ended, tasks = None, {}, set(), {}, set(), {}
+    said, calls, done, background, ended, tasks, at = None, {}, set(), {}, set(), {}, None
     for line in lines:
         if b"<task-notification>" in line:  # a background task ended; the notification names the call
             ended.update(m.decode() for m in re.findall(rb"<tool-use-id>([\w-]+)</tool-use-id>", line))
@@ -241,6 +241,10 @@ def activity(agent: str, session_id: str) -> dict | None:
             continue
         if not isinstance(e, dict):
             continue
+        # The agent's bookkeeping (cost, last prompt) is written to the file without anything happening: only a
+        # message says when the session last did something.
+        if e.get("type") in ("assistant", "user", "response_item") and isinstance(e.get("timestamp"), str):
+            at = e["timestamp"]
         msg = e.get("message") if isinstance(e.get("message"), dict) else {}
         payload = e.get("payload") if isinstance(e.get("payload"), dict) else {}
         blocks = msg.get("content") if isinstance(msg.get("content"), list) else []
@@ -277,7 +281,11 @@ def activity(agent: str, session_id: str) -> dict | None:
             elif kind in ("function_call_output", "custom_tool_call_output", "local_shell_call_output"):
                 done.add(payload.get("call_id"))
     doing = next((text for cid, text in reversed(calls.items()) if cid not in done), None)
-    at = datetime.fromtimestamp(mtime, ZoneInfo("UTC")).isoformat(timespec="seconds").replace("+00:00", "Z")
+    try:
+        at = datetime.fromisoformat(at.replace("Z", "+00:00")).astimezone(ZoneInfo("UTC")) if at else None
+    except ValueError:
+        at = None
+    at = (at or datetime.fromtimestamp(mtime, ZoneInfo("UTC"))).isoformat(timespec="seconds").replace("+00:00", "Z")
     # A background call's result comes at once, saying it started: only the notification says it ended.
     waiting = [_squeeze(text, 200) for cid, text in background.items() if cid not in ended][-3:]
     return {"at": at, "said": _squeeze(said, 600), "doing": _squeeze(doing, 300), "waiting": waiting}
