@@ -5193,6 +5193,32 @@ class SchemaTest(unittest.TestCase):
         self.assertIn("unknown table extra", res.stderr)
 
 
+@unittest.skipUnless(__import__("shutil").which("node"), "needs node to run the GUI's tag filter")
+class SidebarTagFilterTest(unittest.TestCase):
+    """The sidebar's tag filter, run in node: its functions are cut out of app.js."""
+
+    def js(self, expr):
+        with open(os.path.join(ROOT, "decisions/static/app.js"), encoding="utf-8") as f:
+            js = f.read()
+        fns = [re.search(rf"^function {name}\(.*?^\}}$", js, re.M | re.S).group(0) for name in ("passesTags", "cycleTag")]
+        res = subprocess.run(["node", "-e", "\n".join(fns) + f"\nconsole.log(JSON.stringify({expr}))"],
+                             capture_output=True, text=True, check=True)
+        return json.loads(res.stdout)
+
+    def test_a_tag_goes_from_only_to_excluded_to_off(self):
+        self.assertEqual(self.js("cycleTag('b', ['a'], ['c'])"), [["a", "b"], ["c"]])
+        self.assertEqual(self.js("cycleTag('b', ['a', 'b'], ['c'])"), [["a"], ["c", "b"]])
+        self.assertEqual(self.js("cycleTag('b', ['a'], ['c', 'b'])"), [["a"], ["c"]])
+
+    def test_shows_any_picked_tag_and_no_excluded_one(self):
+        shown = lambda only, no: self.js(
+            f"[[], ['a'], ['b'], ['a', 'b']].filter((t) => passesTags(t, {only}, {no}))")
+        self.assertEqual(shown([], []), [[], ["a"], ["b"], ["a", "b"]])
+        self.assertEqual(shown(["a"], []), [["a"], ["a", "b"]])
+        self.assertEqual(shown([], ["a"]), [[], ["b"]])  # untagged ones stay
+        self.assertEqual(shown(["a"], ["b"]), [["a"]])  # excluding wins
+
+
 @unittest.skipUnless(__import__("shutil").which("node"), "needs node to run the GUI's markdown renderer")
 class MarkdownRenderTest(unittest.TestCase):
     """md() in the GUI, run in node: the functions it needs are cut out of app.js."""

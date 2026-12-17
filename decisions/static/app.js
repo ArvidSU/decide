@@ -16,6 +16,7 @@ const S = {
   space: storage("space") || "",   // "" = every space this token sees
   q: "",
   listTags: (storage("listTags") || "").split(",").filter(Boolean), // the sidebar shows only decisions with any of these
+  listNotTags: (storage("listNotTags") || "").split(",").filter(Boolean), // ...and none with any of these
   listInherit: storage("listInherit") !== "0", // ...counting the tags of the goals they're toward
   list: [],
   counts: {},
@@ -809,22 +810,26 @@ function renderSidebar() {
     : `<div class="attention clear"><span class="att-ic">${icon("check", 15)}</span><div><strong>All caught up</strong><span>${later ? `${later} more once others are decided` : "Nothing is waiting on you"}</span></div></div>`);
   const tagsOf = decisionTags();
   const goalTagged = S.goals.some((g) => inSpace(g) && g.tags.length);
-  const known = [...new Set([...S.listTags, ...list.flatMap(tagsOf)])].sort();
+  const known = [...new Set([...S.listTags, ...S.listNotTags, ...list.flatMap(tagsOf)])].sort();
   const listTags = $("#list-tags");
   listTags.hidden = !known.length && !goalTagged;
-  setHtml(listTags, `${known.map((t) => `<button class="tagb ${S.listTags.includes(t) ? "on" : ""}" data-action="list-tag" data-tag="${esc(t)}" aria-pressed="${S.listTags.includes(t)}">#${esc(t)}</button>`).join("")}
-    ${S.listTags.length ? `<button class="btn small ghost" data-action="list-tags-clear">Show all</button>` : ""}
+  setHtml(listTags, `${known.map((t) => {
+    const only = S.listTags.includes(t), not = S.listNotTags.includes(t);
+    return `<button class="tagb ${only ? "on" : not ? "not" : ""}" data-action="list-tag" data-tag="${esc(t)}" aria-pressed="${only || not}" aria-label="${not ? "Not " : ""}#${esc(t)}"
+      title="${only ? "Showing only these. Click to hide them instead" : not ? "Hidden. Click to stop filtering on this tag" : "Click to show only these, twice to hide them"}">#${esc(t)}</button>`;
+  }).join("")}
+    ${S.listTags.length || S.listNotTags.length ? `<button class="btn small ghost" data-action="list-tags-clear">Show all</button>` : ""}
     ${goalTagged ? `<label class="inherit" title="A decision also has the tags of the goals it's a step toward, like on the map"><input type="checkbox" data-action="list-inherit" ${S.listInherit ? "checked" : ""}>Goals' tags too</label>` : ""}`);
   const q = S.q.toLowerCase();
   let items = list.filter((d) => (S.status === "all" || d.status === S.status) &&
-    (!S.listTags.length || tagsOf(d).some((t) => S.listTags.includes(t))) &&
+    passesTags(tagsOf(d), S.listTags, S.listNotTags) &&
     (!q || d.title.toLowerCase().includes(q) || d.id.toLowerCase().includes(q) || (d.source || "").toLowerCase().includes(q)));
   // What matters most first: open decisions by priority, then deadline, then those waiting on another one, then everything else.
   items = [...items.filter(actionable).sort(byImportance), ...items.filter(isWaiting), ...items.filter((d) => d.status !== "open")];
   const sep = `<span class="sep" aria-hidden="true">·</span>`;
   // Proofs to agree on or run are open too. They're on goals, so they filter by the goal's tags.
   const proofItems = ["open", "all"].includes(S.status) ? proofs.filter((g) =>
-    (!S.listTags.length || g.tags.some((t) => S.listTags.includes(t))) &&
+    passesTags(g.tags, S.listTags, S.listNotTags) &&
     (!q || g.title.toLowerCase().includes(q) || g.id.toLowerCase().includes(q))) : [];
   const proofRows = proofItems.map((g) => {
     const current = S.goal?.id === g.id;
@@ -858,7 +863,8 @@ function renderSidebar() {
           : due ? `<span class="dl-due" title="Expires ${esc(fullTime(d.due_at))} unless decided${d.due_reason ? `: ${esc(d.due_reason)}` : ""}">${until(d.due_at)}</span>`
               : `<span class="dl-due" title="${esc(fullTime(d.created_at))}">${d.status === "expired" ? "expired" : ago(d.updated_at || d.created_at)}</span>`}
       </div></a>`;
-  }).join("") : `<div class="list-empty">${q ? `No decisions match “${esc(S.q)}”.` : `No ${S.status === "all" ? "" : esc(STATUS_NAMES[S.status].toLowerCase()) + " "}decisions${S.listTags.length ? ` with ${S.listTags.map((t) => `#${esc(t)}`).join(" or ")}` : ""}.`}</div>`);
+  }).join("") : `<div class="list-empty">${q ? `No decisions match “${esc(S.q)}”.` : `No ${S.status === "all" ? "" : esc(STATUS_NAMES[S.status].toLowerCase()) + " "}decisions${[["with", S.listTags], ["without", S.listNotTags]].map(([word, tags]) =>
+    tags.length ? ` ${word} ${tags.map((t) => `#${esc(t)}`).join(" or ")}` : "").join("")}.`}</div>`);
 }
 
 // A decision's tags for the sidebar filter: its own, plus its goals' while listInherit is on.
@@ -867,9 +873,24 @@ function decisionTags() {
   return (d) => [...new Set([...d.tags, ...d.goals.flatMap((g) => goalTags.get(g) || [])])];
 }
 
-function setListTags(tags) {
-  S.listTags = tags;
-  storage("listTags", tags.length ? tags.join(",") : null);
+// Any of the tags to show (when there are some), and none of those to hide.
+function passesTags(tags, only, not) {
+  return (!only.length || tags.some((t) => only.includes(t))) && !tags.some((t) => not.includes(t));
+}
+
+// Clicking a tag goes from no filter to only it, to everything but it, and back.
+function cycleTag(tag, only, not) {
+  const rest = (tags) => tags.filter((t) => t !== tag);
+  if (only.includes(tag)) return [rest(only), [...not, tag]];
+  if (not.includes(tag)) return [only, rest(not)];
+  return [[...only, tag], not];
+}
+
+function setListTags(only, not) {
+  S.listTags = only;
+  S.listNotTags = not;
+  storage("listTags", only.length ? only.join(",") : null);
+  storage("listNotTags", not.length ? not.join(",") : null);
   renderSidebar();
 }
 
@@ -3292,11 +3313,8 @@ document.addEventListener("click", async (e) => {
       return setMapTags(tags.includes(t) ? tags.filter((x) => x !== t) : [...tags, t]);
     }
     case "map-tags-clear": return setMapTags([]);
-    case "list-tag": {
-      const t = a.dataset.tag;
-      return setListTags(S.listTags.includes(t) ? S.listTags.filter((x) => x !== t) : [...S.listTags, t]);
-    }
-    case "list-tags-clear": return setListTags([]);
+    case "list-tag": return setListTags(...cycleTag(a.dataset.tag, S.listTags, S.listNotTags));
+    case "list-tags-clear": return setListTags([], []);
     case "list-inherit": S.listInherit = !S.listInherit; storage("listInherit", S.listInherit ? null : "0"); return renderSidebar();
     case "edit-goal": S.editingGoal = true; return renderGoal();
     case "cancel-goal-edit": S.editingGoal = false; return renderGoal();
