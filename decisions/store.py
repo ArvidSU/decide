@@ -73,6 +73,14 @@ CREATE TABLE IF NOT EXISTS decisions (
   resolved_at TEXT,
   -- What the decision shows, rather than says: [{path, caption, content_type, sha256, size}], their bytes in `files`.
   visuals TEXT NOT NULL DEFAULT '[]',
+  -- How much it matters (PRIORITIES), which is not how soon: `high` has no deadline of its own accord, and reminds.
+  priority TEXT NOT NULL DEFAULT 'normal',
+  -- Why an answer after due_at is useless: due_at is a best-before. Empty = due_at only clears away the unanswered.
+  due_reason TEXT NOT NULL DEFAULT '',
+  -- What the requester does if nobody decides: {option: id or null, note}.
+  fallback TEXT,
+  -- When the user is next reminded of it, while it's open.
+  remind_at TEXT,
   UNIQUE (space, idempotency_key)
 );
 CREATE INDEX IF NOT EXISTS decisions_by_space ON decisions(space, status);
@@ -285,7 +293,7 @@ CREATE INDEX IF NOT EXISTS waits_by_status ON waits(status);
 
 # The version of SCHEMA. Each database records the version it's at in `PRAGMA user_version`.
 # Changing SCHEMA means adding one to this and a migration below.
-SCHEMA_VERSION = 8
+SCHEMA_VERSION = 9
 
 # The accents a space can have. The GUI has the shades of each (app.css, `[data-accent]`).
 SPACE_COLORS = ("indigo", "teal", "orange", "pink", "green", "purple", "blue", "slate")
@@ -379,6 +387,18 @@ def _waits(conn):
 
 MIGRATIONS[8] = _waits
 
+
+def _priorities(conn):
+    """9: how much a decision matters, why it has a deadline, and what happens without an answer are said apart.
+    The decisions there are have normal priority, and deadlines nobody gave a reason for."""
+    conn.execute("ALTER TABLE decisions ADD COLUMN priority TEXT NOT NULL DEFAULT 'normal'")
+    conn.execute("ALTER TABLE decisions ADD COLUMN due_reason TEXT NOT NULL DEFAULT ''")
+    conn.execute("ALTER TABLE decisions ADD COLUMN fallback TEXT")
+    conn.execute("ALTER TABLE decisions ADD COLUMN remind_at TEXT")
+
+
+MIGRATIONS[9] = _priorities
+
 DEFAULT_WEBHOOK_EVENTS = [
     "decision.resolved",
     "decision.reopened",
@@ -394,6 +414,11 @@ STATUSES = ("open", "resolved", "cancelled", "expired")
 # The event that put a decision in each closed status. `expired` = nobody decided before due_at;
 # `cancelled` = somebody closed it on purpose.
 TERMINAL_EVENTS = {"resolved": "decision.resolved", "cancelled": "decision.cancelled", "expired": "decision.expired"}
+PRIORITIES = ("normal", "high")
+# A high-priority decision with no best-before reminds the user this often (seconds) until it's decided. One with a
+# best-before reminds halfway there, then after most of what's left each time, until there's less than an hour.
+REMIND_EVERY = 86400
+REMIND_LAST = 3600
 # Events that wake the requesting agent's session (via the resumer): the outcome, and while it's open,
 # the user asking it to fill values in.
 RESUME_TRIGGERS = {"resolved": "decision.resolved", "expired": "decision.expired"}
@@ -576,6 +601,42 @@ def _due_at(value) -> str:
     if dt is None:
         raise ApiError(400, "due_at must be an ISO 8601 timestamp, e.g. 2026-11-09T17:00:00Z")
     return iso(dt)
+
+
+def _priority(value) -> str:
+    if value not in PRIORITIES:
+        raise ApiError(400, f"priority must be {' or '.join(PRIORITIES)}")
+    return value
+
+
+def _fallback(value) -> dict | None:
+    """What happens if nobody decides: an option's id, or {option?, note?} with at least one of them."""
+    if value is None:
+        return None
+    if isinstance(value, str):
+        value = {"option": value}
+    if not isinstance(value, dict):
+        raise ApiError(400, "fallback must be an option id, or {option, note}")
+    option, note = _opt_type(value, "option", str), _opt_type(value, "note", str, "").strip()
+    if not option and not note:
+        raise ApiError(400, "fallback needs the option you'll go with if nobody decides, or a note saying what happens")
+    return {"option": option or None, "note": note}
+
+
+NEEDS_REASON = ("a deadline needs a due_reason (--due-reason): what makes an answer after it useless? If nothing does, "
+                "leave the deadline out. To say the decision matters, give it priority high (--priority high) instead")
+
+
+def next_reminder(priority: str, due_at: str | None, share: float = 0.5) -> str | None:
+    """When to remind the user next, counted from now: `share` of the way to the best-before, if there is one."""
+    if priority != "high":
+        return None
+    now = datetime.now(timezone.utc)
+    due = parse_ts(due_at)
+    if due is None:
+        return iso(now + timedelta(seconds=REMIND_EVERY))
+    at = now + (due - now) * share
+    return iso(at) if (due - at).total_seconds() >= REMIND_LAST else None
 
 
 def canonical(value) -> str:
@@ -1185,7 +1246,11 @@ class Store:
             "issues": json.loads(row["issues"]),
             "tags": json.loads(row["tags"]),
             "metadata": json.loads(row["metadata"]),
+            "priority": row["priority"],
             "due_at": row["due_at"],
+            "due_reason": row["due_reason"],
+            "fallback": self._fallback_view(row),
+            "remind_at": row["remind_at"] if row["status"] == "open" else None,
             "created_at": row["created_at"],
             "updated_at": row["updated_at"],
             "resolved_at": row["resolved_at"],
@@ -1203,6 +1268,22 @@ class Store:
         }
         return out | self._dependency_view(did, row)
 
+    def _fallback_view(self, row) -> dict | None:
+        """What happens if nobody decides, with the option's label, and whether the user has ruled it out."""
+        if not row["fallback"]:
+            return None
+        f = json.loads(row["fallback"])
+        o = f["option"] and self.conn.execute(
+            "SELECT label, excluded FROM options WHERE decision_id=? AND id=?", (row["id"], f["option"])).fetchone()
+        return f | {"label": o["label"] if o else None, "excluded": bool(o and o["excluded"])}
+
+    def _picked(self, row) -> list[str]:
+        """The options a settled decision came out as: what was decided or, when it expired, the fallback."""
+        if row["status"] == "resolved":
+            return json.loads(row["resolution"])["selected"]
+        f = self._fallback_view(row) if row["status"] == "expired" else None
+        return [f["option"]] if f and f["option"] and not f["excluded"] else []
+
     def _closed(self, did: str, row) -> dict | None:
         """How a decision that isn't open was closed, from the event that closed it: who, when and their note
         (a resolution's reason, why it was cancelled). None while it's open."""
@@ -1217,17 +1298,15 @@ class Store:
 
     # ------------------------------------------------------------------ dependencies
 
-    @staticmethod
-    def _dep_state(up, when) -> str:
-        """`waiting` while the upstream is open; `met` once it's settled in a way this decision applies to;
-        `unmet` when it settled any other way (a conditional dependency on something cancelled, expired or
-        decided otherwise)."""
+    def _dep_state(self, up, when) -> str:
+        """`waiting` while the upstream is open; `met` once it's settled in a way this decision applies to (an
+        expired one comes out as its fallback); `unmet` when it settled any other way (a conditional dependency
+        on something cancelled, expired or decided otherwise)."""
         if up["status"] == "open":
             return "waiting"
         if when is None:
             return "met"
-        selected = json.loads(up["resolution"])["selected"] if up["status"] == "resolved" else []
-        return "met" if set(selected) & set(when) else "unmet"
+        return "met" if set(self._picked(up)) & set(when) else "unmet"
 
     def _dep_specs(self, did: str) -> list[dict]:
         return [{"decision": r["depends_on"], "when": json.loads(r["when_selected"]) if r["when_selected"] else None,
@@ -1302,26 +1381,31 @@ class Store:
                 "INSERT INTO dependencies (decision_id, depends_on, when_selected, note, position) VALUES (?,?,?,?,?)",
                 (did, spec["decision"], canonical(spec["when"]) if spec["when"] else None, spec["note"], i))
 
-    def _restart_deadline(self, row) -> str | None:
-        """The due_at a decision gets when it becomes decidable again: its own, unless that has passed or is missing."""
-        due = parse_ts(row["due_at"])
-        if (due is None and self.deadline_days_for(row["space"]) > 0) or (due and due <= datetime.now(timezone.utc)):
-            return self.default_due_at(row["space"])
-        return row["due_at"]
+    def _restart_deadline(self, row) -> dict:
+        """The due_at, due_reason and remind_at a decision gets when it becomes decidable again. It keeps its own
+        deadline unless that has passed (and its reason with it) or is missing: then it gets the default one, or
+        none when it's high priority."""
+        due_at, reason = row["due_at"], row["due_reason"]
+        if (due := parse_ts(due_at)) and due <= datetime.now(timezone.utc):
+            due_at, reason = None, ""
+        if due_at is None and row["priority"] != "high":
+            due_at = self.default_due_at(row["space"])
+        return {"due_at": due_at, "due_reason": reason, "remind_at": next_reminder(row["priority"], due_at)}
 
     def _unlock(self, did: str, after: str):
         """Every upstream is settled: the decision can be decided now, and its deadline starts."""
-        row = self._decision_row(did)
-        due_at = self._restart_deadline(row)
-        self.conn.execute("UPDATE decisions SET due_at=?, updated_at=? WHERE id=?", (due_at, now_iso(), did))
-        self._event(did, "decision.unblocked", DEPENDENCY_ACTOR, {"after": after, "due_at": due_at})
+        new = self._restart_deadline(self._decision_row(did))
+        self.conn.execute("UPDATE decisions SET due_at=?, due_reason=?, remind_at=?, updated_at=? WHERE id=?",
+                          (*new.values(), now_iso(), did))
+        self._event(did, "decision.unblocked", DEPENDENCY_ACTOR,
+                    {"after": after, "due_at": new["due_at"], "due_reason": new["due_reason"]})
 
     def _settle_dependents(self, upstream: str, was_open: bool):
         """Bring the decisions that depend on `upstream` in line with its new status. Call inside tx().
         Open ones that no longer apply are cancelled (and so on down the chain); open ones it was holding
         back are unlocked; anything already decided is left as is and shows up as outdated."""
         up = self._decision_row(upstream)
-        selected = json.loads(up["resolution"])["selected"] if up["resolution"] else []
+        selected = self._picked(up)
         for dep in self.conn.execute("SELECT * FROM dependencies WHERE depends_on=?", (upstream,)).fetchall():
             did = dep["decision_id"]
             row = self._decision_row(did)
@@ -1335,7 +1419,8 @@ class Store:
             elif state == "unmet":
                 picked = ", ".join(selected) if selected else "nothing"
                 note = (f"No longer applies: {upstream} was {up['status']}" +
-                        (f" with {picked}" if up["status"] == "resolved" else "") +
+                        (f" with {picked}" if up["status"] == "resolved" else
+                         f", falling back on {picked}" if selected else "") +
                         f", and this only applied if it picked {' or '.join(when)}.")
                 self.conn.execute("UPDATE decisions SET status='cancelled', updated_at=? WHERE id=?", (now_iso(), did))
                 self._event(did, "decision.cancelled", DEPENDENCY_ACTOR,
@@ -1488,29 +1573,39 @@ class Store:
             shown, files = visuals(body.get("visuals"))
             deps = self._check_dependencies(did, space, _dependencies(body.get("depends_on", [])), applies=True)
             goals = self._check_goals(_goal_ids(body.get("goals", []), "goals"), space)
+            priority = _priority(_opt_type(body, "priority", str, "normal"))
+            due_reason = _opt_type(body, "due_reason", str, "").strip()
+            # The clock starts once it can be decided, not while it waits on another decision.
+            waiting = any(self.conn.execute("SELECT status FROM decisions WHERE id=?", (x["decision"],))
+                          .fetchone()["status"] == "open" for x in deps)
             if body.get("due_at") is not None:
                 due_at = _due_at(body["due_at"])
+                if not due_reason:
+                    raise ApiError(400, NEEDS_REASON)
+            elif due_reason:
+                raise ApiError(400, "due_reason says why there's a due_at: give that too")
             else:
-                # The clock starts once it can be decided, not while it waits on another decision.
-                waiting = any(self.conn.execute("SELECT status FROM decisions WHERE id=?", (x["decision"],))
-                              .fetchone()["status"] == "open" for x in deps)
-                due_at = None if waiting else self.default_due_at(space)
+                due_at = None if waiting or priority == "high" else self.default_due_at(space)
+            fallback = _fallback(body.get("fallback"))
             self.conn.execute(
                 """INSERT INTO decisions (id, num, space, title, context, source, min_select, max_select,
                    attribute_defs, links, issues, tags, metadata, due_at, idempotency_key, created_at, updated_at,
-                   resume, visuals)
-                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                   resume, visuals, priority, due_reason, fallback, remind_at)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                 (did, num, space, title, _opt_type(body, "context", str, ""),
                  _opt_type(body, "source", str, actor), min_select, max_select, canonical(defs),
                  canonical(_links(body.get("links"))), canonical(_issues(body.get("issues") or [])),
                  canonical(_opt_type(body, "tags", list, [])),
                  canonical(_opt_type(body, "metadata", dict, {})), due_at,
-                 key, ts, ts, canonical(r) if (r := _resume(body.get("resume"))) else None, canonical(shown)),
+                 key, ts, ts, canonical(r) if (r := _resume(body.get("resume"))) else None, canonical(shown),
+                 priority, due_reason, canonical(fallback) if fallback else None,
+                 None if waiting else next_reminder(priority, due_at)),
             )
             self._store_files(files)
             self._write_dependencies(did, deps)
             self._write_decision_goals(did, goals)
             self._insert_options(did, _opt_type(body, "options", list, []), actor)
+            self._check_fallback(did, fallback)
             hooks = body.get("webhooks") or ([body["webhook"]] if body.get("webhook") else [])
             created_subs = [self._create_sub(h, did, space) for h in hooks]
             self._event(did, "decision.created", actor, {"decision": self._decision_dict(did)})
@@ -1518,6 +1613,12 @@ class Store:
             # Secrets are only ever revealed in the response that created them.
             out["webhooks"] = created_subs
             return out, True
+
+    def _check_fallback(self, did: str, fallback: dict | None, adding=()):
+        """The option to fall back on has to be one of the decision's, or of those being added to it."""
+        ids = {*self._option_labels(did), *(str(o["id"]) for o in adding if isinstance(o, dict) and o.get("id") is not None)}
+        if fallback and fallback["option"] and fallback["option"] not in ids:
+            raise ApiError(400, f"the fallback {fallback['option']!r} isn't one of the options ({', '.join(sorted(ids)) or 'none'})")
 
     @staticmethod
     def _check_select_bounds(min_select, max_select):
@@ -1580,7 +1681,7 @@ class Store:
                 d = self._decision_dict(row["id"], row)
                 out.append({
                     k: d[k] for k in ("id", "space", "url", "title", "source", "status", "tags", "created_at",
-                                      "updated_at", "resolved_at", "due_at", "resolution", "closed",
+                                      "updated_at", "resolved_at", "priority", "due_at", "due_reason", "resolution", "closed",
                                       "pending_attribute_requests", "min_select", "max_select", "resume",
                                       "resume_state", "waiting_on", "outdated_by", "issues")
                 } | {"option_count": counts[0], "excluded_count": counts[1] or 0,
@@ -1599,18 +1700,27 @@ class Store:
                 news += self._remove_option(did, str(oid), actor)
             changes = {}
             sets = {}
-            for field, kinds in (("title", str), ("context", str), ("source", str), ("due_at", str)):
+            for field, kinds in (("title", str), ("context", str), ("source", str)):
                 if field in body:
                     val = _opt_type(body, field, kinds)
                     if field == "title" and not (val or "").strip():
                         raise ApiError(400, "title cannot be empty")
-                    if field == "due_at":
-                        if val is None and self.deadline_days_for(row["space"]) > 0:
-                            raise ApiError(400, "decisions can't go without a deadline; set a later due_at instead")
-                        val = None if val is None else _due_at(val)
                     if val != row[field]:
                         changes[field] = [row[field], val]
                         sets[field] = val
+            for field, val in self._changed_deadline(did, row, body).items():
+                if val != row[field]:
+                    sets[field] = val
+                    if field != "remind_at":  # it follows from the others
+                        changes[field] = [row[field], val]
+            if "fallback" in body:
+                val = _fallback(body["fallback"])
+                # Read again: an option removed just now takes a fallback on it along.
+                old = json.loads(f) if (f := self._decision_row(did)["fallback"]) else None
+                self._check_fallback(did, val, body.get("add_options") or [])
+                if val != old:
+                    changes["fallback"] = [old, val]
+                    sets["fallback"] = canonical(val) if val else None
             for field, kinds in (("tags", list), ("metadata", dict)):
                 if field in body:
                     val = _opt_type(body, field, kinds, [] if kinds is list else {})
@@ -1686,6 +1796,35 @@ class Store:
                 news += self._add_options(did, _opt_type(body, "add_options", list), actor)
             self._tell_dependents(did, actor, session, decision_edit_diff(changes) + news)
             return self._decision_dict(did)
+
+    def _changed_deadline(self, did: str, row, body: dict) -> dict:
+        """The priority, due_at, due_reason and remind_at after an edit. What holds afterwards: a high-priority
+        decision has a deadline only with a reason for it (a best-before), and a normal one always has one, unless
+        the space has no default. Moving a deadline later needs no reason; a sooner one does."""
+        if not {"priority", "due_at", "due_reason"} & set(body):
+            return {}
+        priority = _priority(_opt_type(body, "priority", str, row["priority"]))
+        due_at = row["due_at"]
+        reason = _opt_type(body, "due_reason", str, "").strip() if "due_reason" in body else row["due_reason"]
+        default = None if self._open_upstreams(did) else self.default_due_at(row["space"])
+        if body.get("due_at") is not None:
+            due_at = _due_at(body["due_at"])
+            if not reason and (priority == "high" or row["due_at"] is None or due_at < row["due_at"]):
+                raise ApiError(400, NEEDS_REASON)
+        elif "due_at" in body:
+            if priority != "high" and self.deadline_days_for(row["space"]) > 0:
+                raise ApiError(400, "decisions can't go without a deadline; set a later due_at instead, or priority high")
+            due_at, reason = None, ""
+        if reason and not due_at:
+            raise ApiError(400, "due_reason says why there's a due_at: give that too")
+        if priority == "high" and not reason:
+            due_at = None
+        elif priority != row["priority"] and due_at is None:
+            due_at = default
+        out = {"priority": priority, "due_at": due_at, "due_reason": reason}
+        if (priority, due_at) != (row["priority"], row["due_at"]):
+            out["remind_at"] = next_reminder(priority, due_at)
+        return out
 
     def _tell_dependents(self, did: str, actor: str, session: str | None, diff: list[str]):
         """`did` was just edited (`diff`): while it's open, each open decision that depends on it logs
@@ -1765,7 +1904,7 @@ class Store:
             row = self._decision_row(did, scope)
             previous = json.loads(row["resolution"]) if row["resolution"] else None
             data = {"note": note, "previous_status": row["status"], "previous_resolution": previous}
-            due_at = row["due_at"]
+            clock = {k: row[k] for k in ("due_at", "due_reason", "remind_at")}
             if status == "open":
                 unmet = [x for x in self._dependency_view(did, row)["depends_on"] if x["state"] == "unmet"]
                 if unmet:
@@ -1773,19 +1912,21 @@ class Store:
                     raise ApiError(409, f"{did} only applies if {x['decision']} picks {' or '.join(x['when'])}, "
                                         f"and it's {x['status']}: change {x['decision']} or remove the dependency first")
                 # Reopening restarts a passed (or missing) deadline; otherwise it would expire again at once.
-                if (new_due := self._restart_deadline(row)) != due_at:
-                    due_at = data["due_at"] = new_due
+                new = self._restart_deadline(row)
+                data |= {k: new[k] for k in ("due_at", "due_reason") if new[k] != clock[k]}
+                clock = new
             self.conn.execute(
-                "UPDATE decisions SET status=?, resolution=NULL, resolved_at=NULL, due_at=?, updated_at=? WHERE id=?",
-                (status, due_at, now_iso(), did))
+                "UPDATE decisions SET status=?, resolution=NULL, resolved_at=NULL, due_at=?, due_reason=?, remind_at=?, "
+                "updated_at=? WHERE id=?", (status, *clock.values(), now_iso(), did))
             self._event(did, etype, actor, data)
             if status != row["status"]:
                 self._settle_dependents(did, was_open=row["status"] == "open")
             return self._decision_dict(did)
 
     def expire_due(self) -> list[str]:
-        """Close every open decision whose deadline has passed as `expired` (not `cancelled`):
-        nobody decided in time, so it wasn't important enough. Its listeners and resumer are notified."""
+        """Close every open decision whose deadline has passed as `expired` (not `cancelled`): nobody decided in
+        time. Its listeners and resumer are notified. Without a due_reason that means it didn't matter enough to
+        answer; with one, only that an answer is no use any more. High priority without one has no deadline."""
         now = datetime.now(timezone.utc)
         expired = []
         with self.tx():
@@ -1802,10 +1943,27 @@ class Store:
                 self.conn.execute("UPDATE decisions SET status='expired', updated_at=? WHERE id=?",
                                   (now_iso(), row["id"]))
                 self._event(row["id"], "decision.expired", DEADLINE_ACTOR,
-                            {"due_at": row["due_at"], "previous_status": "open"})
+                            {"due_at": row["due_at"], "due_reason": row["due_reason"], "priority": row["priority"],
+                             "fallback": self._fallback_view(row), "previous_status": "open"})
                 self._settle_dependents(row["id"], was_open=True)
                 expired.append(row["id"])
         return expired
+
+    def remind_due(self) -> list[str]:
+        """Log `decision.reminded` for each open decision whose next reminder is due (high priority ones), and set the
+        one after. It's for the user: the GUI shows it and webhooks that ask for it hear it, but no agent is woken."""
+        reminded = []
+        with self.tx():
+            for row in self.conn.execute("SELECT * FROM decisions WHERE status='open' AND remind_at<=? ORDER BY num",
+                                         (now_iso(),)).fetchall():
+                if self._open_upstreams(row["id"]):  # not the user's concern yet; unlocking sets it anew
+                    continue
+                self.conn.execute("UPDATE decisions SET remind_at=? WHERE id=?",
+                                  (next_reminder(row["priority"], row["due_at"], 0.8), row["id"]))
+                self._event(row["id"], "decision.reminded", DEADLINE_ACTOR,
+                            {"due_at": row["due_at"], "due_reason": row["due_reason"]})
+                reminded.append(row["id"])
+        return reminded
 
     def comment(self, raw_id: str, body: dict, actor: str, scope: Scope = ALL) -> dict:
         """A comment on the decision as a whole: sent to the agent (`decision.told`), or with `quiet`, kept here
@@ -2713,7 +2871,8 @@ class Store:
                 (subject, TERMINAL_EVENTS[row["status"]])).fetchone()
             res = json.loads(row["resolution"]) if row["resolution"] else {}
             note = res.get("note") or (json.loads(ev["data"]).get("note") if ev else "") or ""
-            out |= {"outcome": self._outcome(row), "due_at": row["due_at"]}
+            out |= {"outcome": self._outcome(row), "priority": row["priority"], "due_at": row["due_at"],
+                    "due_reason": row["due_reason"], "fallback": self._fallback_view(row)}
         if ev:
             out |= {"by": ev["actor"], "at": ev["ts"], "note": note}
         return out
@@ -3204,7 +3363,7 @@ class Store:
             wake = self._resume_state(row["id"], row)
             open_ = row["status"] == "open"
             decisions.append({"id": row["id"], "space": row["space"], "title": row["title"], "status": row["status"],
-                              "due_at": row["due_at"], "created_at": row["created_at"],
+                              "priority": row["priority"], "due_at": row["due_at"], "created_at": row["created_at"],
                               "updated_at": row["updated_at"], "outcome": self._outcome(row),
                               "options": self._option_labels(row["id"]), "resume_state": wake,
                               "activity": self._activity("decision", open_, wake, "decide" if open_ else None)})
@@ -3628,7 +3787,12 @@ class Store:
         self.conn.execute("DELETE FROM options WHERE decision_id=? AND id=?", (did, oid))
         self._touch(did)
         option = self._option_dict(row)
-        self._event(did, "option.removed", actor, {"option": option})
+        data = {"option": option}
+        f = self._decision_row(did)["fallback"]
+        if f and json.loads(f)["option"] == oid:
+            self.conn.execute("UPDATE decisions SET fallback=NULL WHERE id=?", (did,))
+            data["fallback"] = json.loads(f)  # it went with the option
+        self._event(did, "option.removed", actor, data)
         return [_option_line("-", option)]
 
     def set_excluded(self, raw_id: str, body: dict, excluded: bool, actor: str, scope: Scope = ALL) -> dict:

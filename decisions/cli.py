@@ -161,9 +161,16 @@ def _until(iso: str) -> str:
     return f"in {text}" if s >= 0 else f"{text} ago"
 
 
+def _fallback_text(f: dict) -> str:
+    """What a decision's `fallback` says happens if nobody decides."""
+    option = f["option"] and f"{f['option']}: {f['label']}" + (" (which the user has excluded)" if f["excluded"] else "")
+    return ". ".join(x for x in (option, f["note"]) if x)
+
+
 def _summary(d: dict) -> str:
     by_id = {o["id"]: o for o in d["options"]}
-    lines = [f"{d['id']}  [{d['status']}]  {d['title']}", f"  {d['url']}"]
+    high = " [high priority]" if d["priority"] == "high" else ""
+    lines = [f"{d['id']}  [{d['status']}]{high}  {d['title']}", f"  {d['url']}"]
     for g in d.get("goals", []):
         lines.append(f"  toward {g['goal']} [{g['status']}] {g['title']}")
     for x in d.get("depends_on", []):
@@ -178,9 +185,19 @@ def _summary(d: dict) -> str:
     if d.get("waiting_on"):
         lines.append(f"  waiting on {', '.join(d['waiting_on'])}: it can't be decided or expire until then")
     elif d.get("due_at") and d["status"] == "open":
-        lines.append(f"  expires {_until(d['due_at'])} ({d['due_at']}) unless decided")
+        lines.append(f"  expires {_until(d['due_at'])} ({d['due_at']}) unless decided"
+                     + (f": {d['due_reason']}" if d["due_reason"] else ""))
+    elif d["status"] == "open" and d["priority"] == "high":
+        lines.append("  never expires: it waits until it's decided")
     elif d["status"] == "expired":
-        lines.append(f"  expired {_until(d['due_at']) if d.get('due_at') else ''}: nobody decided before the deadline")
+        lines.append(f"  expired {_until(d['due_at']) if d.get('due_at') else ''}: nobody decided before the deadline"
+                     + (f" ({d['due_reason']})" if d["due_reason"] else ""))
+    if d["status"] == "open" and d.get("remind_at") and not d.get("waiting_on"):
+        lines.append(f"  reminds the user {_until(d['remind_at'])}")
+    if d["fallback"] and d["status"] in ("open", "expired"):
+        lead = ("fell back on" if d["status"] == "expired" else "if nobody decides" if d.get("due_at") else
+                "until it's decided")
+        lines.append(f"  {lead}: {_fallback_text(d['fallback'])}")
     if d.get("resume") and d["status"] == "open":
         r = d["resume"]
         lines.append(f"  resumes {r['agent']} session {r['session_id']} on {r['machine']}"
@@ -340,8 +357,7 @@ def cmd_create(args):
         body.setdefault("webhooks", []).append({"url": args.webhook, **({"require_ack": True} if args.require_ack else {})})
     if args.meta:
         body.setdefault("metadata", {}).update(dict(m.split("=", 1) for m in args.meta))
-    if args.due:
-        body["due_at"] = _parse_due(args.due)
+    _importance(args, body)
     if args.goal:
         body["goals"] = [*body.get("goals", []), *args.goal]
     if args.issue:
@@ -507,6 +523,31 @@ def _parse_due(raw: str) -> str:
         "+00:00", "Z")
 
 
+def _importance(args, body: dict):
+    """--priority, --due, --due-reason and --fallback, as `decide create` and `decide edit` send them."""
+    if args.priority:
+        body["priority"] = args.priority
+    if args.due:
+        body["due_at"] = _parse_due(args.due)
+    if args.due_reason is not None:
+        body["due_reason"] = args.due_reason
+    if args.fallback or args.fallback_note:
+        body["fallback"] = {"option": args.fallback, "note": args.fallback_note}
+
+
+def _importance_flags(p, due_help: str):
+    p.add_argument("--priority", choices=("normal", "high"),
+                   help="how much it matters to the user, which is not how soon. high: goes first, never expires for lack "
+                        "of an answer (unless it has a --due), and reminds the user until it's decided")
+    p.add_argument("--due", help=due_help)
+    p.add_argument("--due-reason", metavar="WHY",
+                   help="what makes an answer after --due useless, e.g. \"the release is cut then\"; the user sees it")
+    p.add_argument("--fallback", metavar="OPTION_ID",
+                   help="the option you'll go with if nobody decides; the user sees it")
+    p.add_argument("--fallback-note", metavar="TEXT",
+                   help="what it means for the user if nobody decides, e.g. \"existing installs stay exposed\"")
+
+
 def cmd_edit(args):
     """Change a decision that already exists: its title, context, deadline, or the session resumed when it's decided."""
     c = Client()
@@ -516,8 +557,10 @@ def cmd_edit(args):
         body["title"] = args.title
     if args.context is not None:
         body["context"] = args.context
-    if args.due:
-        body["due_at"] = _parse_due(args.due)
+    _importance(args, body)
+    if "fallback" in body and not (args.fallback and args.fallback_note):  # the part not given stays as it was
+        old = c.call("GET", path)["fallback"] or {}
+        body["fallback"] = {k: v or old.get(k) for k, v in body["fallback"].items()}
     if args.options_spec:
         body["options"] = args.options_spec  # for _attach_images, then sent as add_options
     if args.visual or args.context or args.options_spec:
@@ -560,8 +603,8 @@ def cmd_edit(args):
         body["resume"] = target
     if not body:
         sys.exit("error: nothing to change; give --title, --context, --option, --drop-option, --depends-on, "
-                 "--drop-depends-on, --due, --visual, --drop-visual, --cwd, --add-dir, --no-add-dirs, --session or "
-                 "--no-resume. To change an option that's there, use `decide fill`")
+                 "--drop-depends-on, --priority, --due, --due-reason, --fallback, --fallback-note, --visual, "
+                 "--drop-visual, --cwd, --add-dir, --no-add-dirs, --session or --no-resume. To change an option that's there, use `decide fill`")
     print(_summary(c.call("PATCH", path, body)))
 
 
@@ -649,10 +692,11 @@ def cmd_list(args):
         if d.get("outdated_by"):
             due += f"  [outdated by {', '.join(d['outdated_by'])}]"
         space = f"{d['space']:<10} " if show_space else ""
+        high = "[high] " if d["priority"] == "high" else ""
         r = d.get("resume")
         about = ", ".join([f"from {d['source']}"] * bool(d["source"]) + [f"#{t}" for t in d["tags"]]
                           + [f"resumes {r['agent']} on {r['machine']}" if r else "resumes nobody"])
-        print(f"{d['id']:>7}  {space}{d['status']:<9} {d['title']}{pending}{due}  ({about})")
+        print(f"{d['id']:>7}  {space}{d['status']:<9} {high}{d['title']}{pending}{due}  ({about})")
 
 
 def _goal_line(g: dict) -> str:
@@ -1385,7 +1429,8 @@ def _session_activity(x: dict) -> str:
             "to_wake": "to be resumed with the news" + (f": waits, {st['detail']['reason']}"
                                                          if st.get("status") == "waiting" and (st.get("detail") or {}).get("reason") else ""),
             "failed": "resuming the session failed" + (f": {st['detail']['error']}" if (st.get("detail") or {}).get("error") else ""),
-            "asks_you": "waits for the user" + (f", due {_until(x['due_at'])}" if x.get("due_at") else ""),
+            "asks_you": "waits for the user" + (", high priority" if x.get("priority") == "high" else "")
+                        + (f", due {_until(x['due_at'])}" if x.get("due_at") else ""),
             "waiting": f"resumes once {', '.join(y for y in x.get('subjects', []) if y not in x.get('settled', []))} "
                        "are settled",
             "open": "the agent works toward it"}.get(x["activity"], x["activity"])
@@ -1541,6 +1586,31 @@ def _resume_prompt(d: dict) -> str:
                    f'Full details: `decide get {d["id"]} --json`.')
 
 
+def _expired_advice(x: dict) -> str:
+    """What a session should make of a decision of its own that nobody decided in time: why it expired, and what to do."""
+    when = f'({x.get("due_at")})'
+    if x["due_reason"]:
+        why = (f'expired: its best-before passed {when}, with the reason "{x["due_reason"]}", and nobody had decided. '
+               f'That says nothing about how much it matters. ')
+    else:
+        why = f'expired: nobody decided before its deadline {when}. Treat it as not important enough to block on. '
+    f = x["fallback"]
+    if f and f["option"] and not f["excluded"]:
+        do = f'Go with the fallback you gave: {f["option"]} ({f["label"]})' + (f'. {f["note"]}' if f["note"] else "")
+    elif f and f["option"]:
+        do = (f'The fallback you gave, {f["option"]} ({f["label"]}), is one the user has excluded, so don\'t take it: '
+              f'use your own best judgement where the task needs an answer (or drop that part)')
+    elif f:
+        do = f'What you said would happen then: {f["note"]}'
+    else:
+        do = 'Use your own best judgement where the task needs an answer (or drop that part)'
+    do = do.rstrip(".") + ", and say in your final message what you did and why."
+    if x["priority"] == "high":
+        do += (" It was high priority: do nothing that can't be undone or that needs the user's say-so, and put what's "
+               "still undecided first in that message.")
+    return why + do
+
+
 def _decision_news(d: dict) -> str:
     instruction = d["resume"].get("prompt") or "Continue the task that was waiting on this decision."
     if d["status"] == "open":
@@ -1552,10 +1622,7 @@ def _decision_news(d: dict) -> str:
                 f'step 3 of the decisions skill, then end your turn without waiting: you\'ll be resumed again when '
                 f'it\'s decided. Don\'t act on the decision yet.')
     if d["status"] == "expired":
-        return (f'[decisions] {d["id"]} "{d["title"]}" expired: the user didn\'t decide before its deadline '
-                f'({d.get("due_at")}), so it was closed unanswered. Treat it as not important enough to block on: '
-                f'continue without it, using your own best judgement where the task needs an answer (or drop '
-                f'that part), and say in your final message what you chose and why. {instruction} '
+        return (f'[decisions] {d["id"]} "{d["title"]}" {_expired_advice(d)} {instruction} '
                 f'Full details: `decide get {d["id"]} --json`.')
     r = d["resolution"]
     labels = "; ".join(o["label"] for o in d["selected_options"]) or "(nothing)"
@@ -1670,9 +1737,7 @@ def _wait_news(x: dict) -> str:
     if x["status"] == "resolved":
         return f'{head} was resolved{by}: {"; ".join(x["outcome"]) or "(nothing)"}.{note}'
     if x["status"] == "expired":
-        return (f'{head} expired: nobody decided before its deadline ({x.get("due_at")}). Treat it as not important '
-                f'enough to block on: use your own best judgement where the task needs an answer (or drop that part), '
-                f'and say in your final message what you chose and why.')
+        return f'{head} {_expired_advice(x)}'
     return f'{head} was cancelled{by}: stop that part.{note}'
 
 
@@ -2942,8 +3007,9 @@ def _main(argv):
     s.add_argument("--webhook", help="webhook URL to notify")
     s.add_argument("--require-ack", action="store_true", help="re-fire webhook until acked")
     s.add_argument("--meta", action="append", help="metadata key=value (repeatable)")
-    s.add_argument("--due", help="deadline, after which the undecided decision expires: 36h, 2d, 1w, or an ISO "
-                                 "timestamp (default: the server's deadline_days, normally 4 days)")
+    _importance_flags(s, "best-before: when an answer stops being useful, and the undecided decision expires: 36h, 2d, "
+                         "1w, or an ISO timestamp. Needs --due-reason. Not for urgency: that's --priority high (default: "
+                         "the server's deadline_days, normally 4 days; none for high priority)")
     s.add_argument("--goal", action="append", metavar="G-N", help="a goal this decision is a step toward (repeatable)")
     s.add_argument("--issue", action="append", metavar="URL",
                    help="an issue (Linear, Jira, GitHub, …) where it's being acted on (repeatable)")
@@ -2957,7 +3023,8 @@ def _main(argv):
     s.set_defaults(fn=cmd_create)
 
     s = sub.add_parser("edit", help="change what a decision asks while it's open (title, context, options, what it "
-                                    "depends on, visuals), its deadline or resume target. Decisions that depend on it "
+                                    "depends on, visuals), its priority, deadline, fallback or resume target. "
+                                    "Decisions that depend on it "
                                     "are told what changed")
     s.add_argument("id")
     s.add_argument("--title")
@@ -2971,7 +3038,7 @@ def _main(argv):
     s.add_argument("--visual", action="append", metavar="PATH[=CAPTION]",
                    help="add an image or HTML page, or replace the one at the same path (repeatable)")
     s.add_argument("--drop-visual", action="append", metavar="PATH", help="remove a visual (repeatable)")
-    s.add_argument("--due", help="new deadline: 36h, 2d, 1w from now, or an ISO timestamp")
+    _importance_flags(s, "new deadline: 36h, 2d, 1w from now, or an ISO timestamp. A sooner one needs --due-reason")
     s.add_argument("--cwd", metavar="DIR", help="directory to resume the session in")
     s.add_argument("--add-dir", action="append", metavar="DIR",
                    help="directories besides the cwd that the resumed session may reach (repeatable): replaces the "

@@ -33,13 +33,20 @@ def decision_markdown(d: dict, include=FIELDS) -> str:
         lines += [f"# {d['title']}", ""]
     if has("status"):
         meta = [f"**Status:** {d['status']}"]
+        if d["priority"] == "high":
+            meta.append("**Priority:** high")
         if d["source"]:
             meta.append(f"**Source:** {d['source']}")
         meta.append(f"**Created:** {d['created_at'][:16].replace('T', ' ')} UTC")
         if d.get("due_at") and d["status"] in ("open", "expired"):
             label = "Expires" if d["status"] == "open" else "Expired"
-            meta.append(f"**{label}:** {d['due_at'][:16].replace('T', ' ')} UTC")
+            meta.append(f"**{label}:** {d['due_at'][:16].replace('T', ' ')} UTC"
+                        + (f" ({d['due_reason']})" if d["due_reason"] else ""))
         lines += [" · ".join(meta), ""]
+        if (f := d["fallback"]) and d["status"] in ("open", "expired"):
+            lead = ("Fell back on" if d["status"] == "expired" else "If nobody decides" if d["due_at"] else
+                    "Until it's decided")
+            lines += [f"**{lead}:** " + ". ".join(x for x in (f["label"], f["note"]) if x), ""]
     if has("relations"):
         start = len(lines)
         for g in d.get("goals", []):

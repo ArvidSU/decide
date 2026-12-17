@@ -1386,9 +1386,9 @@ class DecisionsTest(unittest.TestCase):
         d = self.create()
         due = time.mktime(time.strptime(d["due_at"][:19], "%Y-%m-%dT%H:%M:%S")) - time.timezone
         self.assertAlmostEqual(due - time.time(), 4 * 86400, delta=60)
-        own = self.create(due_at="2030-01-02T03:04:05+02:00")
+        own = self.create(due_at="2030-01-02T03:04:05+02:00", due_reason="the offer ends")
         self.assertEqual(own["due_at"], "2030-01-02T01:04:05.000Z")
-        self.call("POST", "/api/decisions", {"title": "x", "due_at": "friday"}, expect=400)
+        self.call("POST", "/api/decisions", {"title": "x", "due_at": "friday", "due_reason": "r"}, expect=400)
         self.call("PATCH", f"/api/decisions/{d['id']}", {"due_at": None}, expect=400)
         self.assertIn("Expires:", self.call("GET", f"/api/decisions/{d['id']}/markdown"))
 
@@ -1402,7 +1402,7 @@ class DecisionsTest(unittest.TestCase):
             self.call("GET", f"/api/decisions/{overdue['id']}/wait?timeout=10")))
         waiter.start()
         time.sleep(0.2)
-        self.call("PATCH", f"/api/decisions/{overdue['id']}", {"due_at": self.past()})
+        self.call("PATCH", f"/api/decisions/{overdue['id']}", {"due_at": self.past(), "due_reason": "r"})
         self.assertEqual(self.store.expire_due(), [overdue["id"]])
         waiter.join(10)
         self.assertEqual(res["event"]["type"], "decision.expired")
@@ -1422,9 +1422,137 @@ class DecisionsTest(unittest.TestCase):
         self.assertTrue(rx2.wait_for(1))
         self.assertEqual(json.loads(rx2.received[0][1])["event"]["type"], "decision.expired")
 
+    def hours_left(self, ts):
+        from datetime import datetime
+        return (datetime.fromisoformat(ts).timestamp() - time.time()) / 3600
+
+    def overdue(self, did, column="due_at"):
+        self.store.conn.execute(f"UPDATE decisions SET {column}=? WHERE id=?", (self.past(), did))
+
+    def test_a_deadline_needs_a_reason_so_it_cannot_stand_in_for_urgency(self):
+        soon = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() + 36 * 3600))
+        later = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() + 9 * 86400))
+        self.assertIn("priority high", self.call("POST", "/api/decisions", {"title": "x", "due_at": soon}, expect=400)["error"])
+        self.call("POST", "/api/decisions", {"title": "x", "due_at": soon, "due_reason": " "}, expect=400)
+        self.call("POST", "/api/decisions", {"title": "x", "due_reason": "why"}, expect=400)
+        path = f"/api/decisions/{self.create()['id']}"
+        self.call("PATCH", path, {"due_at": soon}, expect=400)
+        d = self.call("PATCH", path, {"due_at": later})  # giving the user longer needs no reason
+        self.assertEqual((d["due_reason"], d["priority"]), ("", "normal"))
+        d = self.call("PATCH", path, {"due_at": soon, "due_reason": "rc8 is cut then"})
+        self.assertEqual(d["due_reason"], "rc8 is cut then")
+        self.assertIn("(rc8 is cut then)", self.call("GET", path + "/markdown"))
+
+    def test_high_priority_never_expires_for_lack_of_an_answer_and_reminds(self):
+        d = self.create(priority="high", fallback={"note": "Existing installs stay exposed"})
+        self.assertIsNone(d["due_at"])
+        self.assertAlmostEqual(self.hours_left(d["remind_at"]), 24, delta=0.1)
+        self.assertEqual(self.store.remind_due(), [])
+        self.overdue(d["id"], "remind_at")
+        self.assertEqual((self.store.expire_due(), self.store.remind_due(), self.store.remind_due()), ([], [d["id"]], []))
+        path = f"/api/decisions/{d['id']}"
+        got = self.call("GET", path)
+        self.assertEqual(got["status"], "open")
+        self.assertAlmostEqual(self.hours_left(got["remind_at"]), 24, delta=0.1)
+        self.assertEqual(self.call("GET", path + "/events")["events"][-1]["type"], "decision.reminded")
+        # A deadline on it has to be a best-before, and lowering its priority starts the default one.
+        self.call("PATCH", path, {"due_at": "2099-01-01T00:00:00Z"}, expect=400)
+        normal = self.call("PATCH", path, {"priority": "normal"}, actor="me")
+        self.assertAlmostEqual(self.hours_left(normal["due_at"]), 96, delta=0.1)
+        self.assertIsNone(normal["remind_at"])
+        high = self.call("PATCH", path, {"priority": "high"}, actor="me")
+        self.assertEqual((high["due_at"], high["status"]), (None, "open"))
+        self.call("PATCH", path, {"priority": "urgent"}, expect=400)
+        self.call("POST", path + "/cancel", {})
+        reopened = self.call("POST", path + "/reopen", {}, actor="me")
+        self.assertEqual((reopened["due_at"], reopened["priority"]), (None, "high"))
+        self.assertTrue(self.store.verify_chain()["ok"])
+
+    def test_high_priority_with_a_best_before_reminds_on_the_way_and_expires(self):
+        due = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() + 40 * 3600))
+        d = self.create(priority="high", due_at=due, due_reason="the release is cut", fallback="sku-3")
+        self.assertAlmostEqual(self.hours_left(d["remind_at"]), 20, delta=0.1)
+        self.overdue(d["id"], "remind_at")
+        self.assertEqual(self.store.remind_due(), [d["id"]])
+        path = f"/api/decisions/{d['id']}"
+        self.assertAlmostEqual(self.hours_left(self.call("GET", path)["remind_at"]), 32, delta=0.1)
+        self.overdue(d["id"])
+        self.assertEqual(self.store.expire_due(), [d["id"]])
+        data = self.call("GET", path + "/events")["events"][-1]["data"]
+        self.assertEqual((data["due_reason"], data["priority"], data["fallback"]["label"]),
+                         ("the release is cut", "high", "Parka"))
+        # The best-before has passed, so reopening it forgets that: it then waits for an answer.
+        r = self.call("POST", path + "/reopen", {}, actor="me")
+        self.assertEqual((r["due_at"], r["due_reason"]), (None, ""))
+        self.assertEqual(self.store.expire_due(), [])
+
+    def test_a_locked_high_priority_decision_reminds_only_once_it_can_be_decided(self):
+        up = self.caching()
+        d = self.create(priority="high", depends_on=[up["id"]])
+        self.assertIsNone(d["remind_at"])
+        self.call("POST", f"/api/decisions/{up['id']}/resolve", {"selected": ["redis"]}, actor="me")
+        d = self.call("GET", f"/api/decisions/{d['id']}")
+        self.assertIsNone(d["due_at"])
+        self.assertAlmostEqual(self.hours_left(d["remind_at"]), 24, delta=0.1)
+
+    def test_a_fallback_is_one_of_the_options_and_goes_when_it_does(self):
+        self.call("POST", "/api/decisions", {"title": "x", "options": ["a"], "fallback": "nope"}, expect=400)
+        self.call("POST", "/api/decisions", {"title": "x", "options": ["a"], "fallback": {}}, expect=400)
+        d = self.create(fallback="sku-3")
+        path = f"/api/decisions/{d['id']}"
+        self.assertEqual(d["fallback"], {"option": "sku-3", "note": "", "label": "Parka", "excluded": False})
+        self.call("POST", path + "/exclude", {"option_ids": ["sku-3"]}, actor="me")
+        self.assertTrue(self.call("GET", path)["fallback"]["excluded"])
+        self.assertEqual(self.call("PATCH", path, {"add_options": [{"id": "new", "label": "New"}], "fallback": "new"})
+                         ["fallback"]["label"], "New")
+        self.call("DELETE", path + "/options/new")
+        self.assertIsNone(self.call("GET", path)["fallback"])
+        self.assertEqual(self.call("GET", path + "/events")["events"][-1]["data"]["fallback"]["option"], "new")
+
+    def test_what_depends_on_the_fallback_applies_when_it_expires(self):
+        up = self.create(title="Which cache?", options=[{"id": "redis", "label": "Redis"}, {"id": "http", "label": "HTTP"}],
+                         fallback="http")
+        yes = self.create(depends_on=[{"decision": up["id"], "when": ["http"]}])
+        no = self.create(depends_on=[{"decision": up["id"], "when": ["redis"]}])
+        self.overdue(up["id"])
+        self.assertEqual(self.store.expire_due(), [up["id"]])
+        yes, no = (self.call("GET", f"/api/decisions/{x['id']}") for x in (yes, no))
+        self.assertEqual((yes["status"], yes["waiting_on"]), ("open", []))
+        self.assertEqual(no["status"], "cancelled")
+        self.assertIn("falling back on http", no["closed"]["note"])
+
+    def test_what_an_agent_is_told_when_its_decision_expires(self):
+        from decisions.cli import _expired_advice
+        x = {"due_at": "2030-01-01T00:00:00Z", "due_reason": "", "fallback": None, "priority": "normal"}
+        self.assertIn("not important enough", _expired_advice(x))
+        fallback = {"option": "a", "label": "Plan A", "note": "", "excluded": False}
+        told = _expired_advice(x | {"due_reason": "rc8 is cut", "fallback": fallback, "priority": "high"})
+        self.assertNotIn("not important enough", told)
+        for part in ("rc8 is cut", "a (Plan A)", "can't be undone"):
+            self.assertIn(part, told)
+        told = _expired_advice(x | {"fallback": fallback | {"excluded": True}})
+        self.assertIn("don't take it", told)
+
+    def test_priority_and_fallback_from_the_cli(self):
+        env = os.environ | {"DECISIONS_URL": self.base, "PYTHONPATH": ROOT}
+        run = lambda *a: subprocess.run([sys.executable, "-m", "decisions", *a], env=env, cwd=self.tmp,
+                                        capture_output=True, text=True)
+        self.assertIn("--priority high", run("create", "--title", "x", "-o", "A", "--due", "36h").stderr)
+        did = run("create", "--title", "Patch now?", "-o", "Only rc8", "--id", "rc8", "--priority", "high",
+                  "--fallback", "rc8", "--fallback-note", "Installs stay exposed", "-q").stdout.strip()
+        got = run("get", did).stdout
+        for part in ("[high priority]", "never expires", "until it's decided: rc8: Only rc8. Installs stay exposed"):
+            self.assertIn(part, got)
+        self.assertIn("[high] Patch now?", run("list").stdout)
+        got = run("edit", did, "--due", "36h", "--due-reason", "rc8 is cut").stdout
+        self.assertIn("unless decided: rc8 is cut", got)
+        self.assertIn("if nobody decides: rc8", got)
+        got = run("edit", did, "--fallback-note", "Nobody is told").stdout  # the option stays
+        self.assertIn("if nobody decides: rc8: Only rc8. Nobody is told", got)
+
     def test_dispatcher_expires_in_the_background_and_reopen_restarts_the_deadline(self):
         self.dispatcher.expire_interval = 0.05
-        d = self.create(due_at=self.past())
+        d = self.create(due_at=self.past(), due_reason="r")
         deadline = time.time() + 5
         while self.call("GET", f"/api/decisions/{d['id']}")["status"] != "expired" and time.time() < deadline:
             time.sleep(0.05)
@@ -1442,7 +1570,7 @@ class DecisionsTest(unittest.TestCase):
                             "CLAUDE_CODE_SESSION_ID": "sess-x"}
         run = lambda *a: subprocess.run([sys.executable, "-m", "decisions", *a], env=env, cwd=self.tmp,
                                         capture_output=True, text=True)
-        did = run("create", "--title", "Nobody cares", "-o", "A", "--due", "2h", "-q").stdout.strip()
+        did = run("create", "--title", "Nobody cares", "-o", "A", "--due", "2h", "--due-reason", "the offer ends", "-q").stdout.strip()
         self.assertIn("expires in 1h 5", run("get", did).stdout)
         resumer = subprocess.Popen(
             [sys.executable, "-m", "decisions", "resumer", "run", "--command",
@@ -1450,7 +1578,7 @@ class DecisionsTest(unittest.TestCase):
             env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
         try:
             resumer.stdout.readline()
-            self.call("PATCH", f"/api/decisions/{did}", {"due_at": self.past()})
+            self.call("PATCH", f"/api/decisions/{did}", {"due_at": self.past(), "due_reason": "r"})
             self.store.expire_due()
             deadline = time.time() + 10
             while self.call("GET", f"/api/decisions/{did}")["resume_state"]["status"] != "finished" \
@@ -1462,6 +1590,7 @@ class DecisionsTest(unittest.TestCase):
             resumer.terminate(); resumer.wait()
         line = open(out).read()
         self.assertTrue(line.startswith("decision.expired|[decisions] "))
+        self.assertNotIn("not important enough", line)  # its best-before passed, which says nothing about that
         self.assertIn("expired", line)
 
     def test_resumer_resumes_to_fill_in_unless_the_session_is_waiting_live(self):
@@ -1738,7 +1867,7 @@ class DecisionsTest(unittest.TestCase):
         run = lambda *a: subprocess.run([sys.executable, "-m", "decisions", *a], env=env, cwd=self.tmp,
                                         capture_output=True, text=True)
         d1 = run("create", "--title", "Which cache?", "-o", "Redis", "-o", "CDN", "-q").stdout.strip()
-        d2 = run("create", "--title", "Which queue?", "-o", "SQS", "--due", "2h", "-q").stdout.strip()
+        d2 = run("create", "--title", "Which queue?", "-o", "SQS", "--due", "2h", "--due-reason", "the offer ends", "-q").stdout.strip()
         gid = self.goal("Subgoal done elsewhere")["id"]
         self.assertIn("no agent session", run("after", d1, "--session", "", "--no-resume").stderr)
         made = run("after", d1, d2, f"{self.base}/g/{gid}", "--prompt", "Wire them together.")
@@ -1752,7 +1881,7 @@ class DecisionsTest(unittest.TestCase):
         try:
             resumer.stdout.readline()
             self.call("POST", f"/api/decisions/{d1}/resolve", {"selected": ["1"], "note": "we run it"}, actor="me")
-            self.call("PATCH", f"/api/decisions/{d2}", {"due_at": self.past()})
+            self.call("PATCH", f"/api/decisions/{d2}", {"due_at": self.past(), "due_reason": "r"})
             self.store.expire_due()
             time.sleep(0.5)
             self.assertFalse(os.path.exists(out))  # held, not woken one by one
@@ -2137,7 +2266,7 @@ class DecisionsTest(unittest.TestCase):
         up = self.caching()
         client = self.create(title="Which Redis client?",
                              depends_on=[{"decision": up["id"], "when": ["redis"], "note": "only with Redis"}])
-        later = self.create(title="Cache TTL?", depends_on=[up["id"]], due_at=self.past())
+        later = self.create(title="Cache TTL?", depends_on=[up["id"]], due_at=self.past(), due_reason="r")
         self.assertEqual(client["waiting_on"], [up["id"]])
         self.assertIsNone(client["due_at"])  # the clock starts once it can be decided
         dep = client["depends_on"][0]
@@ -4940,7 +5069,14 @@ class SchemaTest(unittest.TestCase):
     @staticmethod
     def before_waits(conn):
         """Take a database back to before version 8."""
+        SchemaTest.before_priorities(conn)
         conn.execute("DROP TABLE waits")
+
+    @staticmethod
+    def before_priorities(conn):
+        """Take a database back to before version 9."""
+        for column in ("priority", "due_reason", "fallback", "remind_at"):
+            conn.execute(f"ALTER TABLE decisions DROP COLUMN {column}")
 
     def test_version_7_gives_decisions_visuals_and_keeps_their_options(self):
         from decisions import store as st
@@ -4985,6 +5121,29 @@ class SchemaTest(unittest.TestCase):
         fresh.executescript(st.SCHEMA)
         self.assertEqual(st.schema_differences(st.schema_structure(store.conn), st.schema_structure(fresh)), [])
         self.assertEqual(store.create_wait({"on": [gid], "resume": resume}, "agent")["id"], "W-1")
+        self.assertTrue(store.verify_chain()["ok"])
+
+    def test_version_9_gives_decisions_a_priority_and_keeps_their_deadlines(self):
+        from decisions import store as st
+        store = self.open()
+        soon = store.create_decision({"title": "Keep me", "options": [{"label": "A"}]}, "agent")[0]
+        done = store.create_decision({"title": "Decided", "options": [{"label": "A"}]}, "agent")[0]
+        store.resolve(done["id"], {"selected": ["1"], "note": "why"}, "me")
+        self.before_priorities(store.conn)
+        store.conn.execute("PRAGMA user_version=8")
+        store.conn.close()
+        store = self.open()
+        self.assertEqual((store.schema_was, self.version()), (8, st.SCHEMA_VERSION))
+        kept = store.get_decision(soon["id"])
+        self.assertEqual([kept[k] for k in ("title", "status", "due_at", "priority", "due_reason", "fallback", "remind_at")],
+                         ["Keep me", "open", soon["due_at"], "normal", "", None, None])
+        self.assertEqual(store.get_decision(done["id"])["resolution"]["note"], "why")
+        self.assertTrue(store.verify_chain()["ok"])
+        fresh = sqlite3.connect(":memory:")
+        fresh.executescript(st.SCHEMA)
+        self.assertEqual(st.schema_differences(st.schema_structure(store.conn), st.schema_structure(fresh)), [])
+        high = store.update_decision(soon["id"], {"priority": "high"}, "me")
+        self.assertEqual((high["priority"], high["due_at"]), ("high", None))
         self.assertTrue(store.verify_chain()["ok"])
 
     def test_a_migration_that_misses_the_schema_changes_nothing(self):

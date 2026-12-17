@@ -200,6 +200,10 @@ input[type="checkbox"]:focus-visible, input[type="radio"]:focus-visible { outlin
 .d-sub .sep { color: var(--border-strong); }
 .chip { display: inline-flex; align-items: center; gap: 5px; padding: 2px 9px; border-radius: 999px; background: var(--panel); border: 1px solid var(--border); font-size: 12.5px; color: var(--muted); line-height: 1.5; }
 a.chip:hover { border-color: var(--border-strong); color: var(--text); text-decoration: none; }
+.chip.priority { gap: 4px; }
+button.chip.priority { cursor: pointer; }
+button.chip.priority:hover { border-color: var(--border-strong); color: var(--text); }
+.chip.priority.high, button.chip.priority.high:hover { background: var(--bad-soft); color: var(--bad); border-color: transparent; font-weight: 550; }
 .chip.id { cursor: pointer; font-weight: 600; color: var(--text); font-variant-numeric: tabular-nums; }
 .chip.id:hover { border-color: var(--border-strong); }
 .chip.id .i { color: var(--faint); }
@@ -268,6 +272,7 @@ h5.md-h, h6.md-h { font-size: 14.5px; }
 .callout.soon > .i, .callout.soon .deadline-left { color: var(--warn); }
 .callout.urgent { background: var(--bad-soft); border-color: transparent; }
 .callout.urgent > .i, .callout.urgent .deadline-left { color: var(--bad); }
+.callout .fallback { margin-top: 4px; }
 .callout.ok > .i { color: var(--good); }
 .callout.warn { background: var(--warn-soft); border-color: transparent; }
 .callout.warn > .i { color: var(--warn); }

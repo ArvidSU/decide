@@ -80,6 +80,7 @@ const ICONS = {
   "check-circle": '<circle cx="12" cy="12" r="9"/><path d="m8.5 12 2.5 2.5 4.5-5"/>',
   external: '<path d="M15 3h6v6M10 14 21 3M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/>',
   pencil: '<path d="M17 3a2.8 2.8 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5z"/>',
+  flag: '<path d="M5 21V4M5 4h13l-3 4.5 3 4.5H5"/>',
   clock: '<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/>',
   search: '<circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/>',
   ban: '<circle cx="12" cy="12" r="9"/><path d="m5.7 5.7 12.6 12.6"/>',
@@ -193,7 +194,9 @@ function urgency(d) {
   const s = (new Date(d.due_at).getTime() - Date.now()) / 1000;
   return s < 6 * 3600 ? "urgent" : s < 86400 ? "soon" : "";
 }
-const byDeadline = (a, b) => (a.due_at || "9999").localeCompare(b.due_at || "9999");
+const isHigh = (d) => d.priority === "high";
+// How much it matters comes before how soon: high priority first, then the nearest deadline.
+const byImportance = (a, b) => isHigh(b) - isHigh(a) || (a.due_at || "9999").localeCompare(b.due_at || "9999");
 // Waiting on another open decision: it can't be decided, or expire, until that one is. Not your concern yet.
 const isWaiting = (d) => d.status === "open" && !!d.waiting_on?.length;
 const actionable = (d) => d.status === "open" && !isWaiting(d);
@@ -739,7 +742,7 @@ async function route() {
     if (path === "/feedback") return renderFeedback();
     if (path === "/sessions") return await renderSessions();
     if (sm) return await loadSession(decodeURIComponent(sm[1]));
-    const first = S.list.filter((d) => actionable(d) && inSpace(d)).sort(byDeadline)[0];
+    const first = S.list.filter((d) => actionable(d) && inSpace(d)).sort(byImportance)[0];
     if (first) return navigate(`/d/${first.id}`, true);
     const proof = S.goals.filter((g) => proofWaiting(g) && inSpace(g)).sort(byProofSince)[0];
     if (proof) return navigate(`/g/${proof.id}`, true);
@@ -775,7 +778,7 @@ function renderSidebar() {
   S.counts = { open: 0, resolved: 0, expired: 0, cancelled: 0, all: list.length };
   for (const d of list) S.counts[d.status]++;
   // The badge counts what you can act on: decisions, and proofs to agree on or run. Decisions waiting on another one come later.
-  const open = list.filter(actionable).sort(byDeadline);
+  const open = list.filter(actionable).sort(byImportance);
   const proofs = S.goals.filter((g) => inSpace(g) && proofWaiting(g)).sort(byProofSince);
   const waiting = open.length + proofs.length;
   const later = list.filter(isWaiting).length;
@@ -794,10 +797,10 @@ function renderSidebar() {
     : location.pathname === "/map" ? "Map" : location.pathname === "/feedback" ? "Feedback" : "Decisions");
   setHtml($("#mb-title"), `Decisions${waiting ? `<span class="n" aria-label="${waiting} waiting on you">${waiting}</span>` : ""}`);
   setHtml($("#attention"), open.length
-    ? `<a href="/d/${open[0].id}" data-nav class="attention ${urgency(open[0])}" title="Undecided decisions expire at their deadline">
-        <span class="att-ic">${icon(urgency(open[0]) ? "clock" : "inbox", 15)}</span>
+    ? `<a href="/d/${open[0].id}" data-nav class="attention ${isHigh(open[0]) ? "urgent" : urgency(open[0])}" title="${isHigh(open[0]) ? "High priority comes first" : "Undecided decisions expire at their deadline"}">
+        <span class="att-ic">${icon(isHigh(open[0]) ? "flag" : urgency(open[0]) ? "clock" : "inbox", 15)}</span>
         <div><strong>${waiting} waiting on you</strong>
-        <span>${open[0].due_at ? `Next expires in ${until(open[0].due_at)} · ${esc(open[0].id)}` : `Oldest: ${esc(open[0].id)}`}</span></div></a>`
+        <span>${isHigh(open[0]) ? `High priority · ${esc(open[0].id)}` : open[0].due_at ? `Next expires in ${until(open[0].due_at)} · ${esc(open[0].id)}` : `Oldest: ${esc(open[0].id)}`}</span></div></a>`
     : proofs.length
     ? `<a href="/g/${proofs[0].id}" data-nav class="attention" title="${PROOF_ATTENTION[proofWaiting(proofs[0])][1]}">
         <span class="att-ic">${icon("shield", 15)}</span>
@@ -816,8 +819,8 @@ function renderSidebar() {
   let items = list.filter((d) => (S.status === "all" || d.status === S.status) &&
     (!S.listTags.length || tagsOf(d).some((t) => S.listTags.includes(t))) &&
     (!q || d.title.toLowerCase().includes(q) || d.id.toLowerCase().includes(q) || (d.source || "").toLowerCase().includes(q)));
-  // Most urgent first: open decisions by deadline, then those waiting on another one, then everything else.
-  items = [...items.filter(actionable).sort(byDeadline), ...items.filter(isWaiting), ...items.filter((d) => d.status !== "open")];
+  // What matters most first: open decisions by priority, then deadline, then those waiting on another one, then everything else.
+  items = [...items.filter(actionable).sort(byImportance), ...items.filter(isWaiting), ...items.filter((d) => d.status !== "open")];
   const sep = `<span class="sep" aria-hidden="true">·</span>`;
   // Proofs to agree on or run are open too. They're on goals, so they filter by the goal's tags.
   const proofItems = ["open", "all"].includes(S.status) ? proofs.filter((g) =>
@@ -846,12 +849,13 @@ function renderSidebar() {
     return `<a href="/d/${esc(d.id)}" data-nav class="dl-item ${current ? "active" : ""} ${d.status} ${urgency(d)} ${isWaiting(d) ? "waiting" : ""}" ${current ? `aria-current="page"` : ""}>
       ${statusIcon(d)}<span class="dl-title">${esc(d.title)}</span>
       <div class="dl-meta">${meta}
+        ${isHigh(d) && d.status === "open" ? `<span class="dl-flag bad" title="High priority: it matters whether you answer this">${icon("flag", 12)}high</span>` : ""}
         ${pending ? `<span class="dl-flag" title="Waiting for values asked of the requester"><span class="dot"></span>attrs</span>` : ""}
         ${["pending", "failed"].includes(d.resume_state?.status) && d.status === "resolved" ? `<span class="dl-flag bad" title="The requesting agent hasn't been resumed"><span class="dot bad"></span>not resumed</span>` : ""}
         ${d.resume_state?.status === "waiting" ? `<span class="dl-flag warn" title="${esc(d.resume_state.detail?.reason || "")}"><span class="dot"></span>resume waits</span>` : ""}
         ${d.outdated_by?.length && d.status === "resolved" ? `<span class="dl-flag" title="${esc(d.outdated_by.join(", "))} changed after this was decided"><span class="dot"></span>outdated</span>` : ""}
         ${isWaiting(d) ? `<span class="dl-due" title="Can't be decided until ${esc(d.waiting_on.join(", "))} is">after ${esc(d.waiting_on[0])}</span>`
-          : due ? `<span class="dl-due" title="Expires ${esc(fullTime(d.due_at))} unless decided">${until(d.due_at)}</span>`
+          : due ? `<span class="dl-due" title="Expires ${esc(fullTime(d.due_at))} unless decided${d.due_reason ? `: ${esc(d.due_reason)}` : ""}">${until(d.due_at)}</span>`
               : `<span class="dl-due" title="${esc(fullTime(d.created_at))}">${d.status === "expired" ? "expired" : ago(d.updated_at || d.created_at)}</span>`}
       </div></a>`;
   }).join("") : `<div class="list-empty">${q ? `No decisions match “${esc(S.q)}”.` : `No ${S.status === "all" ? "" : esc(STATUS_NAMES[S.status].toLowerCase()) + " "}decisions${S.listTags.length ? ` with ${S.listTags.map((t) => `#${esc(t)}`).join(" or ")}` : ""}.`}</div>`);
@@ -1005,7 +1009,7 @@ function sessionNowText(x, agent) {
     case "to_wake": return st.status === "waiting" ? waitingText(st, agent).text : `To be resumed with the news (${esc(st.trigger || "")}).${requestedText(st)}`;
     case "failed": return st.status === "capped" ? "The proof failed too many times in a row to resume it again." : `Resuming it failed <span title="${esc(fullTime(st.since))}">${ago(st.since)}</span>${st.detail?.error ? `: ${esc(st.detail.error)}` : ""}.`;
     case "asks_you":
-      if (x.kind === "decision") return `Open, for you to decide${x.due_at ? `, due in ${esc(until(x.due_at))}` : ""}.`;
+      if (x.kind === "decision") return `Open, for you to decide${isHigh(x) ? ", high priority" : ""}${x.due_at ? `, due in ${esc(until(x.due_at))}` : ""}.`;
       return x.proof.agreed ? "Its result waits for your verdict." : "Its proof waits for you to agree to it.";
     case "waiting": return `Resumes once ${subjectLinks(x.subjects.filter((y) => !x.settled.includes(y)))} ${x.subjects.length - x.settled.length > 1 ? "are" : "is"} settled too (${x.settled.length} of ${x.subjects.length}).`;
     case "open": return "The agent works toward it.";
@@ -1130,7 +1134,7 @@ async function renderSessions() {
 // Event types a global webhook can subscribe to, grouped and described.
 const HOOK_EVENTS = {
   "Outcome": { "decision.resolved": "Decided", "decision.expired": "Expired undecided", "decision.cancelled": "Cancelled", "decision.reopened": "Reopened" },
-  "Activity": { "decision.created": "Created", "decision.updated": "Edited or deadline moved", "decision.told": "Commented for the agent", "attributes.requested": "Attributes requested" },
+  "Activity": { "decision.created": "Created", "decision.updated": "Edited or deadline moved", "decision.reminded": "Still undecided: high priority reminder", "decision.told": "Commented for the agent", "attributes.requested": "Attributes requested" },
   "Options": { "options.added": "Options added", "options.suggested": "Options suggested", "options.updated": "Options updated", "options.excluded": "Options ruled out" },
   "Dependencies": { "decision.unblocked": "Unlocked: what it waited on is settled", "dependency.changed": "Something it depends on changed", "dependency.edited": "Something it depends on was edited while open" },
   "Goals": { "goal.created": "Goal created", "goal.updated": "Goal edited", "goal.achieved": "Goal achieved", "goal.abandoned": "Goal abandoned", "goal.reactivated": "Goal active again", "goal.told": "Commented for the agent" },
@@ -1431,7 +1435,7 @@ function renderDecision() {
 // record read-only: context, every option with its attributes, and the activity log. Reopen to change it.
 function renderClosed(d) {
   const r = d.resolution;
-  const others = S.list.filter((x) => actionable(x) && x.id !== d.id && inSpace(x)).sort(byDeadline);
+  const others = S.list.filter((x) => actionable(x) && x.id !== d.id && inSpace(x)).sort(byImportance);
   const main = $("#main");
   const scroll = main.scrollTop;
   const html = `<div class="page narrow">
@@ -1483,17 +1487,27 @@ function outcomeHtml(d) {
       <div class="o-pick">${ev?.actor === "dependency" ? esc(ev.data.note) : `Withdrawn without a choice${ev?.data.note ? `: “${esc(ev.data.note)}”` : ""}`}</div>
       ${ev ? `<div class="note" title="${esc(fullTime(ev.ts))}">by ${esc(ev.actor)} · ${ago(ev.ts)}</div>` : ""}</div></div>`;
   }
-  const days = S.config?.deadline_days;
+  const days = S.config?.deadline_days, f = d.fallback;
   return `<div class="outcome expired">${icon("clock", 20)}<div>
     <div class="o-label">Expired</div>
-    <div class="o-pick">Nobody decided before the deadline${d.due_at ? ` (<span title="${esc(fullTime(d.due_at))}">${ago(d.due_at)}</span>)` : ""}, so the requester carried on without it.</div>
-    <div class="note">Reopen to decide after all${days ? `; that starts a new ${days}-day deadline` : ""}.</div></div></div>`;
+    <div class="o-pick">Nobody decided before the deadline${d.due_at ? ` (<span title="${esc(fullTime(d.due_at))}">${ago(d.due_at)}</span>)` : ""}, so the requester ${f?.option && !f.excluded ? `went with its fallback: ${esc(f.label)}` : "carried on without it"}.</div>
+    ${f?.note ? `<div class="note">${esc(f.note)}</div>` : ""}
+    ${d.due_reason ? `<div class="note">Best before then: ${esc(d.due_reason)}</div>` : ""}
+    <div class="note">Reopen to decide after all${isHigh(d) ? "; high priority, so it then stays open until you do" : days ? `; that starts a new ${days}-day deadline` : ""}.</div></div></div>`;
+}
+
+// How much it matters. While it's open, you can say so yourself: the agent only guessed.
+function priorityChip(d) {
+  const high = isHigh(d);
+  if (d.status !== "open") return high ? `<span class="chip priority high">${icon("flag", 12)}High priority</span>` : "";
+  return `<button class="chip priority ${d.priority}" data-action="priority" aria-pressed="${high}" title="${high ? "Make it normal priority: it expires again if you don't answer" : "Make it high priority: it goes first, and doesn't expire just because you haven't answered"}">${icon("flag", 12)}${high ? "High priority" : "Normal priority"}</button>`;
 }
 
 function subHtml(d) {
   const sep = `<span class="sep" aria-hidden="true">·</span>`;
   return `<button class="chip id" data-action="copy-ref" title="Copy a markdown link for Slack or Linear">${esc(d.id)}${icon("copy", 12)}</button>
     <span class="chip status ${d.status} ${urgency(d)}">${statusIcon(d, 12)}${d.status}</span>
+    ${priorityChip(d)}
     ${spaceChip(d)}
     <span>${d.source ? `from <strong>${esc(d.source)}</strong> ${sep} ` : ""}<span title="${esc(fullTime(d.created_at))}">created ${ago(d.created_at)}</span></span>
     ${tagsHtml("decision", d.tags, "Topics like business, product or tech: the map filters on them, along with the tags of its goals")}`;
@@ -1620,16 +1634,35 @@ function optImgHtml(o, cls) {
   return v ? `<img class="${cls}" data-file="${esc(v.sha256)}" data-of="decisions/${esc(S.d.id)}" alt="">` : "";
 }
 
-// Open decisions expire at their deadline. Keep the countdown and its consequence in plain view.
+// What happens without an answer, so that not answering is a choice too.
+function fallbackHtml(d) {
+  const f = d.fallback, who = esc(d.source || "the requester");
+  const lead = d.due_at ? "If nobody decides:" : "Until you decide:";
+  if (f?.option && f.excluded) return `<div class="fallback"><strong>${lead}</strong> ${who} uses its own judgement. Its fallback, ${esc(f.label)}, is ruled out.</div>`;
+  if (f) return `<div class="fallback"><strong>${lead}</strong> ${[f.label, f.note].filter(Boolean).map(esc).join(". ")}</div>`;
+  return d.due_at && (isHigh(d) || d.due_reason) ? `<div class="fallback"><strong>${lead}</strong> ${who} uses its own judgement.</div>` : "";
+}
+
+// Open decisions expire at their deadline, unless they're high priority with no best-before. Keep the countdown (or
+// how long it has waited) and the consequence in plain view.
 function deadlineHtml(d) {
   if (isWaiting(d)) return waitingHtml(d);
-  if (d.status !== "open" || !d.due_at) return "";
+  if (d.status !== "open" || (!d.due_at && !isHigh(d))) return "";
   const who = esc(d.source || "the requester");
+  if (!d.due_at) {
+    const since = [...S.events].reverse().find((e) => ["decision.created", "decision.reopened", "decision.unblocked"].includes(e.type))?.ts || d.created_at;
+    const last = [...S.events].reverse().find((e) => e.type === "decision.reminded" && e.ts >= since);
+    return `<div class="callout deadline urgent">${icon("flag", 18)}
+      <div class="callout-main"><div><span class="deadline-left">High priority</span> <span class="muted">· waiting for you since</span> <span title="${esc(fullTime(since))}">${esc(whenTime(since))}</span></div>
+        <div class="small">It doesn't expire: ${who} waits until you decide.${last ? ` Last reminder <span title="${esc(fullTime(last.ts))}">${ago(last.ts)}</span>.` : ""}</div>
+        ${fallbackHtml(d)}</div></div>`;
+  }
   const days = S.config?.deadline_days || 4;
-  const u = urgency(d);
-  return `<div class="callout deadline ${u || "slim"}">${icon("clock", u ? 18 : 16)}
-    <div class="callout-main"><div><span class="deadline-left">${until(d.due_at)} left</span> <span class="muted">· until</span> <span title="${esc(fullTime(d.due_at))}">${esc(whenTime(d.due_at))}</span>${u ? "" : `<span class="muted">,</span>`}</div>
-      <div class="small">${u ? `If it's still undecided then, it expires and ${who} is notified.` : `then it expires and ${who} is notified`}</div></div>
+  const u = isHigh(d) ? "urgent" : urgency(d) || (d.due_reason || d.fallback ? "plain" : "");
+  return `<div class="callout deadline ${u || "slim"}">${icon(isHigh(d) ? "flag" : "clock", u ? 18 : 16)}
+    <div class="callout-main"><div>${isHigh(d) ? `<span class="deadline-left">High priority</span> <span class="muted">·</span> ` : ""}<span class="deadline-left">${until(d.due_at)} left</span> <span class="muted">· ${d.due_reason ? "best before" : "until"}</span> <span title="${esc(fullTime(d.due_at))}">${esc(whenTime(d.due_at))}</span>${d.due_reason ? `<span class="muted">:</span> ${esc(d.due_reason)}` : u ? "" : `<span class="muted">,</span>`}</div>
+      <div class="small">${u ? `If it's still undecided then, it expires and ${who} is notified.` : `then it expires and ${who} is notified`}</div>
+      ${fallbackHtml(d)}</div>
     <div class="callout-actions">
       <button class="btn small" data-action="extend" data-days="1" title="Move the deadline a day later">${icon("plus", 14)}1 day</button>
       <button class="btn small" data-action="extend" data-days="${days}" title="Move the deadline ${days} days later">${icon("plus", 14)}${days} days</button></div>
@@ -2096,7 +2129,7 @@ const EYE_OFF = icon("eye-off", 15);
 
 const EVENT_ICONS = {
   "decision.created": "sparkle", "decision.updated": "pencil", "decision.resolved": "check", "decision.reopened": "rotate",
-  "decision.cancelled": "ban", "decision.expired": "clock", "decision.commented": "message", "decision.told": "send", "options.added": "plus", "options.suggested": "plus", "options.updated": "pencil",
+  "decision.cancelled": "ban", "decision.expired": "clock", "decision.reminded": "flag", "decision.commented": "message", "decision.told": "send", "options.added": "plus", "options.suggested": "plus", "options.updated": "pencil",
   "option.removed": "minus", "options.excluded": "x", "options.included": "undo", "attributes.requested": "help",
   "attributes.request_cancelled": "ban", "webhook.acked": "check", "webhook.redelivered": "send",
   "decision.unblocked": "unlock", "dependency.changed": "link", "dependency.edited": "link", "resume.started": "play", "resume.finished": "check", "resume.failed": "ban", "resume.skipped": "play", "resume.manual": "check", "resume.waiting": "clock", "resume.requested": "play",
@@ -2111,12 +2144,14 @@ function eventText(e, d = S.d) {
     case "decision.created": return `created this decision with ${x.decision.options.length} option${x.decision.options.length === 1 ? "" : "s"}`;
     case "decision.updated": {
       const due = x.changes.due_at?.[1];
-      const rest = Object.keys(x.changes).filter((k) => k !== "due_at");
+      const rest = Object.keys(x.changes).filter((k) => !["due_at", "due_reason", "priority"].includes(k));
+      const priority = x.changes.priority?.[1], why = x.changes.due_reason?.[1];
       const deps = x.changes.depends_on && x.changes.depends_on[1].map((y) => y.decision);
       const [was, now] = x.changes.goals || [[], []];
       const linked = now.filter((g) => !was.includes(g)), unlinked = was.filter((g) => !now.includes(g));
       const other = rest.filter((k) => !["depends_on", "goals", "issues"].includes(k));
-      return [due ? `moved the deadline to <strong title="${esc(fullTime(due))}">${esc(whenTime(due))}</strong>` : "",
+      return [priority ? `made it <strong>${esc(priority)} priority</strong>${x.changes.due_at && !due ? ", so it no longer expires" : ""}` : "",
+              due ? `moved the deadline to <strong title="${esc(fullTime(due))}">${esc(whenTime(due))}</strong>${why ? ` (${esc(why)})` : ""}` : why ? `gave a reason for the deadline: ${esc(why)}` : "",
               deps ? (deps.length ? `made it depend on <strong>${esc(deps.join(", "))}</strong>` : "removed its dependencies") : "",
               linked.length ? `linked it to <strong>${esc(linked.map(goalLabel).join(", "))}</strong>` : "",
               unlinked.length ? `unlinked it from <strong>${esc(unlinked.join(", "))}</strong>` : "",
@@ -2125,7 +2160,8 @@ function eventText(e, d = S.d) {
     }
     case "decision.resolved": return `${x.previous_status !== "resolved" ? "decided" : String(x.previous_resolution?.selected) === String(x.resolution.selected) ? "confirmed" : "changed the decision to"} <strong>${esc(x.resolution.selected.map(label).join(", "))}</strong>${x.resolution.note ? quote(x.resolution.note) : ""}${x.resolution.filters ? `<div class="sub">Filters: ${esc(x.resolution.filters)}</div>` : ""}${x.silenced ? `<div class="sub">Didn't notify ${esc(x.silenced.join(", "))}</div>` : ""}`;
     case "decision.reopened": return `reopened it${x.due_at ? ` with a new deadline, <span title="${esc(fullTime(x.due_at))}">${esc(whenTime(x.due_at))}</span>` : ""}${x.note ? quote(x.note) : ""}`;
-    case "decision.expired": return `expired it: nobody decided before the deadline`;
+    case "decision.expired": return `expired it: nobody decided before the deadline${x.due_reason ? ` (${esc(x.due_reason)})` : ""}${x.fallback?.option && !x.fallback.excluded ? `, so it falls back on <strong>${esc(x.fallback.label)}</strong>` : ""}`;
+    case "decision.reminded": return `reminded you: it's high priority and still undecided`;
     case "decision.unblocked": return `unlocked it${x.after ? `: <strong>${esc(x.after)}</strong> is settled` : ""}${x.due_at ? `, so its deadline starts: <span title="${esc(fullTime(x.due_at))}">${esc(whenTime(x.due_at))}</span>` : ""}`;
     case "dependency.changed": return `noted that <strong>${esc(x.decision)}</strong> ${x.status === "open" ? "was reopened" : x.status === "resolved" ? "was decided" : `was ${esc(x.status)}`}`;
     case "dependency.edited": return `noted that <strong>${esc(x.decision)}</strong>, which this depends on, was edited by ${esc(x.by)}${x.session ? " (from this decision's own session)" : ""}<pre class="diff">${x.diff.map((l) => `<span class="${/^\s*\+/.test(l) ? "add" : /^\s*-/.test(l) ? "del" : ""}">${esc(l)}</span>`).join("")}</pre>`;
@@ -3093,7 +3129,7 @@ document.addEventListener("click", async (e) => {
     case "reopen": {
       // The server restarts a deadline that has already passed.
       const days = S.config?.deadline_days;
-      const restarts = days && (!d.due_at || new Date(d.due_at) <= Date.now());
+      const restarts = days && !isHigh(d) && (!d.due_at || new Date(d.due_at) <= Date.now());
       const note = await ask({ title: `Reopen ${d.id}?`, body: `<p>It goes back to open${restarts ? ` with a new ${days}-day deadline` : ""}, and its listeners hear <code>decision.reopened</code>.</p>`,
         field: "Note (optional)", ok: "Reopen" });
       if (note === null) return;
@@ -3109,6 +3145,10 @@ document.addEventListener("click", async (e) => {
       const from = Math.max(Date.now(), new Date(d.due_at || 0).getTime());
       const due = new Date(from + Number(a.dataset.days) * 86400000).toISOString();
       return act(() => api("PATCH", `/api/decisions/${d.id}`, { due_at: due }), `Deadline moved to ${whenTime(due)}`);
+    }
+    case "priority": {
+      const to = isHigh(d) ? "normal" : "high";
+      return act(() => api("PATCH", `/api/decisions/${d.id}`, { priority: to }), to === "high" ? "High priority: it goes first" : "Normal priority");
     }
     case "suggest": return suggestOption();
     case "edit": S.editing = true; return renderDecision();
@@ -3526,7 +3566,7 @@ function palette() {
     ...(S.d ? [{ kind: "cmd", icon: "copy", label: `Copy link to ${S.d.id}`, run: () => copy(`[${S.d.id}: ${S.d.title}](${S.d.url})`, "link") }] : []),
     ...(S.d?.status === "open" ? [{ kind: "cmd", icon: "link", label: `Make ${S.d.id} depend on another decision…`, run: addDependency }] : []),
   ];
-  const decisions = [...S.list.filter((d) => d.status === "open").sort(byDeadline), ...S.list.filter((d) => d.status !== "open")]
+  const decisions = [...S.list.filter((d) => d.status === "open").sort(byImportance), ...S.list.filter((d) => d.status !== "open")]
     .map((d) => ({ kind: "decision", d, label: d.title, run: () => navigate(`/d/${d.id}`) }));
   const goals = [...S.goals.filter((g) => g.status === "active"), ...S.goals.filter((g) => g.status !== "active")]
     .map((g) => ({ kind: "goal", g, label: g.title, run: () => navigate(`/g/${g.id}`) }));

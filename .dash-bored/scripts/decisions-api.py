@@ -123,8 +123,9 @@ def option_summary(d):
 
 def open_list():
     items = []
-    for d in get("/decisions?status=open")["decisions"]:
-        bits = option_summary(d)
+    ds = get("/decisions?status=open")["decisions"]
+    for d in sorted(ds, key=lambda d: d["priority"] != "high"):  # what matters most first, then the newest
+        bits = ["high priority"] * (d["priority"] == "high") + option_summary(d)
         pending = d.get("pending_attribute_requests") or {}
         if pending:
             bits.append("waiting on requester for: " + ", ".join(sorted(pending)))
@@ -134,7 +135,8 @@ def open_list():
             bits.append("toward " + ", ".join(d["goals"]))
         bits += ["from " + (d.get("source") or "unknown"), "opened " + ago(d.get("created_at"))]
         if d.get("due_at") and not d.get("waiting_on"):
-            bits.append("expires " + d["due_at"][:16].replace("T", " ") + " UTC")
+            bits.append("expires " + d["due_at"][:16].replace("T", " ") + " UTC"
+                        + (" (%s)" % d["due_reason"] if d["due_reason"] else ""))
         items.append({
             "id": d["id"],
             "title": "%s · %s" % (d["id"], d["title"]),
