@@ -181,6 +181,15 @@ class DecisionsTest(unittest.TestCase):
         with open(os.path.join(ROOT, "decisions/static/app.js"), encoding="utf-8") as f:
             self.assertEqual(tuple(re.findall(r'^  \["(\w+)", ', f.read(), re.M)), FIELDS)
 
+    def test_the_demo_seed_runs(self):
+        env = {k: v for k, v in os.environ.items() if not k.startswith("DECISIONS_")}
+        res = subprocess.run([sys.executable, os.path.join(ROOT, "examples/seed.py")], capture_output=True, text=True,
+                             env=env | {"DECISIONS_URL": self.base, "DECISIONS_MACHINE": "demo"})
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.store.expire_due()
+        statuses = {d["status"] for d in self.call("GET", "/api/decisions?status=all")["decisions"]}
+        self.assertEqual(statuses, {"open", "resolved", "expired"})
+
     def test_idempotency_key(self):
         a = self.create(idempotency_key="k1")
         b = self.call("POST", "/api/decisions", {"title": "x", "idempotency_key": "k1"}, expect=200)

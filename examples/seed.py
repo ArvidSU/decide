@@ -135,7 +135,7 @@ call("PATCH", f"/api/goals/{platform}", {"status": "abandoned", "note": "Two cus
 
 # Nobody answered in time.
 call("PATCH", f"/api/decisions/{decision({'title': 'Squash or merge commits on main?', 'tags': ['housekeeping'], 'options': [{'label': 'Squash'}, {'label': 'Merge'}]})}",
-     {"due_at": "2020-01-01T00:00:00Z"})
+     {"due_at": "2020-01-01T00:00:00Z", "due_reason": "The repository's merge settings are locked for the release then"})
 
 # Not about work at all, with images: the card view.
 img = "https://images.unsplash.com/photo-{}?w=600&q=70".format
