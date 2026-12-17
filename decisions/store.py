@@ -1543,7 +1543,9 @@ class Store:
             return self._decision_dict(did, self._decision_row(did, scope))
 
     def list_decisions(self, status=None, q=None, tag=None, source=None, space=None, limit=100, offset=0,
-                       scope: Scope = ALL) -> list[dict]:
+                       scope: Scope = ALL, resume=None) -> list[dict]:
+        """`resume`: `none` for those with no session to resume, `any` for those with one, or an agent's name
+        for those that resume a session of that agent."""
         cond, args = scope.where("space")
         sql = "SELECT * FROM decisions WHERE 1=1" + cond
         if space:
@@ -1561,6 +1563,13 @@ class Store:
         if tag:
             sql += " AND EXISTS (SELECT 1 FROM json_each(decisions.tags) WHERE value=?)"
             args.append(tag)
+        if resume == "none":
+            sql += " AND resume IS NULL"
+        elif resume == "any":
+            sql += " AND resume IS NOT NULL"
+        elif resume:
+            sql += " AND json_extract(resume, '$.agent')=?"
+            args.append(resume)
         sql += " ORDER BY num DESC LIMIT ? OFFSET ?"
         args += [limit, offset]
         out = []
@@ -1572,8 +1581,8 @@ class Store:
                 out.append({
                     k: d[k] for k in ("id", "space", "url", "title", "source", "status", "tags", "created_at",
                                       "updated_at", "resolved_at", "due_at", "resolution", "closed",
-                                      "pending_attribute_requests", "min_select", "max_select", "resume_state",
-                                      "waiting_on", "outdated_by", "issues")
+                                      "pending_attribute_requests", "min_select", "max_select", "resume",
+                                      "resume_state", "waiting_on", "outdated_by", "issues")
                 } | {"option_count": counts[0], "excluded_count": counts[1] or 0,
                      "goals": [g["goal"] for g in d["goals"]]})
         return out

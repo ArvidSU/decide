@@ -634,8 +634,12 @@ def cmd_issue(args):
 
 
 def cmd_list(args):
-    q = f"status={args.status}&limit={args.limit}" + (f"&space={args.space}" if args.space else "")
+    resume = "none" if args.no_resume else args.resumes
+    q = urllib.parse.urlencode({"status": args.status, "limit": args.limit} | {
+        k: v for k, v in (("space", args.space), ("source", args.source), ("tag", args.tag), ("resume", resume)) if v})
     decisions = Client().call("GET", f"/api/decisions?{q}")["decisions"]
+    if args.json:
+        return _print(decisions)
     # Show which space each is in only when the token sees more than one.
     show_space = len({d["space"] for d in decisions}) > 1
     for d in decisions:
@@ -645,7 +649,10 @@ def cmd_list(args):
         if d.get("outdated_by"):
             due += f"  [outdated by {', '.join(d['outdated_by'])}]"
         space = f"{d['space']:<10} " if show_space else ""
-        print(f"{d['id']:>7}  {space}{d['status']:<9} {d['title']}{pending}{due}")
+        r = d.get("resume")
+        about = ", ".join([f"from {d['source']}"] * bool(d["source"]) + [f"#{t}" for t in d["tags"]]
+                          + [f"resumes {r['agent']} on {r['machine']}" if r else "resumes nobody"])
+        print(f"{d['id']:>7}  {space}{d['status']:<9} {d['title']}{pending}{due}  ({about})")
 
 
 def _goal_line(g: dict) -> str:
@@ -2996,6 +3003,14 @@ def _main(argv):
     s.add_argument("--status", default="open")
     s.add_argument("--limit", type=int, default=50)
     s.add_argument("--space", help="only this space")
+    s.add_argument("--source", help="only those filed by this source (the tool or agent that created them)")
+    s.add_argument("--tag", help="only those with this tag")
+    g = s.add_mutually_exclusive_group()
+    g.add_argument("--resumes", nargs="?", const="any", metavar="AGENT",
+                   help="only those with a session to resume when they're decided (of this agent, if named)")
+    g.add_argument("--no-resume", action="store_true", help="only those with no session to resume")
+    s.add_argument("--json", action="store_true",
+                   help="the full list as JSON, each with its source, tags and resume target")
     s.set_defaults(fn=cmd_list)
 
     s = sub.add_parser("goal", help="goals: why decisions are made, and the larger goals each one serves")

@@ -272,7 +272,7 @@ class Handler(BaseHTTPRequestHandler):
         g = lambda k, d=None: self.qs.get(k, [d])[0]
         return {"decisions": self.store.list_decisions(
             status=g("status"), q=g("q"), tag=g("tag"), source=g("source"), space=g("space"),
-            limit=int(g("limit", 100)), offset=int(g("offset", 0)), scope=self.scope)}
+            resume=g("resume"), limit=int(g("limit", 100)), offset=int(g("offset", 0)), scope=self.scope)}
 
     @route("POST", "/api/decisions")
     def create_decision(self):

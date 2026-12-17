@@ -152,6 +152,8 @@ decide cancel D-12 D-13 --note "Closed at the user's request: a false alarm, the
 decide reopen D-12 --note "…"                        # undo it, or open a decided or expired one again
 ```
 
+To pick decisions out in one call, filter the list: `decide list --source vuln-watch`, `--tag security`, `--resumes [AGENT]` (a session is resumed when it's decided) or `--no-resume` (nobody is), with `--status` and `--space`. Each line shows the decision's source, tags and who it resumes; `--json` gives the same list with `source`, `tags` and `resume` for a script. Don't loop `decide get` over the IDs for that.
+
 Cancel only when the user asks for it in their own words, and say so in the note with the reason. Never cancel to tidy up, or because you'd rather not wait: an open decision expires by itself. `decide cancel` only closes open decisions, and `decide get D-12` shows who cancelled it, when and the note. A session waiting for it hears `decision.cancelled`.
 
 ## 2. Wait — without blocking yourself

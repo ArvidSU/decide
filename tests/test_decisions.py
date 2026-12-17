@@ -2239,6 +2239,42 @@ class DecisionsTest(unittest.TestCase):
         self.assertIn(f"[waiting on {up['id']}]", run("list").stdout)
         self.assertIn(f"affects {did}", run("get", up["id"]).stdout)
 
+    def test_list_filters_by_source_tag_and_resume_target(self):
+        resume = lambda agent: {"session_id": "s-" + agent, "agent": agent, "machine": "mb", "cwd": self.tmp}
+        new = lambda title, **kw: self.call("POST", "/api/decisions", {"title": title, "options": [{"label": "a"}],
+                                                                       **kw}, actor="agent")["id"]
+        watched = new("Patch openssl?", source="vuln-watch", tags=["security"])
+        heard = new("Patch zlib?", source="vuln-watch", tags=["security", "low"], resume=resume("claude-code"))
+        other = new("Which cache?", resume=resume("codex"))
+        ids = lambda query: [d["id"] for d in self.call("GET", "/api/decisions?" + query)["decisions"]]
+        self.assertEqual(ids("source=vuln-watch"), [heard, watched])
+        self.assertEqual(ids("tag=low"), [heard])
+        self.assertEqual(ids("resume=none"), [watched])
+        self.assertEqual(ids("resume=any"), [other, heard])
+        self.assertEqual(ids("resume=codex"), [other])
+        self.assertEqual(ids("source=vuln-watch&resume=none"), [watched])
+        listed = {d["id"]: d for d in self.call("GET", "/api/decisions")["decisions"]}
+        self.assertEqual((listed[watched]["resume"], listed[heard]["resume"]["agent"]), (None, "claude-code"))
+
+        env = os.environ | {"DECISIONS_URL": self.base, "PYTHONPATH": ROOT}
+        run = lambda *a: subprocess.run([sys.executable, "-m", "decisions", "list", *a], env=env, cwd=self.tmp,
+                                        capture_output=True, text=True)
+        lines = run().stdout.splitlines()
+        self.assertEqual(len(lines), 3)
+        self.assertRegex(lines[1], r"Patch zlib\?  \[expires in .*\]  \(from vuln-watch, #security, #low, resumes claude-code on mb\)$")
+        self.assertRegex(lines[2], r"Patch openssl\?  \[expires in .*\]  \(from vuln-watch, #security, resumes nobody\)$")
+        shown = lambda *a: [line.split()[0] for line in run(*a).stdout.splitlines()]
+        self.assertEqual(shown("--source", "vuln-watch"), [heard, watched])
+        self.assertEqual(shown("--tag", "low"), [heard])
+        self.assertEqual(shown("--source", "vuln-watch", "--no-resume"), [watched])
+        self.assertEqual(shown("--resumes"), [other, heard])
+        self.assertEqual(shown("--resumes", "codex"), [other])
+        self.assertEqual(run("--resumes", "--no-resume").returncode, 2)
+        as_json = json.loads(run("--source", "vuln-watch", "--json").stdout)
+        self.assertEqual([(d["id"], d["source"], d["tags"], (d["resume"] or {}).get("session_id")) for d in as_json],
+                         [(heard, "vuln-watch", ["security", "low"], "s-claude-code"),
+                          (watched, "vuln-watch", ["security"], None)])
+
 
     # ---------------------------------------------------------------- goals and the map
 
