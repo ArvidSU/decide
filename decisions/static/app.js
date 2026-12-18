@@ -36,6 +36,7 @@ const S = {
   goal: null,         // current goal page, with its events and its part of the map
   goalEvents: [],
   goalGraph: null,
+  mapUnfolded: new Set(),  // "G-3:open" / "G-3:settled": parts of goals' cards on the map the user unfolded
   goalResumer: null,  // the resumer on the machine that runs the goal's proof
   editingGoal: false,
   addingTag: false,
@@ -2261,11 +2262,56 @@ async function pickGoal({ title, body, space, exclude = new Set(), ok }) {
   return ask({ title, body, field: "Goal", choices, ok });
 }
 
+// A decision that only points at goals is a row in its goals' cards rather than a card of its own, so a goal with
+// sixty decisions toward it is still one card wide. A decision that depends on, or is depended on by, another keeps
+// its card, since how they hang together is what the map is for; so does one with no goal on the map.
+function mapTrays(g) {
+  const byId = new Map(g.nodes.map((n) => [n.id, n]));
+  const edges = g.edges.filter((e) => byId.has(e.from) && byId.has(e.to));
+  const linked = new Set(edges.filter((e) => e.kind === "depends_on").flatMap((e) => [e.from, e.to]));
+  const rowed = new Set(edges.filter((e) => e.kind === "toward" && !linked.has(e.from)).map((e) => e.from));
+  const trays = new Map();
+  for (const e of edges) if (e.kind === "toward" && rowed.has(e.from)) (trays.get(e.to) || trays.set(e.to, []).get(e.to)).push(byId.get(e.from));
+  // Open ones first, then newest first.
+  trays.forEach((t) => t.sort((a, b) => (a.status !== "open") - (b.status !== "open") || num(b.id) - num(a.id)));
+  return { nodes: g.nodes.filter((n) => !rowed.has(n.id)), edges: edges.filter((e) => !rowed.has(e.from)), trays };
+}
+
+// What a goal's tray shows: the first few open decisions, then one line for the settled ones, each unfolded on a
+// click (S.mapUnfolded) or to show the decision the map is focused on.
+const TRAY = { shown: 5, row: 22, gap: 6, frame: 8 };
+function trayItems(id, list, focus, unfolded = S.mapUnfolded) {
+  const open = list.filter((d) => d.status === "open"), settled = list.filter((d) => d.status !== "open");
+  const holds = (ds) => ds.some((d) => d.id === focus);
+  const items = [];
+  const fewer = open.length > TRAY.shown + 1;  // never hide just one
+  const allOpen = !fewer || unfolded.has(`${id}:open`) || holds(open.slice(TRAY.shown));
+  items.push(...(allOpen ? open : open.slice(0, TRAY.shown)).map((d) => ({ d })));
+  if (fewer) items.push({ fold: `${id}:open`, open: allOpen, text: allOpen ? "Show fewer" : `+ ${open.length - TRAY.shown} more open` });
+  if (settled.length) {
+    const all = unfolded.has(`${id}:settled`) || holds(settled);
+    const decided = settled.filter((d) => d.status === "resolved").length;
+    items.push({ fold: `${id}:settled`, open: all, settled: true, title: settledText(settled),
+      text: `${settled.length} settled${decided ? ` · ${decided} decided` : ""}` });
+    if (all) items.push(...settled.map((d) => ({ d })));
+  }
+  return items;
+}
+const trayHeight = (items) => items.length ? TRAY.gap + TRAY.frame + items.length * TRAY.row : 0;
+
+// "60 settled · 10 decided · 26 expired · 24 cancelled"
+function settledText(ds) {
+  const n = (st) => ds.filter((d) => d.status === st).length;
+  return [`${ds.length} settled`, ...[["resolved", "decided"], ["expired", "expired"], ["cancelled", "cancelled"]]
+    .filter(([st]) => n(st)).map(([st, word]) => `${n(st)} ${word}`)].join(" · ");
+}
+
 // Layered layout: what something is for sits above it. A goal sits below the goals it serves; a decision
 // below its goals and the decisions it depends on. Decisions without either start below every goal.
-const MAP = { w: 200, h: 84, gx: 20, gy: 56, pad: 20 };
+// A layer is as tall as its tallest card, since a goal's card grows with its tray.
+const MAP = { w: 260, h: 84, gx: 20, gy: 56, pad: 20 };
 
-function layoutMap(g) {
+function layoutMap(g, heightOf = () => MAP.h) {
   const nodes = new Map(g.nodes.map((n) => [n.id, { ...n, ups: [], downs: [] }]));
   const edges = g.edges.filter((e) => nodes.has(e.from) && nodes.has(e.to));
   for (const e of edges) { nodes.get(e.from).ups.push(e.to); nodes.get(e.to).downs.push(e.from); }
@@ -2301,54 +2347,91 @@ function layoutMap(g) {
       for (let i = layer.length - 2; i >= 0; i--) x.set(layer[i].id, Math.min(x.get(layer[i].id), x.get(layer[i + 1].id) - step));
     }
   }
+  const h = new Map(all.map((n) => [n.id, heightOf(n)]));
+  const top = [];
+  layers.forEach((l, i) => { top[i] = i ? top[i - 1] + Math.max(0, ...(layers[i - 1] || []).map((n) => h.get(n.id))) + MAP.gy : MAP.pad; });
   const minX = Math.min(...x.values());
-  const at = new Map(all.map((n) => [n.id, { x: x.get(n.id) - minX + MAP.pad, y: MAP.pad + rank.get(n.id) * (MAP.h + MAP.gy) }]));
+  const at = new Map(all.map((n) => [n.id, { x: x.get(n.id) - minX + MAP.pad, y: top[rank.get(n.id)], h: h.get(n.id) }]));
   return {
     nodes: all, edges, at,
     width: Math.max(...[...at.values()].map((p) => p.x)) + MAP.w + MAP.pad,
-    height: (layers.length - 1) * (MAP.h + MAP.gy) + MAP.h + 2 * MAP.pad,
+    height: Math.max(...[...at.values()].map((p) => p.y + p.h)) + MAP.pad,
   };
 }
 const num = (id) => Number(String(id).replace(/\D/g, ""));
 
-function mapNodeHtml(n, p, focus) {
+function mapNodeHtml(n, p, focus, tray = []) {
   const goal = n.kind === "goal";
   const sub = goal ? (n.status === "active" ? "" : GOAL_STATUS[n.status])
     : n.status === "resolved" ? `→ ${n.outcome.join(", ")}`
     : isWaiting(n) ? `after ${n.waiting_on.join(", ")}` : n.status === "open" ? "Undecided" : n.status[0].toUpperCase() + n.status.slice(1);
-  return `<a href="/${goal ? "g" : "d"}/${esc(n.id)}" data-nav class="mnode ${n.kind} ${esc(n.status)} ${n.id === focus ? "focus" : ""} ${n.context ? "context" : ""}" data-node="${esc(n.id)}"
-      style="left:${p.x}px;top:${p.y}px" title="${esc(`${n.id}: ${n.title}${n.context ? " (doesn't have the tag: shown because what does leads up to it)" : ""}`)}">
-    <span class="mn-top">${goal ? icon("target", 12) : statusIcon(n, 12)}<span>${goal ? "Goal " : ""}${esc(n.id)}</span>
+  const cls = `${n.kind} ${esc(n.status)} ${n.id === focus ? "focus" : ""} ${n.context ? "context" : ""}`;
+  const attrs = `href="/${goal ? "g" : "d"}/${esc(n.id)}" data-nav title="${esc(`${n.id}: ${n.title}${n.context ? " (doesn't have the tag: shown because what does leads up to it)" : ""}`)}"`;
+  const inner = `<span class="mn-top">${goal ? icon("target", 12) : statusIcon(n, 12)}<span>${goal ? "Goal " : ""}${esc(n.id)}</span>
       ${n.changed ? `<span class="mn-changed" title="Changed its mind ${n.changed} time${n.changed > 1 ? "s" : ""}">${icon("rotate", 11)}${n.changed}</span>` : ""}</span>
     <span class="mn-title">${esc(n.title)}</span>
-    ${sub ? `<span class="mn-sub">${esc(sub)}</span>` : ""}</a>`;
+    ${sub ? `<span class="mn-sub">${esc(sub)}</span>` : ""}`;
+  const pos = `left:${p.x}px;top:${p.y}px;height:${p.h}px`;
+  if (!tray.length) return `<a ${attrs} class="mnode ${cls}" data-node="${esc(n.id)}" style="${pos}">${inner}</a>`;
+  return `<div class="mnode ${cls} has-tray" data-node="${esc(n.id)}" style="${pos}"><a ${attrs} class="mn-head">${inner}</a>
+    <div class="mtray">${tray.map((t) => t.d ? trayRowHtml(t.d, focus)
+      : `<button class="tfold ${t.settled ? "settled" : ""}" data-action="map-fold" data-key="${esc(t.fold)}" aria-expanded="${t.open}"${t.title ? ` title="${esc(t.title)}"` : ""}>${t.settled ? icon("chevron", 12) : ""}<span>${esc(t.text)}</span></button>`).join("")}</div></div>`;
 }
+
+function trayRowHtml(d, focus) {
+  const sub = d.status === "resolved" ? `→ ${d.outcome.join(", ")}` : isWaiting(d) ? `after ${d.waiting_on.join(", ")}`
+    : d.status === "open" ? "Undecided" : d.status[0].toUpperCase() + d.status.slice(1);
+  return `<a href="/d/${esc(d.id)}" data-nav class="trow ${esc(d.status)} ${d.id === focus ? "focus" : ""} ${d.context ? "context" : ""}" data-node="${esc(d.id)}"
+      title="${esc(`${d.id}: ${d.title}\n${sub}${d.changed ? `\nChanged its mind ${d.changed} time${d.changed > 1 ? "s" : ""}` : ""}`)}">${statusIcon(d, 12)}<span class="tr-id">${esc(d.id)}</span><span class="tr-title">${esc(d.title)}</span>${d.changed ? `<span class="mn-changed">${icon("rotate", 11)}${d.changed}</span>` : ""}</a>`;
+}
+
+// The map last drawn, so folding a tray can draw it again without asking the server.
+let shownMap = null;
 
 function mapHtml(g, { focus } = {}) {
   if (!g.nodes.length) return "";
-  const L = layoutMap(g);
-  const { w, h } = MAP;
+  shownMap = { g, focus };
+  const { nodes, edges, trays } = mapTrays(g);
+  const items = new Map([...trays].map(([id, list]) => [id, trayItems(id, list, focus)]));
+  const L = layoutMap({ nodes, edges }, (n) => MAP.h + trayHeight(items.get(n.id) || []));
+  const { w } = MAP;
   const paths = L.edges.map((e) => {
     const a = L.at.get(e.from), b = L.at.get(e.to);
-    const x1 = a.x + w / 2, y1 = a.y, x2 = b.x + w / 2, y2 = b.y + h, m = (y1 + y2) / 2;
+    const x1 = a.x + w / 2, y1 = a.y, x2 = b.x + w / 2, y2 = b.y + b.h, m = (y1 + y2) / 2;
     return `<path class="medge ${e.kind}" data-from="${esc(e.from)}" data-to="${esc(e.to)}" d="M${x1} ${y1}C${x1} ${m} ${x2} ${m} ${x2} ${y2}"/>`;
   }).join("");
-  return `<div class="map-scroll"><div class="map" style="width:${L.width}px;height:${L.height}px">
+  // Every link, rows' included, for tracing what led to what.
+  const links = g.edges.map((e) => [e.from, e.to]);
+  return `<div class="map-scroll"><div class="map" style="width:${L.width}px;height:${L.height}px" data-links="${esc(JSON.stringify(links))}">
     <svg class="medges" width="${L.width}" height="${L.height}" aria-hidden="true">${paths}</svg>
-    ${L.nodes.map((n) => mapNodeHtml(n, L.at.get(n.id), focus)).join("")}</div></div>`;
+    ${L.nodes.map((n) => mapNodeHtml(n, L.at.get(n.id), focus, items.get(n.id))).join("")}</div></div>`;
+}
+
+// Fold or unfold part of a tray, and draw the map again where it was scrolled to.
+function foldTray(key) {
+  S.mapUnfolded.has(key) ? S.mapUnfolded.delete(key) : S.mapUnfolded.add(key);
+  const sc = $(".map-scroll");
+  if (!sc || !shownMap) return;
+  const { scrollLeft, scrollTop } = sc;
+  sc.outerHTML = mapHtml(shownMap.g, { focus: shownMap.focus });
+  const now = $(".map-scroll");
+  bindMaps(now.parentElement, false);
+  Object.assign(now, { scrollLeft, scrollTop });
+  now.querySelector(`[data-key="${CSS.escape(key)}"]`)?.focus();
 }
 
 const mapLegend = () => `<div class="map-legend" aria-hidden="true">
-  <span><i class="lg goal"></i>Goal</span><span><i class="lg decision"></i>Decision</span>
+  <span><i class="lg goal"></i>Goal, with the decisions toward it</span><span><i class="lg decision"></i>Decision linked to others</span>
   <span><svg width="26" height="8"><path class="medge toward" d="M0 4H26"/></svg>step toward</span>
   <span><svg width="26" height="8"><path class="medge depends_on" d="M0 4H26"/></svg>depends on</span>
   <span>${icon("rotate", 12)}changed its mind</span></div>`;
 
-// Hovering or focusing a node lights up everything that led to it and everything it led to.
-function bindMaps(root = $("#main")) {
+// Hovering or focusing a node, or a decision in a goal's card, lights up everything that led to it and
+// everything it led to.
+function bindMaps(root = $("#main"), scroll = true) {
   root.querySelectorAll(".map").forEach((map) => {
     const ups = {}, downs = {};
-    map.querySelectorAll(".medge").forEach((p) => { (ups[p.dataset.from] ||= []).push(p.dataset.to); (downs[p.dataset.to] ||= []).push(p.dataset.from); });
+    for (const [from, to] of JSON.parse(map.dataset.links)) { (ups[from] ||= []).push(to); (downs[to] ||= []).push(from); }
     const reach = (id, adj, seen) => { for (const n of adj[id] || []) if (!seen.has(n)) { seen.add(n); reach(n, adj, seen); } return seen; };
     let current = null;
     const trace = (id) => {
@@ -2357,17 +2440,21 @@ function bindMaps(root = $("#main")) {
       map.classList.toggle("tracing", !!id);
       if (!id) return;
       const keep = new Set([id, ...reach(id, ups, new Set()), ...reach(id, downs, new Set())]);
-      map.querySelectorAll(".mnode").forEach((n) => n.classList.toggle("lit", keep.has(n.dataset.node)));
+      map.querySelectorAll("[data-node]").forEach((n) => n.classList.toggle("lit", keep.has(n.dataset.node)));
       map.querySelectorAll(".medge").forEach((p) => p.classList.toggle("lit", keep.has(p.dataset.from) && keep.has(p.dataset.to)));
     };
-    map.addEventListener("pointerover", (e) => trace(e.target.closest(".mnode")?.dataset.node || null));
+    const at = (e) => e.target.closest(".trow, .mnode")?.dataset.node || null;
+    map.addEventListener("pointerover", (e) => trace(at(e)));
     map.addEventListener("pointerleave", () => trace(null));
-    map.addEventListener("focusin", (e) => trace(e.target.closest(".mnode")?.dataset.node || null));
+    map.addEventListener("focusin", (e) => trace(at(e)));
     map.addEventListener("focusout", () => trace(null));
+    if (!scroll) return;
     // Start with the focused node in view.
-    const f = map.querySelector(".mnode.focus");
+    const f = map.querySelector(".mnode.focus") || map.querySelector(".trow.focus")?.closest(".mnode");
     const sc = map.parentElement;
     sc.scrollLeft = f ? f.offsetLeft - sc.clientWidth / 2 + MAP.w / 2 : (sc.scrollWidth - sc.clientWidth) / 2;
+    const row = map.querySelector(".trow.focus");
+    if (row) sc.scrollTop = f.offsetTop + row.offsetTop - sc.clientHeight / 2;
   });
 }
 
@@ -2444,7 +2531,7 @@ async function renderMap() {
   const scroll = main.scrollTop, mapScroll = $(".map-scroll")?.scrollLeft;
   main.innerHTML = `<div class="page wide">
     <div class="map-head"><div><h1 class="d-title">Map</h1>
-      <p>Goals are why decisions are made. Each goal serves larger ones, from the vision down to technical goals, and each decision is a step toward one. Hover anything to trace what led to it and what it led to.</p></div>
+      <p>Goals are why decisions are made. Each goal serves larger ones, from the vision down to technical goals, and each decision is a step toward one, listed in its card with the settled ones folded. Hover anything to trace what led to it and what it led to.</p></div>
       <button class="btn primary" data-action="new-goal">${icon("plus", 15)}New goal</button></div>
     ${known.length ? `<div class="tag-filter" role="group" aria-label="Only show goals and decisions with these tags">
         <span class="tlabel">${icon("filter", 14)}Topics</span>
@@ -2776,6 +2863,13 @@ function proofHtml(g) {
   </section>`;
 }
 
+// A goal's decisions: open ones, then the settled ones, folded once there are enough of them to bury the open ones.
+function goalDecisionsHtml(ds, row) {
+  const open = ds.filter((d) => d.status === "open"), settled = ds.filter((d) => d.status !== "open");
+  if (ds.length <= 8 || !settled.length) return ds.map(row).join("");
+  return open.map(row).join("") + `<details class="settled-fold"><summary>${esc(settledText(settled))}</summary>${settled.map(row).join("")}</details>`;
+}
+
 function renderGoal() {
   const g = S.goal;
   const main = $("#main");
@@ -2825,7 +2919,7 @@ function renderGoal() {
     </div>
     <section class="block"><div class="block-head"><h2>Decisions toward it</h2><span class="count">${g.decisions.length || ""}</span><span class="spacer"></span>
         <button class="btn small ghost" data-action="link-decision">${icon("link", 14)}Link a decision…</button></div>
-      ${g.decisions.length ? g.decisions.map((d) => row(d.decision, d.title, d.status, decisionEffect(d), x("unlink-decision", d.decision, `Unlink ${d.decision}`), statusIcon(d))).join("")
+      ${g.decisions.length ? goalDecisionsHtml(g.decisions, (d) => row(d.decision, d.title, d.status, decisionEffect(d), x("unlink-decision", d.decision, `Unlink ${d.decision}`), statusIcon(d)))
         : `<p class="section-note">None yet. Link an existing one, or have agents pass <code>"goals": ["${esc(g.id)}"]</code> (<code>decide create --goal ${esc(g.id)}</code>) when they ask.</p>`}
     </section>
     ${S.goalGraph.nodes.length > 1 ? `<section class="block"><div class="block-head"><h2>On the map</h2><span class="count">what it serves, and everything working toward it</span><span class="spacer"></span>
@@ -3313,6 +3407,7 @@ document.addEventListener("click", async (e) => {
       return setMapTags(tags.includes(t) ? tags.filter((x) => x !== t) : [...tags, t]);
     }
     case "map-tags-clear": return setMapTags([]);
+    case "map-fold": return foldTray(a.dataset.key);
     case "list-tag": return setListTags(...cycleTag(a.dataset.tag, S.listTags, S.listNotTags));
     case "list-tags-clear": return setListTags([], []);
     case "list-inherit": S.listInherit = !S.listInherit; storage("listInherit", S.listInherit ? null : "0"); return renderSidebar();

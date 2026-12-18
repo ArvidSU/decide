@@ -5228,6 +5228,62 @@ class SidebarTagFilterTest(unittest.TestCase):
         self.assertEqual(shown(["a"], ["b"]), [["a"]])  # excluding wins
 
 
+@unittest.skipUnless(__import__("shutil").which("node"), "needs node to run the GUI's map layout")
+class MapTraysTest(unittest.TestCase):
+    """The map's goal cards, which list the decisions toward them, run in node: cut out of app.js."""
+
+    def js(self, expr):
+        with open(os.path.join(ROOT, "decisions/static/app.js"), encoding="utf-8") as f:
+            js = f.read()
+        fns = [re.search(rf"^function {name}\(.*?^\}}$", js, re.M | re.S).group(0)
+               for name in ("mapTrays", "trayItems", "settledText", "layoutMap")]
+        consts = [re.search(rf"^const {name} = .*$", js, re.M).group(0) for name in ("num", "MAP", "TRAY", "trayHeight")]
+        res = subprocess.run(["node", "-e", "\n".join(consts + fns) + f"\nconsole.log(JSON.stringify({expr}))"],
+                             capture_output=True, text=True, check=True)
+        return json.loads(res.stdout)
+
+    GRAPH = """{nodes: [
+        {id: 'G-1', kind: 'goal', status: 'active'}, {id: 'G-2', kind: 'goal', status: 'active'},
+        {id: 'D-1', kind: 'decision', status: 'resolved'}, {id: 'D-2', kind: 'decision', status: 'open'},
+        {id: 'D-3', kind: 'decision', status: 'open'}, {id: 'D-4', kind: 'decision', status: 'open'},
+        {id: 'D-5', kind: 'decision', status: 'open'}],
+      edges: [{from: 'G-2', to: 'G-1', kind: 'serves'},
+        {from: 'D-1', to: 'G-1', kind: 'toward'}, {from: 'D-2', to: 'G-1', kind: 'toward'}, {from: 'D-2', to: 'G-2', kind: 'toward'},
+        {from: 'D-3', to: 'G-2', kind: 'toward'}, {from: 'D-4', to: 'G-2', kind: 'toward'}, {from: 'D-4', to: 'D-3', kind: 'depends_on'}]}"""
+
+    def test_decisions_only_toward_goals_become_rows_in_them(self):
+        t = self.js(f"(() => {{ const t = mapTrays({self.GRAPH}); return {{nodes: t.nodes.map((n) => n.id), "
+                    "edges: t.edges.map((e) => e.from + '>' + e.to), trays: Object.fromEntries([...t.trays].map(([g, ds]) => [g, ds.map((d) => d.id)]))}; })()")
+        # D-3 and D-4 depend on each other, so they keep their cards; D-5 has no goal on the map, so it does too.
+        self.assertEqual(t["nodes"], ["G-1", "G-2", "D-3", "D-4", "D-5"])
+        self.assertEqual(t["edges"], ["G-2>G-1", "D-3>G-2", "D-4>G-2", "D-4>D-3"])
+        # A row in each of its goals, open ones first, then newest first.
+        self.assertEqual(t["trays"], {"G-1": ["D-2", "D-1"], "G-2": ["D-2"]})
+
+    def test_a_tray_folds_settled_and_extra_open_decisions(self):
+        ds = ("[...Array(8).keys()].map((i) => ({id: 'D-' + (100 + i), status: 'open'}))"
+              ".concat([...Array(60).keys()].map((i) => ({id: 'D-' + i, status: ['resolved', 'expired', 'cancelled'][i % 3]})))")
+        shown = lambda focus="null", unfolded="[]": self.js(
+            f"trayItems('G-1', {ds}, {focus}, new Set({unfolded})).map((t) => t.d ? t.d.id : t.text)")
+        self.assertEqual(shown(), ["D-100", "D-101", "D-102", "D-103", "D-104", "+ 3 more open", "60 settled · 20 decided"])
+        self.assertEqual(len(shown(unfolded="['G-1:open']")), 10)  # all 8, "Show fewer" and the settled line
+        self.assertEqual(len(shown(unfolded="['G-1:settled']")), 67)
+        # The decision the map is focused on is never folded away.
+        self.assertIn("D-7", shown(focus="'D-7'"))
+        self.assertIn("D-106", shown(focus="'D-106'"))
+        # One more open decision than fits is shown rather than folded.
+        self.assertEqual(self.js("trayItems('G-1', [...Array(6).keys()].map((i) => ({id: 'D-' + i, status: 'open'})), null, new Set()).length"), 6)
+        self.assertEqual(self.js("settledText([{status: 'resolved'}, {status: 'expired'}, {status: 'expired'}])"),
+                         "3 settled · 1 decided · 2 expired")
+
+    def test_a_layer_is_as_tall_as_its_tallest_card(self):
+        at = self.js(f"(() => {{ const t = mapTrays({self.GRAPH}); const L = layoutMap(t, (n) => n.id === 'G-1' ? 300 : MAP.h);"
+                     " return Object.fromEntries([...L.at].map(([id, p]) => [id, p.y])); })()")
+        self.assertEqual(at["G-1"], 20)
+        self.assertEqual(at["G-2"], 20 + 300 + 56)
+        self.assertEqual(at["D-3"], at["G-2"] + 84 + 56)
+
+
 @unittest.skipUnless(__import__("shutil").which("node"), "needs node to run the GUI's markdown renderer")
 class MarkdownRenderTest(unittest.TestCase):
     """md() in the GUI, run in node: the functions it needs are cut out of app.js."""
