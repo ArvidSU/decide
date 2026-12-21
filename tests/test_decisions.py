@@ -3020,6 +3020,16 @@ class DecisionsTest(unittest.TestCase):
         q = self.call("GET", f"/api/goals/{gid}")["proof"]
         self.assertEqual((q["start"]["permissions"], q["start"]["allow"], q["start"]["on"], q["hash"]),
                          ("bypassPermissions", ["WebFetch"], ["notice"], p["hash"]))
+        # A condition that lasts gets one session, unless it's told to start again; that's kept too, until `never`.
+        self.assertIn("once for each change", out.stdout)
+        self.assertNotIn("again", q["start"])
+        self.assertIn("and another 6h after one ended, while it stays notice", decide("goal", "proof", gid, "--start-again", "6h").stdout)
+        decide("goal", "proof", gid, "--start-on", "breached")
+        q = self.call("GET", f"/api/goals/{gid}")["proof"]["start"]
+        self.assertEqual((q["again"], q["on"], q["allow"]), (21600, ["breached"], ["WebFetch"]))
+        self.assertNotEqual(decide("goal", "proof", gid, "--start-again", "5m").returncode, 0)
+        decide("goal", "proof", gid, "--start-again", "never")
+        self.assertNotIn("again", self.call("GET", f"/api/goals/{gid}")["proof"]["start"])
 
     def test_resumer_checks_a_standard_and_starts_a_fresh_session_when_it_breaks(self):
         from unittest import mock
@@ -3080,7 +3090,9 @@ class DecisionsTest(unittest.TestCase):
         with open(started) as fh:
             session, _, prompt = fh.read().partition("\n---\n")
         g = self.call("GET", f"/api/goals/{gid}")
-        self.assertEqual((g["standard"]["start"]["status"], g["standard"]["start"]["session_id"]), ("started", session))
+        # The fake session is over at once, and the resumer says so.
+        self.assertEqual((g["standard"]["start"]["status"], g["standard"]["start"]["session_id"]), ("ended", session))
+        self.assertEqual(g["standard"]["start"]["ended"]["exit_code"], 0)
         self.assertNotEqual(session, "proposer")
         self.assertIn(f"standard {gid}", prompt)
         self.assertIn("something should happen", prompt)
@@ -3115,6 +3127,131 @@ class DecisionsTest(unittest.TestCase):
         cli._tend_standards(client, "mb", standards, set(), state, lambda *a: ran.append(a[0]))
         self.assertEqual(ran, [cli._start_one])
         self.assertEqual([r["goal"] for r in standards.reports()], [gid])
+
+    def later(self):
+        """Moves the server's clock ahead by the seconds it's called with."""
+        from decisions import store as store_mod
+        ahead = [0]
+
+        class Clock(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return datetime.now(tz) + timedelta(seconds=ahead[0])
+        patch = mock.patch.object(store_mod, "datetime", Clock)
+        patch.start()
+        self.addCleanup(patch.stop)
+        return lambda seconds: ahead.__setitem__(0, ahead[0] + seconds)
+
+    def test_a_standard_that_stays_breached_starts_another_session_when_asked_to(self):
+        from decisions import cli
+        gid, h = self.standard()
+        later = self.later()
+        start = lambda expect=201, **kw: (self.call("POST", f"/api/goals/{gid}/standard/start", kw, actor="resumer",
+                                                    expect=expect).get("standard") or {}).get("start")
+        state = lambda: self.call("GET", f"/api/goals/{gid}")["standard"]["start"]
+        st = self.call("POST", f"/api/goals/{gid}/standard/condition", {"hash": h, "condition": "breached", "checks": 1},
+                       actor="resumer", expect=201)["standard"]["start"]
+        seq = st["trigger_seq"]
+        self.assertEqual((st["status"], st["attempt"]), ("due", 1))
+        # Its session ends while it's still breached: the page says so, and by default no other starts.
+        start(status="ended", trigger_seq=seq, expect=409)  # none is running
+        start(trigger_seq=seq, session_id="s1", agent="claude-code", cwd=self.tmp)
+        st = start(status="ended", trigger_seq=seq, attempt=1, exit_code=1)
+        self.assertEqual((st["status"], st["ended"]["exit_code"], st["session_id"]), ("ended", 1, "s1"))
+        self.assertNotIn("next_at", st)
+        start(status="ended", trigger_seq=seq, expect=409)
+        later(86400)
+        self.assertEqual(state()["status"], "ended")
+        ended = self.call("GET", f"/api/goals/{gid}/events")["events"][-1]
+        self.assertEqual((ended["type"], ended["data"]["session_id"]), ("standard.session_ended", "s1"))
+
+        # Asked to start again: the next is due that long after the last one ended.
+        check = self.call("GET", f"/api/goals/{gid}")["proof"]
+        self.call("PUT", f"/api/goals/{gid}/proof", check | {"start": check["start"] | {"again": 60}}, expect=400)
+        g = self.call("PUT", f"/api/goals/{gid}/proof", check | {"start": check["start"] | {"again": 172800}}, expect=200)
+        self.assertEqual((g["proof"]["hash"], g["proof"]["start"]["again"], g["standard"]["condition"]), (h, 172800, "breached"))
+        st = state()
+        self.assertEqual((st["status"], st["next_at"][:13]), ("ended", (datetime.now(timezone.utc) + timedelta(days=2)).isoformat()[:13]))
+        later(86400)
+        self.assertEqual((state()["status"], state()["attempt"]), ("due", 2))
+        start(trigger_seq=seq, attempt=1, session_id="s2", expect=409)  # a claim for the session before
+        st = start(trigger_seq=seq, attempt=2, session_id="s2", agent="claude-code", cwd=self.tmp)
+        self.assertEqual((st["status"], st["attempt"]), ("started", 2))
+        later(400000)
+        self.assertEqual(state()["status"], "started")  # however long it runs
+
+        # What explains the wait holds the next one back: a decision that's open, an outcome's proof with the user.
+        start(status="ended", trigger_seq=seq, exit_code=0)
+        self.assertEqual(state()["status"], "ended")
+        later(172800)
+        self.assertEqual(state()["status"], "due")
+        did = self.call("POST", "/api/decisions", {"title": "Loosen it?", "options": [{"label": "Yes"}, {"label": "No"}],
+                                                   "goals": [gid]}, expect=201)["id"]
+        self.assertEqual((state()["status"], state()["held"]), ("ended", {"by": "decision", "id": did}))
+        self.call("POST", f"/api/decisions/{did}/cancel", {"note": "not now"}, actor="me", expect=200)
+        part = self.call("POST", "/api/goals", {"title": "Clear the first 20", "serves": [gid]}, expect=201)["id"]
+        self.assertEqual(state()["status"], "due")  # an outcome nobody waits on is work to do
+        self.call("PUT", f"/api/goals/{part}/proof", {"success": "cleared", "machine": "mb", "command": "true"}, expect=200)
+        self.assertEqual(state()["held"], {"by": "outcome", "id": part})
+        ph = self.call("GET", f"/api/goals/{part}")["proof"]["hash"]
+        self.call("POST", f"/api/goals/{part}/proof/agree", {"hash": ph}, actor="me", expect=200)
+        self.assertEqual(state()["status"], "due")
+
+        # Three in a row that achieve nothing, and no more are started. (Setting what it starts anew, as above
+        # after the first, counts from there.) One that couldn't start counts too.
+        self.assertIn("next_at", start(status="failed", trigger_seq=seq, attempt=3, error="no command"))
+        later(172800)
+        start(trigger_seq=seq, attempt=4, session_id="s4", agent="claude-code", cwd=self.tmp)
+        st = start(status="ended", trigger_seq=seq, exit_code=1)
+        self.assertEqual((st["status"], st["held"]), ("ended", {"by": "limit", "starts": 3, "max": 3}))
+        later(400000)
+        self.assertEqual(state()["status"], "ended")
+        self.assertIn("3 in a row achieved no outcome", cli._standard_line(self.call("GET", f"/api/goals/{gid}")))
+        # Until an outcome toward it is achieved: that's progress.
+        self.call("PATCH", f"/api/goals/{part}", {"status": "achieved"}, expect=200)
+        self.assertEqual((state()["status"], state()["attempt"]), ("due", 5))
+        self.assertIn("a session is to be started on mb (session 5 for this change)",
+                      cli._standard_line(self.call("GET", f"/api/goals/{gid}")))
+        self.assertIn("This is session 5 for this breach", cli._standard_prompt(self.call("GET", f"/api/goals/{gid}")))
+        # A change of condition starts over.
+        self.call("POST", f"/api/goals/{gid}/standard/condition", {"hash": h, "condition": "holding", "checks": 9},
+                  actor="resumer", expect=201)
+        st = self.call("POST", f"/api/goals/{gid}/standard/condition", {"hash": h, "condition": "breached", "checks": 1},
+                       actor="resumer", expect=201)["standard"]["start"]
+        self.assertEqual((st["status"], st["attempt"]), ("due", 1))
+        self.assertTrue(self.call("GET", "/api/events/verify")["ok"])
+
+    def test_the_resumer_reports_the_end_of_the_session_it_started_for_a_standard(self):
+        from decisions import cli
+        gid, h = self.standard(start={"agent": "claude-code", "machine": "mb", "cwd": self.tmp, "again": 600})
+        later = self.later()
+        self.call("POST", f"/api/goals/{gid}/standard/condition", {"hash": h, "condition": "breached", "checks": 1},
+                  actor="resumer", expect=201)
+        client, logs = cli.Client(url=self.base, token="", actor="resumer"), tempfile.mkdtemp(dir=self.tmp)
+        standards = mock.Mock(running=set(), due=lambda g, me: False)
+        tend = lambda started: cli._tend_standards(client, "mb", standards, started, logs, lambda target, *a: target(*a))
+        state = lambda: self.call("GET", f"/api/goals/{gid}")["standard"]["start"]
+        started = set()
+        with mock.patch.object(cli.agents, "start_command", return_value="exit 7"):
+            tend(started)
+        st = state()
+        self.assertEqual((st["status"], st["ended"]["exit_code"], st["attempt"]), ("ended", 7, 1))
+        tend(started)  # not yet again
+        self.assertEqual(state()["status"], "ended")
+        later(601)
+        self.assertEqual(state()["status"], "due")
+        # A resumer that dies leaves its session `started`: the next one finds that nothing has it open.
+        with mock.patch.object(cli.agents, "start_command", return_value="true"), \
+                mock.patch.object(cli, "_start_ended"):
+            tend(started)
+        self.assertEqual((state()["status"], state()["attempt"]), ("started", 2))
+        with mock.patch.object(cli.agents, "live_session", return_value={"pid": 1, "client": "cli", "busy": None}):
+            tend(set())
+        self.assertEqual(state()["status"], "started")
+        with mock.patch.object(cli.agents, "live_session", return_value=None):
+            tend(set())
+        self.assertEqual((state()["status"], state()["ended"]["lost"]), ("ended", True))
+        self.assertIn("ended", cli._standard_line(self.call("GET", f"/api/goals/{gid}")))
 
     def visual(self, path, content: bytes, caption=""):
         import base64

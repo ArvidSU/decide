@@ -2816,7 +2816,7 @@ function issueChangeText([was, now] = [[], []]) {
 }
 
 const GOAL_EVENT_ICONS = { "goal.created": "sparkle", "goal.updated": "pencil", "goal.achieved": "check", "goal.abandoned": "ban", "goal.retired": "ban", "goal.reactivated": "rotate", "goal.commented": "message", "goal.told": "send", "proof.requested": "play", "proof.started": "play", "proof.passed": "check", "proof.failed": "ban",
-  "standard.unchecked": "help", "standard.holding": "check-circle", "standard.notice": "eye", "standard.breached": "ban", "standard.started": "play", "standard.start_failed": "ban" };
+  "standard.unchecked": "help", "standard.holding": "check-circle", "standard.notice": "eye", "standard.breached": "ban", "standard.started": "play", "standard.session_ended": "check", "standard.start_failed": "ban" };
 const goalEventIcon = (e) => GOAL_EVENT_ICONS[e.type] || EVENT_ICONS[e.type] || (e.type.startsWith("proof.") ? "shield" : "sparkle");
 const goalEventTone = (e) => ["goal.achieved", "proof.passed", "standard.holding"].includes(e.type) ? "resolved"
   : ["goal.abandoned", "proof.failed", "resume.failed", "standard.breached", "standard.start_failed"].includes(e.type) ? "bad" : "";
@@ -2842,6 +2842,8 @@ function goalEventText(e) {
       return `found it <strong>${CONDITION[to][0].toLowerCase()}</strong>${lasted}${quote(why)}`;
     }
     case "standard.started": return `started a fresh ${esc(x.agent || "agent")} session for it${x.session_id ? ` <code>${esc(x.session_id)}</code>` : ""}, since it's ${esc(x.condition)}`;
+    case "standard.session_ended": return x.lost ? `found the session started for it${x.session_id ? ` <code>${esc(x.session_id)}</code>` : ""} gone, while it's still ${esc(x.condition)}`
+      : `saw the session started for it${x.session_id ? ` <code>${esc(x.session_id)}</code>` : ""} end${x.exit_code ? ` (exit ${esc(x.exit_code)})` : ""}, while it's still ${esc(x.condition)}`;
     case "standard.start_failed": return `couldn't start a session for it${quote(x.error)}`;
     case "goal.reactivated": return `made it active again${quote(x.note)}`;
     case "goal.commented": return `commented<div class="comment">${esc(x.text)}</div>`;
@@ -3123,10 +3125,18 @@ function standardHtml(g) {
     if (check) text += ` Last checked ${ago(check.at)}${check.checks > 1 ? `, ${check.checks} checks in a row` : ""}.`;
     if (s.overdue && !changed.overdue) { if (s.condition !== "breached") cls = "warn"; text += ` No check for longer than ${everyWords(p.every).replace("every ", "a ")}: is the resumer on ${esc(p.machine)} running?`; }
   }
-  const startText = { started: () => `Started a ${esc(st.agent || "")} session for it ${ago(st.at)}${st.session_id ? ` (<code>${esc(st.session_id.slice(0, 8))}</code>)` : ""}.`,
+  const nth = st.attempt > 1 ? `, the ${st.attempt}${["th", "st", "nd", "rd"][st.attempt % 10 < 4 && (st.attempt % 100 < 11 || st.attempt % 100 > 13) ? st.attempt % 10 : 0]} for this change` : "";
+  // The session is over and it's still in that condition: who, if anybody, is on it now.
+  const startNext = () => st.held?.by === "decision" ? `No other starts while ${refChip(st.held.id)} is open.`
+    : st.held?.by === "outcome" ? `No other starts while the proof of ${refChip(st.held.id)} waits for you or its session.`
+    : st.held?.by === "limit" ? `<strong>Nobody is on it:</strong> ${st.held.starts} sessions in a row achieved no outcome toward it, so no more are started until one is achieved, its condition changes, or what it starts is set anew.`
+    : st.next_at ? `The next starts ${until(st.next_at) === "now" ? "now" : `in ${until(st.next_at)}`}.`
+    : `<strong>Nobody is on it:</strong> no other starts while it stays ${esc(s.condition)}, unless its check says to start again (<code>decide goal proof ${esc(g.id)} --start-again 6h</code>).`;
+  const startText = { started: () => `Started a ${esc(st.agent || "")} session for it ${ago(st.at)}${st.session_id ? ` (<code>${esc(st.session_id.slice(0, 8))}</code>)` : ""}${nth}.`,
+    ended: () => `The ${esc(st.agent || "")} session started for it ${ago(st.at)}${st.session_id ? ` (<code>${esc(st.session_id.slice(0, 8))}</code>)` : ""}${nth} ${st.ended.lost ? "is gone" : `ended ${ago(st.ended.at)}${st.ended.exit_code ? ` (exit ${esc(st.ended.exit_code)})` : ""}`}, and it's still ${esc(s.condition)}. ${startNext()}`,
     busy: () => `No new session: ${refChip(st.outcome)} from the last time is still active.`,
-    due: () => `A session starts on ${esc(st.machine)} at the resumer's next heartbeat.`,
-    failed: () => `Couldn't start a session: ${esc(st.error || "")}.` }[st.status]?.();
+    due: () => `A session starts on ${esc(st.machine)} at the resumer's next heartbeat${st.attempt > 1 ? `${nth}: it's still ${esc(s.condition)}` : ""}.`,
+    failed: () => `Couldn't start a session: ${esc(st.error || "")}. ${startNext()}` }[st.status]?.();
   if (startText) text += ` ${startText}`;
   const online = resumerState(rs, "resumer ");
   const output = changed.output_tail && s.condition !== "holding" ? changed.output_tail : check?.output_tail && s.condition !== "holding" ? check.output_tail : "";
@@ -3143,7 +3153,7 @@ function standardHtml(g) {
       <dt>Command</dt><dd><code>${esc(p.command)}</code> · exit 0 holds, 3 is a notice, anything else a breach</dd>
       <dt>Runs</dt><dd>${everyWords(p.every)} on ${esc(p.machine)} · ${online}</dd>
       ${p.cwd ? `<dt>Directory</dt><dd><code>${esc(p.cwd.replace(/^\/(Users|home)\/[^/]+/, "~"))}</code></dd>` : ""}
-      <dt>Starts</dt><dd>${p.start ? `a fresh ${esc(p.start.agent)} session on ${esc(p.start.machine)} when it's ${esc(p.start.on.join(" or "))}` : "no sessions: its changes are only logged"}</dd>
+      <dt>Starts</dt><dd>${p.start ? `a fresh ${esc(p.start.agent)} session on ${esc(p.start.machine)} when it's ${esc(p.start.on.join(" or "))}${p.start.again ? `, and another ${everyWords(p.start.again).replace("every ", "").replace(/^(\D)/, "a $1").replace(/^a hour/, "an hour")} after one ended while it stays so` : ", once for each change"}` : "no sessions: its changes are only logged"}</dd>
       ${p.start ? `<dt>It may use</dt><dd>${leashHtml(p.start)}</dd>${p.start.cwd ? `<dt>It works in</dt><dd><code>${esc(p.start.cwd.replace(/^\/(Users|home)\/[^/]+/, "~"))}</code></dd>` : ""}` : ""}
       <dt>Gives up after</dt><dd>${p.timeout >= 120 ? `${Math.round(p.timeout / 60)} minutes` : `${p.timeout} seconds`}</dd>
       ${p.resume ? `<dt>Wakes</dt><dd>the ${esc(p.resume.agent)} session on ${esc(p.resume.machine)} that proposed it or did the work · ${sessionLink(p.resume, "Session")}<br>Permissions: ${leashHtml(p.resume)}</dd>` : ""}

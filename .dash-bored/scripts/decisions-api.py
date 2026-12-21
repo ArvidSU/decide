@@ -221,7 +221,7 @@ def goals_list():
         st = g.get("standard")
         if st and g["status"] == "active":
             bits.append("standard %s%s" % (st["condition"], " (check overdue)" if st.get("overdue") else ""))
-            if st["start"]["status"] in ("due", "started", "busy", "failed"):
+            if st["start"]["status"] in ("due", "started", "ended", "busy", "failed"):
                 bits.append("session " + st["start"]["status"])
         if g.get("proof") and not st:
             p = g["proof"]

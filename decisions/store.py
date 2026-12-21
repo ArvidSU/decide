@@ -488,6 +488,12 @@ MIN_CHECK_EVERY = 3600
 CHECK_EVERY = 86400
 # The conditions that start a fresh agent session (the standard's `start` target), unless it says which.
 START_ON = ("breached",)
+# A condition that lasts gets one session, unless the `start` target says to start another (`again`: seconds after
+# the last one ended, at least this many) while nothing explains the wait. Loop guard: after this many starts in a
+# row for one change, with no outcome toward the standard achieved meanwhile, no more are started, until one is
+# achieved, the condition changes, or what it starts is set anew (`proof.retargeted`).
+MIN_START_AGAIN = 600
+START_AGAIN_LIMIT = 3
 # How a goal is proved achieved: a command the resumer runs on the agent's machine when the user asks for it.
 # These events report on a run, and put it in that state.
 # `ran`: a judged proof's command passed, and its result waits for the user's verdict (`proof.passed` / `proof.failed`).
@@ -972,7 +978,8 @@ def _proof(body: dict, standard: bool = False) -> tuple[dict, dict]:
 
 def _start(value) -> dict | None:
     """Where a standard starts a fresh agent session when its condition turns to one of `on`: like a resume target
-    without a session, since each start is a new one."""
+    without a session, since each start is a new one. With `again` (seconds), another is started that long after
+    the last one ended, while the condition lasts."""
     if value is None:
         return None
     if not isinstance(value, dict) or not all(isinstance(value.get(k), str) and value[k].strip()
@@ -985,7 +992,11 @@ def _start(value) -> dict | None:
     del out["session_id"]
     if "prompt" in out:
         raise ApiError(400, "start.prompt isn't taken: the session is told about the standard")
-    return out | {"on": [c for c in ("notice", "breached") if c in on]}
+    again = value.get("again")
+    if again is not None and (isinstance(again, bool) or not isinstance(again, (int, float)) or again < MIN_START_AGAIN):
+        raise ApiError(400, f"start.again must be at least {MIN_START_AGAIN} seconds ({duration_words(MIN_START_AGAIN)}): "
+                            "how long after a session ended another is started, while the condition lasts")
+    return out | {"on": [c for c in ("notice", "breached") if c in on]} | ({"again": int(again)} if again else {})
 
 
 def _resume(value) -> dict | None:
@@ -2629,28 +2640,76 @@ class Store:
     def _start_state(self, gid: str, row, proof: dict | None, last) -> dict:
         """Whether a fresh session is to be started for the standard's latest change of condition: `due` when it
         turned to a condition its `start` target names and no session was started for that yet; `started` or
-        `failed` once the resumer reported; `busy` while the outcome a session started for an earlier change is
-        still active (one incident, one session); `none` otherwise."""
+        `failed` once the resumer reported, and `ended` once it said the session is over; `busy` while the outcome
+        a session started for an earlier change is still active (one incident, one session); `none` otherwise.
+
+        A condition that lasts gets that one session, unless the target says `again`: then, that long after the
+        session ended (or couldn't start), the next is `due` (`attempt` counts them), unless something explains
+        the wait (`held`: a decision that's open, an outcome whose proof waits for the user or wakes its session,
+        or `limit`: START_AGAIN_LIMIT starts in a row that achieved no outcome). Starts logged before sessions
+        reported their end stay `started`."""
         start = proof and proof.get("start")
         cond = last and last["type"].split(".", 1)[1]
         if not start or row["status"] != "active" or cond not in start["on"]:
             return {"status": "none"}
         state = {"trigger_seq": last["seq"], "condition": cond, "since": last["ts"], "machine": start["machine"]}
-        prev = self._latest(gid, ("standard.started",))
-        for ev in self.conn.execute("SELECT * FROM events WHERE goal_id=? AND seq>? AND type IN "
-                                    "('standard.started', 'standard.start_failed') ORDER BY seq DESC",
-                                    (gid, last["seq"])).fetchall():
-            data = json.loads(ev["data"])
-            if data.get("trigger_seq") == last["seq"]:
-                return state | {"status": "started" if ev["type"] == "standard.started" else "failed",
-                                "at": ev["ts"]} | {k: data[k] for k in ("session_id", "agent", "cwd", "error") if k in data}
-        if prev:
-            busy = self.conn.execute(
-                "SELECT g.id FROM goal_links l JOIN goals g ON g.id = l.goal_id WHERE l.serves=? AND g.kind='outcome' "
-                "AND g.status='active' AND g.created_at >= ? ORDER BY g.num LIMIT 1", (gid, prev["ts"])).fetchone()
-            if busy:
-                return state | {"status": "busy", "outcome": busy["id"]}
-        return state | {"status": "due"}
+        events = [(ev, data) for ev in self.conn.execute(
+            "SELECT * FROM events WHERE goal_id=? AND seq>? AND type IN ('standard.started', 'standard.start_failed', "
+            "'standard.session_ended') ORDER BY seq", (gid, last["seq"])).fetchall()
+            if (data := json.loads(ev["data"])).get("trigger_seq") == last["seq"]]
+        starts = [(ev, data) for ev, data in events if ev["type"] != "standard.session_ended"]
+        if not starts:
+            prev = self._latest(gid, ("standard.started",))
+            if prev:
+                busy = self.conn.execute(
+                    "SELECT g.id FROM goal_links l JOIN goals g ON g.id = l.goal_id WHERE l.serves=? AND g.kind='outcome' "
+                    "AND g.status='active' AND g.created_at >= ? ORDER BY g.num LIMIT 1", (gid, prev["ts"])).fetchone()
+                if busy:
+                    return state | {"status": "busy", "outcome": busy["id"]}
+            return state | {"status": "due", "attempt": 1}
+        ev, data = starts[-1]
+        out = state | {"status": "started" if ev["type"] == "standard.started" else "failed", "at": ev["ts"],
+                       "attempt": len(starts)} | {k: data[k] for k in ("session_id", "agent", "cwd", "error") if k in data}
+        over = ev["ts"]
+        if out["status"] == "started":
+            ended = next(((e, d) for e, d in events if e["type"] == "standard.session_ended" and e["seq"] > ev["seq"]), None)
+            if not ended:
+                return out
+            over = ended[0]["ts"]
+            out |= {"status": "ended", "ended": {"at": over} | {k: ended[1][k] for k in ("exit_code", "lost") if k in ended[1]}}
+        if not start.get("again"):
+            return out
+        if held := self._start_held(gid, [e["seq"] for e, _ in starts]):
+            return out | {"held": held}
+        next_at = parse_ts(over) + timedelta(seconds=start["again"])
+        if datetime.now(timezone.utc) < next_at:
+            return out | {"next_at": iso(next_at)}
+        return state | {"status": "due", "attempt": len(starts) + 1}
+
+    def _start_held(self, gid: str, starts: list[int]) -> dict | None:
+        """What explains that a standard stays in its condition with no session on it, so that no other is started:
+        an open decision toward it or toward an active outcome that serves it (the user's to make), such an
+        outcome whose proof waits for the user or is waking its session, or the cap on starts in a row."""
+        serving = self.conn.execute(
+            "SELECT g.* FROM goal_links l JOIN goals g ON g.id = l.goal_id WHERE l.serves=? AND g.kind='outcome' "
+            "AND g.status='active' ORDER BY g.num", (gid,)).fetchall()
+        ids = [gid] + [g["id"] for g in serving]
+        decision = self.conn.execute(
+            f"SELECT d.id FROM decision_goals x JOIN decisions d ON d.id = x.decision_id WHERE d.status='open' AND "
+            f"x.goal_id IN ({','.join('?' * len(ids))}) ORDER BY d.num LIMIT 1", ids).fetchone()
+        if decision:
+            return {"by": "decision", "id": decision["id"]}
+        for g in serving:
+            p = self._proof_view(g["id"], g)
+            if p and (not p["agreed"] or p["ready"] or p["busy"] or p["awaiting_verdict"]
+                      or (p["resume_state"] or {}).get("status") in (*WAKE_DUE, "started")):
+                return {"by": "outcome", "id": g["id"]}
+        # Progress: an outcome toward it achieved. Setting what it starts anew lets it try again too.
+        reset = self.conn.execute(
+            "SELECT MAX(seq) FROM events WHERE (goal_id=? AND type='proof.retargeted') OR (type='goal.achieved' AND "
+            "goal_id IN (SELECT goal_id FROM goal_links WHERE serves=?))", (gid, gid)).fetchone()[0] or 0
+        row = sum(1 for seq in starts if seq > reset)
+        return {"by": "limit", "starts": row, "max": START_AGAIN_LIMIT} if row >= START_AGAIN_LIMIT else None
 
     def report_condition(self, raw_id: str, body: dict, actor: str, scope: Scope = ALL) -> dict:
         """The resumer's report of a check that changed a standard's condition: `{hash, condition, checks,
@@ -2682,22 +2741,34 @@ class Store:
 
     def record_start(self, raw_id: str, body: dict, actor: str, scope: Scope = ALL) -> dict:
         """The resumer started a fresh session for the standard's latest change of condition (`standard.started`:
-        {trigger_seq, session_id?, agent, cwd, log?}), or couldn't (`status: failed`, with an `error`). Only once
-        per change, so two resumers can't both start one."""
+        {trigger_seq, attempt, session_id?, agent, cwd, log?}), or couldn't (`status: failed`, with an `error`).
+        Only once per change and attempt, so two resumers can't both start one. `status: ended`, with the
+        `exit_code` (or `lost`: the resumer that ran it is gone, and nothing has the session open), says that
+        session is over (`standard.session_ended`)."""
         gid = norm_goal_id(raw_id)
         status = body.get("status", "started")
-        if status not in ("started", "failed"):
-            raise ApiError(400, "status must be started or failed")
+        if status not in ("started", "failed", "ended"):
+            raise ApiError(400, "status must be started, failed or ended")
         with self.tx():
             row = self._goal_row(gid, scope)
             proof = self._proof_view(gid, row)
             view = self._standard_view(gid, row, proof)
             state = view and view["start"]
-            if not state or state["status"] != "due" or state["trigger_seq"] != body.get("trigger_seq"):
-                raise ApiError(409, f"{gid} has no session to start for event {body.get('trigger_seq')} "
-                                    f"({state['status'] if state else 'not a standard'})")
-            data = {"trigger_seq": state["trigger_seq"], "condition": state["condition"], "machine": state["machine"]} | {
-                k: str(body[k])[:1000] for k in ("session_id", "agent", "cwd", "log", "error") if body.get(k)}
+            want = "started" if status == "ended" else "due"
+            if (not state or state["status"] != want or state["trigger_seq"] != body.get("trigger_seq")
+                    or body.get("attempt", state["attempt"]) != state["attempt"]):
+                raise ApiError(409, f"{gid} has no session {'running' if status == 'ended' else 'to start'} for event "
+                                    f"{body.get('trigger_seq')} ({state['status'] if state else 'not a standard'})")
+            data = {"trigger_seq": state["trigger_seq"], "condition": state["condition"], "machine": state["machine"],
+                    "attempt": state["attempt"]}
+            if status == "ended":
+                code = body.get("exit_code")
+                data |= ({"session_id": state["session_id"]} if state.get("session_id") else {}) | (
+                    {"exit_code": code} if isinstance(code, int) and not isinstance(code, bool) else {}) | (
+                    {"lost": True} if body.get("lost") else {})
+                self._event(None, "standard.session_ended", actor, data, goal_id=gid)
+                return self._goal_dict(gid)
+            data |= {k: str(body[k])[:1000] for k in ("session_id", "agent", "cwd", "log", "error") if body.get(k)}
             self._event(None, "standard.started" if status == "started" else "standard.start_failed", actor, data,
                         goal_id=gid)
             return self._goal_dict(gid)

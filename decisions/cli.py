@@ -30,7 +30,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from . import agents, turns
 from .config import STATE_DIR, load_config
 from .markdown import FIELDS
-from .store import (FILL_TRIGGERS, MAX_VISUAL, MAX_VISUALS, NOTICE_EXIT, PROOF_RESUME_TRIGGERS, SPACE_COLORS, TOLD_EVENTS,
+from .store import (FILL_TRIGGERS, MAX_VISUAL, MAX_VISUALS, NOTICE_EXIT, PROOF_RESUME_TRIGGERS, SPACE_COLORS,
+                    START_AGAIN_LIMIT, TOLD_EVENTS,
                     VISUAL_TYPES, WAIT_SETTLING, event_matches, now_iso, parse_ts, script_hash)
 from .webhooks import verify
 
@@ -549,11 +550,11 @@ def _parse_due(raw: str) -> str:
         "+00:00", "Z")
 
 
-def _parse_every(raw: str) -> int:
+def _parse_every(raw: str, flag: str = "--every") -> int:
     """'1h', '1d', '2w' (or seconds) as seconds: how often a standard is checked."""
     m = re.fullmatch(r"\s*(\d+(?:\.\d+)?)\s*([smhdw]?)\s*", raw)
     if not m:
-        sys.exit(f"error: --every {raw!r}: give it like 1h, 6h, 1d or 1w")
+        sys.exit(f"error: {flag} {raw!r}: give it like 1h, 6h, 1d or 1w")
     return int(float(m.group(1)) * {"": 1, "s": 1, "m": 60, "h": 3600, "d": 86400, "w": 604800}[m.group(2)])
 
 
@@ -564,15 +565,19 @@ def _start_target(args, old: dict | None) -> dict | None:
         return None
     given = _permissions(args.start_permissions, args.start_allow)
     on = {"on": [c.strip() for c in args.start_on.split(",")]} if args.start_on else {}
+    never = (args.start_again or "").strip() == "never"
+    again = lambda t: t and ({k: v for k, v in t.items() if k != "again"} | (
+        {"again": _parse_every(args.start_again, "--start-again")} if args.start_again and not never
+        else {"again": old["again"]} if old and old.get("again") and not never else {}))
     # --permissions and --allow are for the session that proposes the check, not for the ones it starts.
     target = _resume_target(argparse.Namespace(**vars(args) | {"permissions": None, "allow": None}))
     if not target:
-        if not old and (given or on):
-            sys.exit("error: --start-on, --start-permissions and --start-allow need an agent session to take the agent "
-                     "from (or --agent and --session)")
-        return old and old | given | on
+        if not old and (given or on or args.start_again):
+            sys.exit("error: --start-on, --start-again, --start-permissions and --start-allow need an agent session to "
+                     "take the agent from (or --agent and --session)")
+        return again(old and old | given | on)
     target.pop("session_id")
-    return _keep_given(target | given, old) | (on or {"on": (old or {}).get("on", ["breached"])})
+    return again(_keep_given(target | given, old) | (on or {"on": (old or {}).get("on", ["breached"])}))
 
 
 def _importance(args, body: dict):
@@ -828,7 +833,10 @@ def _goal_leash(g: dict) -> str:
     return "".join(line + "\n" for line in (
         _leash_line(p.get("resume"), "when it's agreed on" if p.get("every") else "when it's agreed on, and with the result"),
         _leash_line(start, f"when it's {' or '.join(start['on'])}", new=True) if start else
-        "  starts no sessions: its changes only get logged" if p.get("every") else "") if line)
+        "  starts no sessions: its changes only get logged" if p.get("every") else "",
+        (f"  and another {_every_words(start['again'])} after one ended, while it stays {' or '.join(start['on'])}"
+         if start.get("again") else f"  once for each change: while it stays {' or '.join(start['on'])} after that "
+         "session ended, no other starts (--start-again 6h starts more)") if start else "") if line)
 
 
 def _standard_line(g: dict) -> str:
@@ -843,12 +851,29 @@ def _standard_line(g: dict) -> str:
     if s["overdue"]:
         out += ", overdue: is the resumer on " + p.get("machine", "?") + " running?"
     st = s["start"]
-    if st["status"] in ("started", "failed", "busy", "due"):
-        out += {"started": f"; session {st.get('session_id') or '(new)'} started for it {st.get('at', '')}",
-                "failed": f"; starting a session failed: {st.get('error', '')}",
+    if st["status"] in ("started", "ended", "failed", "busy", "due"):
+        nth = f" (session {st['attempt']} for this change)" if st.get("attempt", 1) > 1 else ""
+        out += {"started": f"; session {st.get('session_id') or '(new)'} started for it {st.get('at', '')}{nth}",
+                "ended": f"; session {st.get('session_id') or ''} started for it ended "
+                         f"{(st.get('ended') or {}).get('at', '')}{nth}".replace("  ", " "),
+                "failed": f"; starting a session failed: {st.get('error', '')}{nth}",
                 "busy": f"; {st.get('outcome')} from the last incident is still active",
-                "due": f"; a session is to be started on {st['machine']}"}[st["status"]]
+                "due": f"; a session is to be started on {st['machine']}{nth}"}[st["status"]]
+        if st["status"] in ("ended", "failed"):
+            out += ", " + _start_next(st, s["condition"])
     return out
+
+
+def _start_next(st: dict, condition: str) -> str:
+    """What happens now that the session started for a standard is over and it's still in that condition."""
+    held = st.get("held")
+    if not held:
+        return (f"the next starts {st['next_at']}" if st.get("next_at") else
+                f"and no other starts while it stays {condition} (`decide goal proof … --start-again 6h` starts more)")
+    return {"decision": f"no other starts while {held.get('id')} is open",
+            "outcome": f"no other starts while {held.get('id')}'s proof waits for the user or its session",
+            "limit": f"no other starts: {held.get('starts')} in a row achieved no outcome toward it (an outcome "
+                     f"achieved, a change of condition or setting --start-again anew starts them again)"}[held["by"]]
 
 
 def _every_words(seconds: int) -> str:
@@ -933,9 +958,11 @@ def cmd_goal_proof(args):
             "timeout": args.timeout or old.get("timeout"), "visuals": shown, "judged": judged}
     if goal["kind"] == "standard":
         body["every"] = _parse_every(args.every) if args.every else old.get("every")
-        # The session that proposes it hears that it was agreed to; each change of condition starts a new one.
+        # The session that proposes it hears that it was agreed to; each change of condition starts a new one, and
+        # with --start-again a condition that lasts starts more.
         body["start"] = _start_target(args, old.get("start"))
-    elif args.every or args.start_on or args.no_start or args.start_permissions or args.start_allow is not None:
+    elif (args.every or args.start_on or args.no_start or args.start_again or args.start_permissions
+          or args.start_allow is not None):
         sys.exit(f"error: {args.id} is an outcome: --every, --no-start and --start-… are for a standard's check. To make "
                  f"it a standard: `decide goal proof {args.id} --remove` if it has a proof, then "
                  f"`decide goal set {args.id} --kind standard`")
@@ -2467,6 +2494,12 @@ def _standard_prompt(g: dict) -> str:
     lines += [f"What holding means, as agreed with the user: {p['success'].strip()}",
               f"Its check: `{p['command']}` in {p['cwd'] or '~'} on {p['machine']}, every {_every_words(p['every'])}. "
               f"Exit 0: it holds; {NOTICE_EXIT}: a notice; anything else: breached."]
+    if (nth := s["start"].get("attempt", 1)) > 1:
+        lines += ["", f"This is session {nth} for this {s['condition'] if s['condition'] == 'notice' else 'breach'}: "
+                      f"the one before is over and the standard is still {s['condition']}. Carry on from what it left: "
+                      "the outcomes below, the state of the directory, and what `decide goal get` shows. Don't redo "
+                      f"what's done. After {START_AGAIN_LIMIT} sessions in a row with no outcome toward the standard "
+                      "achieved, no more are started, so achieve one for each part you finish.", ""]
     if p["start"]:
         lines.append(f"This session runs with {agents.leash(p['start'])}. Nobody is there to allow it more; "
                      f"`decide goal proof {g['id']} --start-permissions … --start-allow …` changes it for the next one.")
@@ -2502,8 +2535,9 @@ def _start_one(client: Client, g: dict, log_dir: str):
     command = agents.start_command(agent, None, dirs, target.get("permissions"), target.get("allow"))
     error = (None if command else f"no command starts a new {agent} session") or \
         (None if os.path.isdir(cwd) else f"cwd does not exist: {cwd}")
-    log = os.path.join(log_dir, f"{g['id']}-start-{st['trigger_seq']}.log")
-    claim = {"trigger_seq": st["trigger_seq"], "agent": agent, "cwd": cwd}
+    attempt = st.get("attempt", 1)
+    log = os.path.join(log_dir, f"{g['id']}-start-{st['trigger_seq']}{f'-{attempt}' if attempt > 1 else ''}.log")
+    claim = {"trigger_seq": st["trigger_seq"], "attempt": attempt, "agent": agent, "cwd": cwd}
     try:
         if error:
             client.call("POST", f"/api/goals/{g['id']}/standard/start", claim | {"status": "failed", "error": error})
@@ -2530,11 +2564,23 @@ def _start_one(client: Client, g: dict, log_dir: str):
         finally:
             _stop(awake)
     print(f"[resumer] {g['id']}: the session started for it exited {code}", flush=True)
+    _start_ended(client, g["id"], st["trigger_seq"], attempt, {"exit_code": code})
+
+
+def _start_ended(client: Client, gid: str, trigger_seq: int, attempt: int, how: dict):
+    """Tell the server that the session started for a standard is over, so that its page says so and, where the
+    standard asks for it, another can start."""
+    try:
+        client.call("POST", f"/api/goals/{gid}/standard/start",
+                    {"status": "ended", "trigger_seq": trigger_seq, "attempt": attempt} | how)
+    except SystemExit as exc:  # the condition changed meanwhile, or the server is down: found again as lost
+        print(f"[resumer] {gid}: the session's end isn't recorded: {exc}", flush=True)
 
 
 def _tend_standards(client: Client, me: str, standards: _Standards, started: set, log_dir: str, start):
     """Check the standards that are due here, and start the sessions due here for their changes of condition. However
-    long ago that was: it's still in that condition. A check that's due or running goes first, as it may say otherwise."""
+    long ago that was: it's still in that condition. A check that's due or running goes first, as it may say otherwise.
+    `started` has what this resumer started: the sessions it runs, or ran and reported the end of."""
     for g in client.call("GET", "/api/goals?kind=standard&status=active")["goals"]:
         if standards.due(g, me):
             standards.running.add(g["id"])
@@ -2542,8 +2588,14 @@ def _tend_standards(client: Client, me: str, standards: _Standards, started: set
         if g["id"] in standards.running:
             continue
         st = (g["standard"] or {}).get("start") or {}
-        key = (g["id"], st.get("trigger_seq"))
-        if st.get("status") != "due" or st.get("machine") != me or key in started:
+        key = (g["id"], st.get("trigger_seq"), st.get("attempt", 1))
+        if st.get("machine") != me or key in started:
+            continue
+        # A session an earlier resumer here started, whose end it didn't live to report: over once nothing has
+        # it open. One without an id can't be looked for.
+        if st.get("status") == "started" and not agents.live_session(st.get("session_id"), os.getpid()):
+            _start_ended(client, g["id"], st["trigger_seq"], key[2], {"lost": True})
+        if st.get("status") != "due":
             continue
         started.add(key)
         start(_start_one, client, client.call("GET", f"/api/goals/{g['id']}"), log_dir)
@@ -3546,6 +3598,11 @@ def _main(argv):
                    help="a standard's: the conditions that start a fresh session of this agent, in this directory, "
                         "comma-separated: breached (default), notice")
     r.add_argument("--no-start", action="store_true", help="a standard's: start no sessions; its changes only get logged")
+    r.add_argument("--start-again", metavar="DURATION",
+                   help="a standard's: while it stays in a condition that starts a session, start another this long "
+                        "after the last one ended, like 6h (at least 10m), unless a decision or an outcome's proof "
+                        f"waits for the user; at most {START_AGAIN_LIMIT} in a row that achieve no outcome. `never` "
+                        "(the default): a condition that lasts gets one session")
     _permission_flags(r, "start-", "a session a standard starts", "what was set before, else this session's own now")
     r.add_argument("--remove", action="store_true", help="remove the proof")
     r.add_argument("--json", action="store_true")
