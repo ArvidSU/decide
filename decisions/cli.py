@@ -478,11 +478,15 @@ def _option_flags(s, start: str):
                    help="an attribute you can't determine for the option, and why")
 
 
+def _session(args) -> tuple[str, str] | None:
+    """(agent, session_id) of the agent session this command runs in: --session (with --agent), or its env var."""
+    return (args.agent or agents.detect_agent() or "agent", args.session) if args.session else agents.detect_session()
+
+
 def _resume_target(args) -> dict | None:
     """The agent session this command runs in (from its env var, or --agent/--session), as a resume target the
     resumer can pick back up on this machine. None outside a session, or with --no-resume."""
-    detected = (args.agent or agents.detect_agent() or "agent", args.session) if args.session \
-        else agents.detect_session()
+    detected = _session(args)
     if not detected or args.no_resume:
         return None
     target = {"session_id": detected[1], "cwd": _resume_cwd(getattr(args, "cwd", None)), "agent": detected[0],
@@ -559,8 +563,9 @@ def _parse_every(raw: str, flag: str = "--every") -> int:
 
 
 def _start_target(args, old: dict | None) -> dict | None:
-    """Where a standard starts a fresh session when its condition changes: this session's agent, directory,
-    machine and permissions, but a new session each time. Kept as it was outside an agent session."""
+    """Where a standard starts a fresh session when its condition changes: this session's agent and permissions (or
+    --agent alone, where there's no session), this directory and machine, and a new session each time, so
+    --no-resume doesn't touch it. Kept as it was when there's no agent to take."""
     if args.no_start:
         return None
     given = _permissions(args.start_permissions, args.start_allow)
@@ -573,14 +578,21 @@ def _start_target(args, old: dict | None) -> dict | None:
         else {"again": old["again"]} if old and old.get("again") and not never else {}) | (
         {"instructions": told} if told else
         {"instructions": old["instructions"]} if old and old.get("instructions") and not args.no_start_instructions else {}))
-    # --permissions and --allow are for the session that proposes the check, not for the ones it starts.
-    target = _resume_target(argparse.Namespace(**vars(args) | {"permissions": None, "allow": None}))
-    if not target:
+    detected = _session(args)
+    agent = detected[0] if detected else args.agent
+    if not agent:
         if not old and (given or on or args.start_again or told):
             sys.exit("error: --start-on, --start-again, --start-permissions, --start-allow and --start-instructions need "
-                     "an agent session to take the agent from (or --agent and --session)")
+                     "to know which agent to start, and this isn't inside an agent session: add --agent "
+                     f"({' or '.join(agents.AGENTS)}). The sessions start in this directory, on this machine")
         return again(old and old | given | on)
-    target.pop("session_id")
+    target = {"cwd": _resume_cwd(None), "agent": agent, "machine": machine_name()}
+    # --permissions and --allow are for the session that proposes the check, not for the ones it starts: those get
+    # --start-permissions, or what the proposing session has now.
+    if detected and (mode := agents.detect_permissions(*detected)):
+        target["permissions"] = mode
+    if dirs := _add_dirs(args.add_dir):
+        target["add_dirs"] = dirs
     return again(_keep_given(target | given, old) | (on or {"on": (old or {}).get("on", ["breached"])}))
 
 
@@ -3350,13 +3362,13 @@ def cmd_token_revoke(args):
     _print(Client().call("DELETE", f"/api/tokens/{args.id}"))
 
 
-def _resume_flags(parser, when: str):
+def _resume_flags(parser, when: str, agent_help: str = ""):
     """--no-resume / --session / --agent: which agent session the resumer wakes `when`."""
     parser.add_argument("--no-resume", action="store_true",
                         help="don't record this agent session for automatic resumption")
     parser.add_argument("--session", help=f"agent session to resume {when} (default: detected, or DECISIONS_SESSION_ID)")
     parser.add_argument("--agent", help=f"which agent --session belongs to ({', '.join(agents.AGENTS)}, or any name "
-                                        "the resumer has an --agent-command for)")
+                                        "the resumer has an --agent-command for)" + agent_help)
     parser.add_argument("--add-dir", action="append", metavar="DIR",
                         help="a directory besides the cwd that the resumed session may reach (repeatable). The cwd's "
                              "git worktrees are added by themselves")
@@ -3639,7 +3651,9 @@ def _main(argv):
                         "anything else when it's breached")
     r.add_argument("--start-on", metavar="CONDITIONS",
                    help="a standard's: the conditions that start a fresh session of this agent, in this directory, "
-                        "comma-separated: breached (default), notice")
+                        "comma-separated: breached (default), notice. Outside an agent session (over ssh on the "
+                        "machine the check belongs on, say), --agent NAME says which agent to start; no session "
+                        "is needed for that")
     r.add_argument("--no-start", action="store_true", help="a standard's: start no sessions; its changes only get logged")
     r.add_argument("--start-again", metavar="DURATION",
                    help="a standard's: while it stays in a condition that starts a session, start another this long "
@@ -3658,7 +3672,8 @@ def _main(argv):
                    help="a standard's: go back to the usual steps (which has to be agreed on again too)")
     r.add_argument("--remove", action="store_true", help="remove the proof")
     r.add_argument("--json", action="store_true")
-    _resume_flags(r, "with the proof's result")
+    _resume_flags(r, "with the proof's result",
+                  ". Alone, outside an agent session: the agent a standard starts sessions of")
     r.set_defaults(fn=cmd_goal_proof)
     r = gsub.add_parser("ready", help="flag a goal as achieved and ready to prove: enables the user's Prove button")
     r.add_argument("id")

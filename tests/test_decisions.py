@@ -3129,6 +3129,40 @@ class DecisionsTest(unittest.TestCase):
         self.assertEqual(store.breach_overdue(), [])
         self.assertTrue(self.call("GET", "/api/events/verify")["ok"])
 
+    def test_a_standard_starts_sessions_of_an_agent_without_a_session_to_resume(self):
+        from decisions import agents
+        # Over ssh on the machine the check belongs on: no agent session there, and none to resume.
+        gone = {"DECISIONS_AGENT", "DECISIONS_SESSION_ID"} | {a.session_env for a in agents.AGENTS.values()}
+        env = {k: v for k, v in os.environ.items() if k not in gone} | {
+            "DECISIONS_URL": self.base, "PYTHONPATH": ROOT, "DECISIONS_MACHINE": "always-on"}
+        decide = lambda *a, **kw: subprocess.run([sys.executable, "-m", "decisions", *a], env=env | kw, cwd=self.tmp,
+                                                 capture_output=True, text=True)
+        gid = decide("goal", "create", "Keep it up", "--kind", "standard", "-q").stdout.strip()
+        proof = ("goal", "proof", gid, "--command", "true", "--success", "up")
+        out = decide(*proof, "--start-on", "notice")
+        self.assertNotEqual(out.returncode, 0)
+        self.assertIn("add --agent (claude-code or codex)", out.stderr)
+        out = decide(*proof, "--agent", "claude-code", "--start-on", "notice", "--start-permissions", "auto")
+        self.assertIn("starts a new claude-code session on always-on", out.stdout, out.stderr)
+        p = self.call("GET", f"/api/goals/{gid}")["proof"]
+        self.assertEqual(p["start"], {"agent": "claude-code", "machine": "always-on", "cwd": os.path.realpath(self.tmp),
+                                      "on": ["notice"], "permissions": "auto", "permissions_set": True})
+        self.assertIsNone(p.get("resume"))
+        # Without an agent it stays as it was, and --agent alone changes which agent starts.
+        decide("goal", "proof", gid)
+        self.assertEqual(self.call("GET", f"/api/goals/{gid}")["proof"]["start"], p["start"])
+        decide("goal", "proof", gid, "--agent", "codex")
+        q = self.call("GET", f"/api/goals/{gid}")["proof"]["start"]
+        self.assertEqual((q["agent"], q["on"], q.get("permissions")), ("codex", ["notice"], None))
+        # Inside a session, --no-resume records no session to resume and still says what starts.
+        gid = decide("goal", "create", "Keep it tidy", "--kind", "standard", "-q").stdout.strip()
+        out = decide("goal", "proof", gid, "--command", "true", "--success", "tidy", "--no-resume",
+                     DECISIONS_AGENT="claude-code", DECISIONS_SESSION_ID="s1")
+        self.assertIn("starts a new claude-code session on always-on", out.stdout, out.stderr)
+        p = self.call("GET", f"/api/goals/{gid}")["proof"]
+        self.assertEqual((p["start"]["agent"], p["start"]["on"], p.get("resume")), ("claude-code", ["breached"], None))
+        self.assertTrue(self.call("GET", "/api/events/verify")["ok"])
+
     def test_the_agent_sets_what_its_sessions_may_do(self):
         from decisions import agents
         env = os.environ | {"DECISIONS_URL": self.base, "PYTHONPATH": ROOT, "DECISIONS_MACHINE": "mb",
