@@ -339,6 +339,38 @@ def codex_writer(session_id: str) -> bool:
     return False
 
 
+def codex_idle(resume: dict) -> bool | None:
+    """Only queue into a known idle thread in the intended project. An ambiguous tail waits for close."""
+    sid = resume["session_id"]
+    # queue also accepts names. Never resolve a name to some other thread.
+    if not re.fullmatch(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", sid):
+        return None
+    files = _transcripts("codex", sid)
+    if not files or not resume.get("cwd"):
+        return None
+    try:
+        with open(max(files, key=os.path.getmtime), "rb") as fh:
+            size = fh.seek(0, os.SEEK_END)
+            fh.seek(max(0, size - (4 << 20)))
+            lines = fh.read().splitlines()
+        if not lines:
+            return None
+        last = json.loads(lines[-1])
+        if last.get("type") != "event_msg" or last["payload"].get("type") != "task_complete":
+            return False if last.get("type") in ("event_msg", "response_item", "turn_context") else None
+        for line in reversed(lines):
+            if b'"turn_context"' in line:
+                row = json.loads(line)
+                if row.get("type") == "turn_context":
+                    if not os.path.samefile(row["payload"]["cwd"], resume["cwd"]):
+                        return None
+                    mode = resume.get("permissions")
+                    return True if not mode or mode == detect_permissions("codex", sid) else None
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        pass
+    return None
+
+
 def live_session(session_id: str, besides: int | None = None) -> dict | None:
     """A process on this machine that has the session open right now: one that Claude Code lists among its running
     sessions (~/.claude/sessions/<pid>.json, which is how the desktop app's sessions show), or any process whose

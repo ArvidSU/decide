@@ -168,7 +168,7 @@ def recent_list():
             picked = ", ".join(res.get("selected") or []) or "nothing"
             what = "picked " + picked
             # held: a wait (W-3) tells the agent this along with the rest, once all it waits for is settled.
-            state = {"finished": "success", "failed": "failed", "started": "running", "held": "pending",
+            state = {"finished": "success", "failed": "failed", "started": "running", "queued": "pending", "held": "pending",
                      "pending": "pending", "waiting": "warning", "manual": "success"}.get(rs.get("status"), "done")
         bits = [what, ago(d.get("resolved_at") or d.get("updated_at"))]
         if res.get("note"):

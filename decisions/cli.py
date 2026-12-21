@@ -205,6 +205,8 @@ def _summary(d: dict) -> str:
     rs = d.get("resume_state") or {}
     if rs.get("status") == "waiting":
         lines.append(f"  resume waits: {rs['detail'].get('reason')}")
+    elif rs.get("status") == "queued":
+        lines.append("  message queued in the open Codex thread")
     elif rs.get("status") == "failed":
         why = rs["detail"].get("error") or (f"exit {rs['detail']['exit_code']}" if "exit_code" in rs["detail"] else "")
         lines.append(f"  resume failed {_until(rs['since'])}{f': {why}' if why else ''}; `decide resume {d['id']}` "
@@ -753,6 +755,8 @@ def cmd_goal_get(args):
         print(f"  decision {x['decision']} [{x['status']}] {x['title']}{picked}")
     if g["proof"]:
         print("  " + _proof_line(g["proof"]))
+        if (g["proof"].get("resume_state") or {}).get("status") == "queued":
+            print("  message queued in the open Codex thread")
         for v in g["proof"]["visuals"]:
             print(f"    shows {v['path']}" + (f": {v['caption']}" if v["caption"] else ""))
     if g["description"]:
@@ -1900,6 +1904,40 @@ CODEX_OPEN = "the session is open in Codex and will resume when Codex releases t
 CODEX_LIVE = {"client": "Codex", "busy": None}
 
 
+def _queue_codex(client: Client, wake: dict) -> bool:
+    """Hand off to the writer. Codex serializes the message even if a turn starts after our idle check.
+    A rejection (including an older CLI) leaves the usual wait-for-close path available."""
+    target = wake["resume"]
+    try:
+        result = subprocess.run(["codex", "queue", "--thread", target["session_id"], "--message", wake["prompt"]],
+                                cwd=target["cwd"], stdin=subprocess.DEVNULL, capture_output=True, timeout=30)
+    except (OSError, ValueError):
+        return False
+    except subprocess.TimeoutExpired:
+        # The message might already be persisted. Never automatically send a second copy.
+        detail = {"status": "failed", "error": "Codex queue timed out. Check the thread before retrying."}
+    else:
+        if result.returncode:
+            return False
+        detail = {"status": "queued"}
+    # The message is already outside Decisions. If the server restarts, retry only the report.
+    seq = wake["state"]["trigger_seq"]
+    check = False
+    while True:
+        try:
+            if check:
+                state = _wake_state(client.request("GET", wake["path"]))
+                if state.get("trigger_seq") != seq or state.get("status") not in ("waiting", "pending"):
+                    return True
+            client.request("POST", f"{wake['path']}/resume-events", {"trigger_seq": seq, **detail})
+            break
+        except Unreachable:
+            check = True
+            time.sleep(RESUME_WAIT_POLL)
+    print(f"[resumer] {wake['id']}: Codex queue {detail['status']}", flush=True)
+    return True
+
+
 def _resume_when_free(client: Client, w: dict, command: str | None, log_dir: str, runs: _Runs):
     """Wake the session once nothing else is running a turn in it, if that's still the thing to tell it: by then it
     may have been resumed by hand, or have something newer to hear, which its own wake-up tells it along with this.
@@ -1918,6 +1956,7 @@ def _resume_when_free(client: Client, w: dict, command: str | None, log_dir: str
         runs.idle.add(me)
         lock = runs.locks.setdefault(sid, threading.Lock())
     said = None
+    can_queue = w.get("codex_queue", False)
 
     def wait(why: str, **detail):
         nonlocal said
@@ -1938,7 +1977,7 @@ def _resume_when_free(client: Client, w: dict, command: str | None, log_dir: str
                              f"{run['since']})", behind=behind)
                     if lock.acquire(timeout=RESUME_WAIT_POLL):
                         break
-            held = live = limit = None
+            held = live = limit = idle = None
             try:
                 x = client.call("GET", w["path"])
                 state = _wake_state(x)
@@ -1955,7 +1994,18 @@ def _resume_when_free(client: Client, w: dict, command: str | None, log_dir: str
                     else:
                         live = (CODEX_LIVE if agent == "codex" and agents.codex_writer(sid)
                                 else agents.live_session(sid, os.getpid()))
-                        if not live or live["busy"] is False:
+                        if live == CODEX_LIVE and can_queue:
+                            idle = agents.codex_idle(wake["resume"])
+                        if idle:
+                            try:
+                                if not runs.start_run() or _queue_codex(client, wake):
+                                    return
+                                can_queue = False
+                                with runs.mutex:
+                                    runs.idle.add(me)
+                            finally:
+                                turns.release(sid)
+                        elif not live or live["busy"] is False:
                             if not runs.start_run():
                                 turns.release(sid)
                                 return
@@ -1978,7 +2028,10 @@ def _resume_when_free(client: Client, w: dict, command: str | None, log_dir: str
                 wait(f"{held['id']}'s resume of the same session is still running (pid {held['pid']}, since "
                      f"{held['since']})", behind={k: held[k] for k in ("id", "pid", "since")})
             elif live == CODEX_LIVE:
-                wait(CODEX_OPEN, live=live, prompt=wake["prompt"])
+                if idle is False:
+                    wait("waiting for the Codex thread to become idle or close", awaiting_idle=True)
+                else:
+                    wait(CODEX_OPEN, live=live, prompt=wake["prompt"])
             elif live["busy"]:
                 wait(f"the session is in the middle of a turn in {live['client']} (pid {live['pid']})", live=live)
             else:
@@ -2368,7 +2421,8 @@ def cmd_resumer_run(args):
         dirs = _resume_dirs(wake["resume"])
         command = args.command or agents.resume_command(wake["resume"]["agent"], overrides, dirs,
                                                           wake["resume"].get("permissions"))
-        start(_resume_when_free, client, wake | {"dirs": dirs}, command, log_dir, runs)
+        native = wake["resume"]["agent"] == "codex" and not args.command and "codex" not in overrides
+        start(_resume_when_free, client, wake | {"dirs": dirs, "codex_queue": native}, command, log_dir, runs)
 
     print(f"[resumer] {me}: watching {client.url} from event {cursor} for {types}; commands: {described}", flush=True)
     last_beat, restart = 0.0, False

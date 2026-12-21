@@ -1795,8 +1795,13 @@ function progressHtml(st) {
   return `<div class="run-progress">${p.said ? `<div class="said"><span class="muted">Last wrote <span title="${esc(fullTime(p.at))}">${ago(p.at)}</span>:</span> ${esc(p.said)}</div>` : p.at ? `<div class="muted">Last active <span title="${esc(fullTime(p.at))}">${ago(p.at)}</span></div>` : ""}${bits.join("")}</div>`;
 }
 
+function queuedText(st) {
+  return `Codex accepted the message ${ago(st.since)}. Follow the turn in the open thread.`;
+}
+
 function waitingText(st, agent, why = "") {
   const x = st.detail || {};
+  if (x.awaiting_idle) return { text: "The resumer is waiting for Codex to finish its turn. It will queue the message when the thread is idle or resume it when it closes." };
   if (x.live?.busy) return { text: `The ${agent} session is in the middle of a turn in ${esc(x.live.client)} (pid ${esc(x.live.pid)}). It's resumed here as soon as that turn ends${why}, and the open session hears what it did with your next message there.` };
   if (x.live) return { live: true, text: `The ${agent} session is open in ${esc(x.live.client)}${x.live.pid ? ` (pid ${esc(x.live.pid)})` : ""}, so it isn't started a second time${why}. Copy the message and paste it into that session, then mark it resumed. Or close the session there, and it's resumed here.` };
   if (x.behind) return { text: `${esc(x.behind.id)}'s resume of the same ${agent} session is still running (pid ${esc(x.behind.pid)}, since <span title="${esc(fullTime(x.behind.since))}">${ago(x.behind.since)}</span>). This one runs right after${why}, and tells it only what it hasn't heard.` };
@@ -1827,6 +1832,7 @@ function heldParts(w, agent) {
       return { title: st.requested ? "Resuming again…" : "Resuming…", text: `Everything ${esc(w.id)} waited for is settled: starting the ${agent} session.${requestedText(st)}` };
     }
     case "started": return { title: "Agent working", text: `Resumed the ${agent} session ${ago(st.since)} with everything ${esc(w.id)} waited for.` };
+    case "queued": return { title: "Queued in Codex", text: queuedText(st) };
     case "finished": return { cls: "ok", ic: "check-circle", title: "Agent resumed", text: `The ${agent} session heard this ${ago(st.since)}, with the rest of ${esc(w.id)}.` };
     case "manual": return { cls: "ok", ic: "check-circle", title: "Resumed manually", text: `Marked by ${esc(st.actor)} ${ago(st.since)}.` };
     case "failed": return { cls: "bad", ic: "ban", title: "Resume failed", text: `Resuming the ${agent} session with ${esc(w.id)} failed ${ago(st.since)}${st.detail?.error ? `: ${esc(st.detail.error)}` : ""}. Resume it again, or yourself.`, actions: againBtn(w.id, st) + mark };
@@ -1874,6 +1880,7 @@ function resumeHtml(d) {
       break;
     }
     case "started": title = told ? "Agent working on your comment" : fill ? "Agent filling in" : "Agent working"; text = `Resumed the ${agent} session ${ago(st.since)}${why}.`; break;
+    case "queued": title = "Queued in Codex"; text = queuedText(st); break;
     case "finished": cls = "ok"; ic = "check-circle"; title = "Agent resumed";
       text = `The ${agent} session ran ${ago(st.since)}${expired ? " and heard this expired" : why} and finished.${again ? " It resumes again when you decide." : ""}`; break;
     case "failed":
@@ -2155,7 +2162,7 @@ const EVENT_ICONS = {
   "decision.cancelled": "ban", "decision.expired": "clock", "decision.reminded": "flag", "decision.commented": "message", "decision.told": "send", "options.added": "plus", "options.suggested": "plus", "options.updated": "pencil",
   "option.removed": "minus", "options.excluded": "x", "options.included": "undo", "attributes.requested": "help",
   "attributes.request_cancelled": "ban", "webhook.acked": "check", "webhook.redelivered": "send",
-  "decision.unblocked": "unlock", "dependency.changed": "link", "dependency.edited": "link", "resume.started": "play", "resume.finished": "check", "resume.failed": "ban", "resume.skipped": "play", "resume.manual": "check", "resume.waiting": "clock", "resume.requested": "play",
+  "decision.unblocked": "unlock", "dependency.changed": "link", "dependency.edited": "link", "resume.started": "play", "resume.queued": "clock", "resume.finished": "check", "resume.failed": "ban", "resume.skipped": "play", "resume.manual": "check", "resume.waiting": "clock", "resume.requested": "play",
 };
 const EVENT_TONE = { "decision.resolved": "resolved", "decision.expired": "bad", "resume.failed": "bad" };
 
@@ -2204,6 +2211,7 @@ function eventText(e, d = S.d) {
     case "attributes.requested": return `asked for ${Object.entries(x.attributes).map(([k, v]) => `<strong>${esc(k)}</strong>${v.description ? ` (${esc(v.description)})` : ""}`).join(", ")}`;
     case "attributes.request_cancelled": return `withdrew the request for <strong>${esc(x.key)}</strong>`;
     case "resume.started": return "started resuming the agent session";
+    case "resume.queued": return "queued the message in the open Codex thread";
     case "resume.finished": return "resumed the agent session";
     case "resume.failed": return `couldn't resume the agent session${x.error || x.exit_code != null ? quote(x.error || `exit ${x.exit_code}`) : ""}`;
     case "resume.skipped": return `left it to the live session to hear${x.reason ? quote(x.reason) : ""}`;
@@ -2823,6 +2831,7 @@ function goalEventText(e) {
     case "proof.removed": return "removed the proof";
     case "proof.retargeted": return `made the ${esc(x.resume?.agent || "agent")} session <code>${esc(x.resume?.session_id || "")}</code> the one to tell how it goes`;
     case "resume.started": return "started resuming the agent session";
+    case "resume.queued": return "queued the message in the open Codex thread";
     case "resume.finished": return "resumed the agent session";
     case "resume.failed": return `couldn't resume the agent session${quote(x.error || (x.exit_code != null ? `exit ${x.exit_code}` : ""))}`;
     case "resume.skipped": return `left it to the live session to hear${quote(x.reason)}`;
@@ -2864,6 +2873,7 @@ function proofResumeHtml(p) {
       break;
     }
     case "started": text = `The ${agent} session is ${told ? "working on your comment" : failed || agreed ? "working on it" : "carrying on"}, resumed ${ago(st.since)}.`; break;
+    case "queued": text = queuedText(st); break;
     case "finished": text = `The ${agent} session was told ${ago(st.since)}.`; break;
     case "failed": text = `<strong>Resuming the ${agent} session failed</strong> ${ago(st.since)}${st.detail?.error ? `: ${esc(st.detail.error)}` : ""}. Resume it again, or tell it yourself.`; actions = againBtn(S.goal.id, st) + " " + copyBtn; break;
     case "skipped": text = `The ${agent} session heard it live.`; break;

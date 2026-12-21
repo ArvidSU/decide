@@ -1022,6 +1022,86 @@ class DecisionsTest(unittest.TestCase):
             resumer.terminate()
             resumer.communicate(timeout=10)
 
+    def test_resumer_queues_once_when_an_open_codex_thread_becomes_idle(self):
+        import fcntl
+        from decisions import agents
+        sid = "01a29902-19dc-7261-8e4c-3ee1a145fcd1"
+        target = {"agent": "codex", "session_id": sid, "machine": "mb", "cwd": self.tmp}
+        locks = os.path.join(self.tmp, "thread-writer-locks")
+        sessions = os.path.join(self.tmp, "sessions", "2026", "12", "21")
+        os.makedirs(sessions)
+        os.mkdir(locks)
+        transcript = os.path.join(sessions, f"rollout-{sid}.jsonl")
+        def record(kind, **payload):
+            with open(transcript, "a") as fh:
+                print(json.dumps({"type": kind, "payload": payload}), file=fh)
+        record("turn_context", cwd=self.tmp)
+        record("event_msg", type="task_started")
+        cmd = os.path.join(self.tmp, "codex")
+        with open(cmd, "w") as fh:
+            print(f"#!{sys.executable}\nimport sys, json\n"
+                  "with open('calls', 'a') as f: print(json.dumps(sys.argv[1:]), file=f)", file=fh)
+        os.chmod(cmd, 0o755)
+        env = os.environ | {"DECISIONS_URL": self.base, "PYTHONPATH": ROOT, "DECISIONS_MACHINE": "mb",
+                            "DECISIONS_STATE_DIR": os.path.join(self.tmp, "state"), "CODEX_HOME": self.tmp,
+                            "PATH": self.tmp + os.pathsep + os.environ["PATH"], "DECISIONS_RESUME_WAIT_POLL": "0.2"}
+        resumer = subprocess.Popen([sys.executable, "-m", "decisions", "resumer", "run"], env=env,
+                                   stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        try:
+            resumer.stdout.readline()
+            did = self.create(resume=target)["id"]
+            path = f"/api/decisions/{did}"
+            def until(status):
+                for _ in range(100):
+                    st = self.call("GET", path)["resume_state"]
+                    if st["status"] == status:
+                        return st
+                    time.sleep(0.1)
+                self.fail(st)
+            with open(os.path.join(locks, sid + ".lock"), "w") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                self.call("POST", path + "/resolve", {"selected": ["1"]}, actor="me")
+                self.assertTrue(until("waiting")["detail"]["awaiting_idle"])
+                self.assertFalse(os.path.exists(os.path.join(self.tmp, "calls")))
+                record("event_msg", type="task_complete")
+                until("queued")
+                self.assertEqual(self.call("GET", "/api/resumer/due?machine=mb")["due"], [])
+                with open(os.path.join(self.tmp, "calls")) as fh:
+                    args, = map(json.loads, fh)
+                self.assertEqual(args[:4], ["queue", "--thread", sid, "--message"])
+                self.assertIn(did, args[4])
+                with mock.patch.dict(os.environ, CODEX_HOME=self.tmp):
+                    self.assertTrue(agents.codex_idle(target))
+                    self.assertIsNone(agents.codex_idle(target | {"cwd": sessions}))
+                    self.assertIsNone(agents.codex_idle(target | {"permissions": "read-only"}))
+                    record("event_msg", type="task_started")
+                    self.assertFalse(agents.codex_idle(target))
+        finally:
+            resumer.terminate()
+            resumer.communicate(timeout=10)
+
+    def test_codex_queue_retries_only_the_report_and_falls_back_on_rejection(self):
+        from decisions import cli
+        wake = {"resume": {"session_id": "thread", "cwd": self.tmp}, "prompt": "hello", "id": "G-1",
+                "state": {"trigger_seq": 8}, "path": "/api/goals/G-1"}
+        client = mock.Mock()
+        with mock.patch.object(cli.subprocess, "run") as run, mock.patch.object(cli, "RESUME_WAIT_POLL", 0):
+            run.return_value.returncode = 1
+            self.assertFalse(cli._queue_codex(client, wake))
+            client.request.assert_not_called()
+            run.reset_mock()
+            run.return_value.returncode = 0
+            state = {"id": "G-1", "proof": {"resume_state": {"trigger_seq": 8, "status": "waiting"}}}
+            client.request.side_effect = [cli.Unreachable("offline"), state, {}]
+            self.assertTrue(cli._queue_codex(client, wake))
+            run.assert_called_once()
+            client.request.assert_called_with("POST", "/api/goals/G-1/resume-events",
+                                              {"trigger_seq": 8, "status": "queued"})
+            client.request.side_effect = None
+            run.side_effect = subprocess.TimeoutExpired("codex", 30)
+            self.assertTrue(cli._queue_codex(client, wake))
+            self.assertEqual(client.request.call_args.args[2]["status"], "failed")
+
     def test_an_agents_usage_limit_says_when_it_resets(self):
         from zoneinfo import ZoneInfo
         from decisions import agents

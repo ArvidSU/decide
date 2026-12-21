@@ -1521,7 +1521,7 @@ class Store:
         if state["status"] in WAKE_DUE:
             heard = self.conn.execute(
                 f"SELECT COALESCE(MAX(seq), 0) FROM events WHERE {col}=? AND seq<? AND type IN "
-                "('resume.started', 'resume.manual', 'resume.skipped')", (subject, state["trigger_seq"])).fetchone()[0]
+                "('resume.started', 'resume.queued', 'resume.manual', 'resume.skipped')", (subject, state["trigger_seq"])).fetchone()[0]
             unheard = rows(heard, state["trigger_seq"])
             if comments := [{"seq": r["seq"], "ts": r["ts"], "actor": r["actor"], "text": json.loads(r["data"])["text"]}
                             for r in unheard if r["type"] != UPSTREAM_EDITED]:
@@ -2762,7 +2762,7 @@ class Store:
 
     # `skipped`: what the resumer left alone because the agent is still waiting on it live (`decide wait`).
     # `waiting`: what it hasn't run yet because something else runs the session (see `WAKE_DUE`).
-    RESUME_EVENTS = ("started", "finished", "failed", "manual", "skipped", "waiting", "requested")
+    RESUME_EVENTS = ("started", "queued", "finished", "failed", "manual", "skipped", "waiting", "requested")
 
     @staticmethod
     def _resume_request(subject: str, state: dict | None, body: dict) -> dict:
@@ -3400,7 +3400,7 @@ class Store:
         first, last, count = self.conn.execute(f"SELECT MIN(ts), MAX(ts), COUNT(*) FROM events WHERE {where}",
                                                args).fetchone()
         resumes = self.conn.execute(f"SELECT COUNT(*) FROM events WHERE {where} AND type IN "
-                                    "('resume.started', 'resume.manual')", args).fetchone()[0]
+                                    "('resume.started', 'resume.queued', 'resume.manual')", args).fetchone()[0]
         out = {"session_id": sid, "session": identity, "spaces": spaces,
                "state": now[0]["activity"] if now else "idle", "now": now,
                "first_at": first, "last_at": last, "events": count, "resumes": resumes,
