@@ -5,7 +5,8 @@ That's fine while the open one is idle, but two turns at once would be two agent
 directory. So the resumer waits while the session is in the middle of a turn there (`agents.live_session`), and
 holds the session's lock (`claim` … `release`) while a run of its own goes on: a Claude Code `UserPromptSubmit`
 hook (`decide hook prompt`, which `decide resumer run` installs) turns away a prompt typed into the open session
-meanwhile.
+meanwhile. A session the resumer starts for a standard holds its lock the same way for as long as it runs, so what
+the user answers it meanwhile resumes it when it's over, not beside it.
 
 An open session doesn't see a turn another process added to its transcript: it carries on from what it had. So
 after a run, the hook tells the open session about it along with the next prompt typed there: what the run was
@@ -53,8 +54,9 @@ def _write(path: str, data) -> None:
 
 
 def holding(session_id: str) -> dict | None:
-    """The resumer's run that holds the session's lock right now: {"id", "since", "pid", "log"?}. None if none
-    does, or the process that held it is gone."""
+    """The resumer's run that holds the session's lock right now: {"id", "since", "pid", "log"?, "start"?}
+    (`start`: it's the session's first run, started for standard `id`). None if none does, or the process that
+    held it is gone."""
     try:
         with open(os.path.join(_dir(session_id), "running.json")) as fh:
             run = json.load(fh)
@@ -63,9 +65,9 @@ def holding(session_id: str) -> dict | None:
     return run if isinstance(run, dict) and _alive(run.get("pid")) else None
 
 
-def claim(session_id: str, run_id: str, since: str) -> bool:
+def claim(session_id: str, run_id: str, since: str, start: bool = False) -> bool:
     """Take the session's lock for a run of the resumer's (this process, until `started` names the run's). False
-    if another run that's still going holds it."""
+    if another run that's still going holds it. `start`: the run starts the session, for standard `run_id`."""
     d = _dir(session_id)
     os.makedirs(d, exist_ok=True)
     path = os.path.join(d, "running.json")
@@ -81,7 +83,7 @@ def claim(session_id: str, run_id: str, since: str) -> bool:
                 pass
             continue
         with os.fdopen(fd, "w") as fh:
-            json.dump({"id": run_id, "since": since, "pid": os.getpid()}, fh)
+            json.dump({"id": run_id, "since": since, "pid": os.getpid()} | ({"start": True} if start else {}), fh)
         return True
     return False
 
@@ -200,7 +202,8 @@ def prompt_hook(event: dict, url: str | None = None) -> dict | None:
         follow = [f"at {url.rstrip('/')}/s/{urllib.parse.quote(sid, safe='')}"] if url else []
         follow += [f"in {run['log']}"] if run.get("log") else []
         return {"decision": "block", "reason":
-                f"Decisions is running this session in the background right now, for {run['id']} (pid "
+                f"Decisions is running this session in the background right now, "
+                f"{'started' if run.get('start') else 'resumed'} for {run['id']} (pid "
                 f"{run['pid']}, since {run['since']}{f', {took} ago' if took else ''}). "
                 f"{doing + ' ' if doing else ''}"
                 f"Two turns at once would work in the same conversation and files, so your message wasn't sent. "

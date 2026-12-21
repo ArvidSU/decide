@@ -3450,6 +3450,65 @@ class DecisionsTest(unittest.TestCase):
         self.assertEqual((state()["status"], state()["ended"]["lost"]), ("ended", True))
         self.assertIn("ended", cli._standard_line(self.call("GET", f"/api/goals/{gid}")))
 
+    def test_an_answer_for_a_session_started_for_a_standard_waits_until_that_session_is_over(self):
+        from decisions import cli, config, turns
+        gid, h = self.standard()
+        self.call("POST", f"/api/goals/{gid}/standard/condition", {"hash": h, "condition": "breached", "checks": 1},
+                  actor="resumer", expect=201)
+        client, logs = cli.Client(url=self.base, token="", actor="resumer"), tempfile.mkdtemp(dir=self.tmp)
+        state, go, out = os.path.join(self.tmp, "state"), os.path.join(self.tmp, "go"), os.path.join(self.tmp, "out")
+        get = lambda i: self.call("GET", f"/api/decisions/{i}")
+
+        def until(what, timeout=15):
+            deadline = time.time() + timeout
+            while not (found := what()) and time.time() < deadline:
+                time.sleep(0.05)
+            return found
+        with mock.patch.object(config, "STATE_DIR", state), mock.patch.object(cli, "RESUME_WAIT_POLL", 0.1), \
+                mock.patch.object(cli.agents, "keep_awake", return_value=None), \
+                mock.patch.object(cli.agents, "start_command",
+                                  return_value=f'echo started >> {out}; while [ ! -e {go} ]; do sleep 0.1; done'):
+            session = threading.Thread(target=cli._start_one,
+                                       args=(client, self.call("GET", f"/api/goals/{gid}"), logs), daemon=True)
+            session.start()
+            sid = until(lambda: self.call("GET", f"/api/goals/{gid}")["standard"]["start"].get("session_id"))
+            # While it runs it holds its lock, as a resume would: a prompt typed into it where it's open is held.
+            held = until(lambda: (turns.holding(sid) or {}).get("log") and turns.holding(sid))
+            self.assertEqual((held["id"], held["start"]), (gid, True))
+            self.assertNotEqual(held["pid"], os.getpid())
+            self.assertIn(f"started for {gid}", turns.prompt_hook({"session_id": sid})["reason"])
+            # It asked something on the way and carried on; the user answers while it's still working.
+            d = self.call("POST", "/api/decisions", {"title": "Merge it?", "options": ["Yes"], "resume": {
+                "session_id": sid, "cwd": self.tmp, "agent": "claude-code", "machine": "mb"}}, expect=201)["id"]
+            self.call("POST", f"/api/decisions/{d}/resolve", {"selected": ["1"]}, actor="me")
+            wake = cli._decision_wakeup(get(d)) | {"dirs": []}
+            resume = threading.Thread(target=cli._resume_when_free, daemon=True,
+                                      args=(client, wake, f"echo resumed >> {out}", logs, cli._Runs()))
+            resume.start()
+            # It isn't resumed beside itself: the answer waits, and says for what.
+            st = until(lambda: get(d)["resume_state"]["status"] == "waiting" and get(d)["resume_state"])
+            self.assertEqual(st["detail"]["behind"], {"id": gid, "pid": held["pid"], "since": held["since"],
+                                                      "start": True})
+            self.assertEqual(st["detail"]["reason"], f"the session started for {gid} is still running (pid "
+                                                     f"{held['pid']}, since {held['since']})")
+            time.sleep(0.5)
+            with open(out) as fh:
+                self.assertEqual(fh.read().split(), ["started"])
+            # The session ends: now the answer resumes it.
+            with open(go, "w"):
+                pass
+            session.join(15)
+            resume.join(15)
+            self.assertFalse(session.is_alive() or resume.is_alive())
+            self.assertEqual(get(d)["resume_state"]["status"], "finished")
+            with open(out) as fh:
+                self.assertEqual(fh.read().split(), ["started", "resumed"])
+            self.assertIsNone(turns.holding(sid))
+        self.assertEqual(self.call("GET", f"/api/goals/{gid}")["standard"]["start"]["status"], "ended")
+        # The session is told so, since it decides when to ask.
+        self.assertIn("resumes this session when this run is over", cli._standard_prompt(
+            self.call("GET", f"/api/goals/{gid}")))
+
     def test_a_standards_sessions_start_only_in_their_hours_and_one_due_outside_them_waits(self):
         from decisions import cli
         from decisions.store import start_minutes, start_opens

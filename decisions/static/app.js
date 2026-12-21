@@ -1778,7 +1778,8 @@ const resumerPath = (d) => "/api/resumer" + (d?.resume?.machine ? `?machine=${en
 
 // Why the resumer holds off waking a session: it's in the middle of a turn where it's open (the desktop app, a
 // terminal), and a second turn beside it would work in the same conversation and files; it's open somewhere that
-// doesn't say whether it is (Codex); or the resumer is still running it for something else.
+// doesn't say whether it is (Codex); or the resumer is still running it for something else, or started it for a
+// standard and it hasn't ended.
 // Has the resumer wake the session again with the latest news (`decide resume`): after a failed or skipped resume,
 // one that wasn't picked up, or a proof's wake-up that was capped.
 const againBtn = (id, st, primary = true) => `<button class="btn small ${primary ? "primary" : ""}" data-action="resume-again" data-id="${esc(id)}" data-seq="${st?.trigger_seq || ""}" title="The resumer on the session's machine runs it again, with the latest news">${icon("play", 14)}Resume again</button>`;
@@ -1804,7 +1805,7 @@ function waitingText(st, agent, why = "") {
   if (x.awaiting_idle) return { text: "The resumer is waiting for Codex to finish its turn. It will queue the message when the thread is idle or resume it when it closes." };
   if (x.live?.busy) return { text: `The ${agent} session is in the middle of a turn in ${esc(x.live.client)} (pid ${esc(x.live.pid)}). It's resumed here as soon as that turn ends${why}, and the open session hears what it did with your next message there.` };
   if (x.live) return { live: true, text: `The ${agent} session is open in ${esc(x.live.client)}${x.live.pid ? ` (pid ${esc(x.live.pid)})` : ""}, so it isn't started a second time${why}. Copy the message and paste it into that session, then mark it resumed. Or close the session there, and it's resumed here.` };
-  if (x.behind) return { text: `${esc(x.behind.id)}'s resume of the same ${agent} session is still running (pid ${esc(x.behind.pid)}, since <span title="${esc(fullTime(x.behind.since))}">${ago(x.behind.since)}</span>). This one runs right after${why}, and tells it only what it hasn't heard.` };
+  if (x.behind) return { text: `${x.behind.start ? `The ${agent} session started for ${esc(x.behind.id)}` : `${esc(x.behind.id)}'s resume of the same ${agent} session`} is still running (pid ${esc(x.behind.pid)}, since <span title="${esc(fullTime(x.behind.since))}">${ago(x.behind.since)}</span>). This one runs right after${why}, and tells it only what it hasn't heard.` };
   return { text: esc(x.reason || "Something else runs the session.") };
 }
 

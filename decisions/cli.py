@@ -2218,8 +2218,8 @@ def _resume_when_free(client: Client, w: dict, command: str | None, log_dir: str
             if limit:
                 wait(limit["reason"], limited_until=limit["until"])
             elif held:
-                wait(f"{held['id']}'s resume of the same session is still running (pid {held['pid']}, since "
-                     f"{held['since']})", behind={k: held[k] for k in ("id", "pid", "since")})
+                wait(f"{_run_name(held)} is still running (pid {held['pid']}, since {held['since']})",
+                     behind={k: held[k] for k in ("id", "pid", "since", "start") if k in held})
             elif live == CODEX_LIVE:
                 if idle is False:
                     wait("waiting for the Codex thread to become idle or close", awaiting_idle=True)
@@ -2236,6 +2236,12 @@ def _resume_when_free(client: Client, w: dict, command: str | None, log_dir: str
         with runs.mutex:
             runs.queued.discard((w["path"], seq))
             runs.idle.discard(me)
+
+
+def _run_name(held: dict) -> str:
+    """The run that holds a session's lock (`turns.holding`), for saying what a wake-up waits behind."""
+    return (f"the session started for {held['id']}" if held.get("start") else
+            f"{held['id']}'s resume of the same session")
 
 
 def _resume_one(client: Client, w: dict, command: str | None, log_dir: str, runs: _Runs) -> dict | None:
@@ -2547,7 +2553,9 @@ def _standard_prompt(g: dict) -> str:
     what = {"breached": "counts as breached because its check couldn't run" if broken else "is breached", "notice": "still holds, but its check says something should happen before "
                                                   "it's breached"}[s["condition"]]
     lines = [f"Decisions started this session because standard {g['id']}, \"{g['title']}\" ({g['url']}), {what} "
-             f"(since {s['since']}). Nobody is watching this session live: the user answers through Decisions.", ""]
+             f"(since {s['since']}). Nobody is watching this session live: the user answers through Decisions. An answer reaches a "
+             f"`decide wait` at once; otherwise it resumes this session when this run is over, never while it's "
+             f"still working.", ""]
     if g["description"]:
         lines += ["What the standard is:", g["description"].strip(), ""]
     lines += [f"What holding means, as agreed with the user: {p['success'].strip()}",
@@ -2609,7 +2617,9 @@ def _standard_prompt(g: dict) -> str:
 
 def _start_one(client: Client, g: dict, log_dir: str):
     """Start a fresh agent session for a standard's change of condition, where its `start` target says. The server
-    is told first, so only one session is started for each change."""
+    is told first, so only one session is started for each change. The session holds its lock (`turns`) while it
+    runs, like a resume does: what the user answers it meanwhile wakes it once it's over, not in a second process
+    beside it (`live_session` doesn't see it, being the resumer's own)."""
     target, st = g["proof"]["start"], g["standard"]["start"]
     agent, cwd = target["agent"], target.get("cwd") or os.path.expanduser("~")
     session = str(uuid.uuid4()) if agents.takes_session_id(agent) else None
@@ -2637,14 +2647,21 @@ def _start_one(client: Client, g: dict, log_dir: str):
                                          "RESUME_ALLOW": "\n".join(target.get("allow", []))}
     print(f"[resumer] {g['id']}: {g['standard']['condition']}: starting a {agent} session"
           f"{' ' + session if session else ''} in {cwd} (log {log})", flush=True)
-    with open(log, "w") as fh:
-        proc = subprocess.Popen(command, shell=True, cwd=cwd, env=env, stdout=fh, stderr=subprocess.STDOUT,
-                                stdin=subprocess.DEVNULL)
-        awake = agents.keep_awake(proc.pid)
-        try:
-            code = proc.wait()
-        finally:
-            _stop(awake)
+    locked = bool(session) and turns.claim(session, g["id"], now_iso(), start=True)
+    try:
+        with open(log, "w") as fh:
+            proc = subprocess.Popen(command, shell=True, cwd=cwd, env=env, stdout=fh, stderr=subprocess.STDOUT,
+                                    stdin=subprocess.DEVNULL)
+            awake = agents.keep_awake(proc.pid)
+            if locked:
+                turns.started(session, proc.pid, log)
+            try:
+                code = proc.wait()
+            finally:
+                _stop(awake)
+    finally:
+        if locked:
+            turns.release(session)
     print(f"[resumer] {g['id']}: the session started for it exited {code}", flush=True)
     _start_ended(client, g["id"], st["trigger_seq"], attempt, {"exit_code": code})
 
