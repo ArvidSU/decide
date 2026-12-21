@@ -22,7 +22,7 @@ from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 
-from .agents import AGENTS, PERMISSIONS, manual_command
+from .agents import AGENTS, PERMISSIONS, leash, manual_command
 from .config import Config
 
 SCHEMA = """
@@ -997,6 +997,40 @@ def _start(value) -> dict | None:
         raise ApiError(400, f"start.again must be at least {MIN_START_AGAIN} seconds ({duration_words(MIN_START_AGAIN)}): "
                             "how long after a session ended another is started, while the condition lasts")
     return out | {"on": [c for c in ("notice", "breached") if c in on]} | ({"again": int(again)} if again else {})
+
+
+# Permission modes (Claude Code's) and sandbox modes (Codex's), each from the one that lets a session do least.
+MODE_ORDER = (("plan", "default", "acceptEdits", "auto", "bypassPermissions"),
+              ("read-only", "workspace-write", "danger-full-access"))
+
+
+def start_widened(agreed: dict | None, now: dict | None) -> list[str]:
+    """What a standard's `start` target `now` gives the sessions it starts beyond the one the user `agreed` to: any
+    of `sessions` (it started none), `agent`, `machine`, `cwd`, `add_dirs`, `permissions`, `allow`. Nobody watches
+    those sessions, so the user agrees to this as to the command. Less (a mode earlier in MODE_ORDER, fewer rules
+    or directories, no sessions) is not wider, and neither is when or how often they start (`on`, `again`). A mode
+    this doesn't know is wider than any other."""
+    if not now:
+        return []
+    if not agreed:
+        return ["sessions"]
+    wider = [k for k in ("agent", "machine", "cwd") if (agreed.get(k) or "") != (now.get(k) or "")]
+    wider += [k for k in ("add_dirs", "allow") if set(now.get(k) or []) - set(agreed.get(k) or [])]
+    mode = lambda t: t.get("permissions") or (AGENTS[t["agent"]].permissions if t["agent"] in AGENTS else "")
+    was, to = mode(agreed), mode(now)
+    if "agent" not in wider and was != to and not any(was in order and to in order and order.index(to) < order.index(was)
+                             for order in MODE_ORDER):
+        wider.append("permissions")
+    return wider
+
+
+def start_words(start: dict | None) -> str:
+    """What a standard's `start` target lets the sessions it starts do, a line for each part, for a diff."""
+    if not start:
+        return "no sessions"
+    return "\n".join([f"{start['agent']} sessions on {start['machine']}", f"in {start.get('cwd') or '~'}",
+                      *(f"also reaching {d}" for d in start.get("add_dirs", [])), *leash(start).split(", also allowed: ", 1)[:1], *(
+                          f"also allowed: {x}" for x in leash(start).split(", also allowed: ", 1)[1:])])
 
 
 def _resume(value) -> dict | None:
@@ -2418,9 +2452,14 @@ class Store:
         if not was:
             return None
         then = json.loads(was["data"])["proof"]
+        parts = proof_changes(then, proof)
+        # What its sessions may do isn't in the events' proofs as agreed to: the proof keeps it (`start_agreed`).
+        if agreed and "start_agreed" in proof and start_words(proof["start_agreed"]) != start_words(proof.get("start")):
+            parts.append({"what": "start", "change": "changed",
+                          "diff": _line_diff(start_words(proof["start_agreed"]), start_words(proof.get("start")))})
         return {"since": {"hash": then["hash"], "proposed_by": was["actor"], "proposed_at": was["ts"],
                           "agreed": agreed and {"by": agreed["actor"], "at": agreed["ts"]}},
-                "parts": proof_changes(then, proof)}
+                "parts": parts}
 
     def _proof_view(self, gid: str, row) -> dict | None:
         if not row["proof"]:
@@ -2438,7 +2477,11 @@ class Store:
         # The user failed its result because what was agreed on is wrong: the agent's to propose it anew.
         wrong = bool(not proof["agreed"] and run and run["status"] == "failed" and run["hash"] == proof["hash"]
                      and run["detail"].get("wrong_proof"))
+        # What the sessions a standard starts would get beyond what was agreed to: why it has to be agreed on again.
+        widened = [] if proof["agreed"] or "start_agreed" not in proof else \
+            start_widened(proof["start_agreed"], proof.get("start"))
         return proof | {"run": run, "busy": busy, "awaiting_verdict": verdict, "wrong_proof": wrong,
+                        "start_widened": widened,
                         "resume_command": manual_command(proof.get("resume")),
                         "resume_state": self._proof_resume_state(gid, proof, run),
                         "changes": self._proof_changes(gid, proof)}
@@ -2453,14 +2496,16 @@ class Store:
     def _write_proof(self, gid: str, proof: dict | None):
         stored = proof and {k: v for k, v in proof.items()
                             if k not in ("run", "busy", "awaiting_verdict", "wrong_proof", "resume_command", "resume_state",
-                                         "changes")}
+                                         "changes", "start_widened")}
         self.conn.execute("UPDATE goals SET proof=?, updated_at=? WHERE id=?",
                           (canonical(stored) if stored else None, now_iso(), gid))
 
     def set_proof(self, raw_id: str, body: dict, actor: str, scope: Scope = ALL) -> dict:
         """Propose how the goal is proved achieved, or change it. A change is logged with both hashes and
         has to be agreed on again. `resume` (as on a decision) is the session to wake with the result; it isn't
-        part of what's agreed on, and is kept when left out."""
+        part of what's agreed on, and is kept when left out. A standard's `start` is kept when left out too, and
+        isn't part of the hash, but what it lets the sessions it starts do is agreed to: giving them more than
+        that (`start_widened`) takes the agreement back, as a change to the check does. Less doesn't."""
         gid = norm_goal_id(raw_id)
         with self.tx():
             row = self._goal_row(gid, scope)
@@ -2471,18 +2516,29 @@ class Store:
             self._store_files(files)
             old = self._proof_view(gid, row)
             resume = _resume(body["resume"]) if "resume" in body else old and old.get("resume")
-            # A standard's `start` is, like `resume`, not part of what's agreed on, and is kept when left out.
             targets = {"resume": resume} | (
                 {"start": _start(body["start"]) if "start" in body else old and old.get("start")} if standard else {})
+            # What the user agreed that its sessions may do. Proofs agreed on before that was kept: what they had.
+            leashed = (old["start_agreed"] if "start_agreed" in old else old.get("start")) if old and standard else None
             if old and old["hash"] == proof["hash"]:
                 if any(v != old.get(k) for k, v in targets.items()):
-                    self._write_proof(gid, old | targets)
-                    self._event(None, "proof.retargeted", actor, {"hash": proof["hash"]} | targets, goal_id=gid)
+                    widened = start_widened(leashed, targets["start"]) if standard and old["agreed"] else []
+                    # The one who asks for more is the proposer of that, and can't agree to it.
+                    again = {"agreed": None, "start_agreed": leashed, "proposed_by": actor,
+                             "proposed_at": now_iso()} if widened else (
+                                 {"start_agreed": leashed} if standard and old["agreed"] else {})
+                    self._write_proof(gid, old | targets | again)
+                    self._event(None, "proof.retargeted", actor, {"hash": proof["hash"]} | targets | (
+                        {"was_agreed": True, "widened": widened} if widened else {}), goal_id=gid)
+                    if widened:
+                        self._set_condition(gid, row, "unchecked", actor, {
+                            "hash": proof["hash"], "reason": "its sessions were given more than was agreed to"})
                 return self._goal_dict(gid)
             if old and old["busy"]:
                 raise ApiError(409, f"{gid}'s proof is running; change it when it has finished")
             # Whether the goal is ready to be proved is the agent's claim about the work, not about the script.
-            proof |= targets
+            proof |= targets | ({"start_agreed": old["start_agreed"]} if old and "start_agreed" in old else
+                                {"start_agreed": leashed} if old and standard and old["agreed"] else {})
             self._write_proof(gid, proof | {"proposed_by": actor, "proposed_at": now_iso(), "agreed": None,
                                             "ready": old["ready"] if old else None})
             if old:
@@ -2786,15 +2842,19 @@ class Store:
 
     def agree_proof(self, raw_id: str, body: dict, actor: str, scope: Scope = ALL) -> dict:
         """Commit to the proof as it stands. `hash` is the one the caller looked at, so nobody agrees to a
-        version that changed underneath them."""
+        version that changed underneath them; `start`, when given, is the standard's `start` target they looked at,
+        which the hash doesn't cover. What that target lets its sessions do is agreed to with it (`start_agreed`)."""
         gid = norm_goal_id(raw_id)
         with self.tx():
             _, proof = self._proof_row(gid, scope)
             if body.get("hash") != proof["hash"]:
                 raise ApiError(409, f"{gid}'s proof changed (now {proof['hash'][:12]}); look at it again before agreeing")
+            if "start" in body and body["start"] != proof.get("start"):
+                raise ApiError(409, f"what the sessions {gid} starts may do changed; look at it again before agreeing")
             self._not_proposer(proof, actor, "agree to it")
             if not proof["agreed"]:
-                self._write_proof(gid, proof | {"agreed": {"by": actor, "at": now_iso()}})
+                self._write_proof(gid, proof | {"agreed": {"by": actor, "at": now_iso()}} | (
+                    {"start_agreed": proof["start"]} if "start" in proof else {}))
                 self._event(None, "proof.agreed", actor, {"hash": proof["hash"]}, goal_id=gid)
             return self._goal_dict(gid)
 

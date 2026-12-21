@@ -974,6 +974,9 @@ def cmd_goal_proof(args):
         return _print(g)
     print(f"{g['id']}  {_proof_line(g['proof'])}\n  {g['url']}")
     print(_goal_leash(g), end="")
+    if wider := g["proof"].get("start_widened"):
+        print(f"  that is more than the user agreed to ({', '.join(wider)}), so it has to be agreed on again: until "
+              f"then {g['id']} isn't checked and starts no sessions. Tell the user why its sessions need it.")
 
 
 def cmd_goal_ready(args):
@@ -2501,8 +2504,11 @@ def _standard_prompt(g: dict) -> str:
                       f"what's done. After {START_AGAIN_LIMIT} sessions in a row with no outcome toward the standard "
                       "achieved, no more are started, so achieve one for each part you finish.", ""]
     if p["start"]:
-        lines.append(f"This session runs with {agents.leash(p['start'])}. Nobody is there to allow it more; "
-                     f"`decide goal proof {g['id']} --start-permissions … --start-allow …` changes it for the next one.")
+        lines.append(f"This session runs with {agents.leash(p['start'])}. Nobody is there to allow it more. That is "
+                     "what the user agreed to: if the next sessions need more, "
+                     f"`decide goal proof {g['id']} --start-permissions … --start-allow …` asks for it, and the "
+                     "standard isn't checked, and starts no session, until the user has agreed to that. Say why in a "
+                     "comment on the goal. Giving them less takes no agreement.")
     if data.get("output_tail") or data.get("error"):
         lines += ["", f"What the check said ({data.get('error') or 'exit %s' % data.get('exit_code')}):",
                   (data.get("output_tail") or "").rstrip()[-2000:]]

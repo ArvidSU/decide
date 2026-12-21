@@ -2859,6 +2859,82 @@ class DecisionsTest(unittest.TestCase):
         self.call("POST", f"/api/goals/{gid}/proof/agree", {"hash": p["hash"]}, actor="me", expect=200)
         return gid, p["hash"]
 
+    def test_giving_a_standards_sessions_more_than_was_agreed_to_has_to_be_agreed_on_again(self):
+        gid, h = self.standard()
+        start = {"agent": "claude-code", "machine": "mb", "cwd": self.tmp, "permissions": "acceptEdits",
+                 "allow": ["WebFetch", "Bash(gh:*)"], "add_dirs": ["/a"]}
+        body = {"success": "The latest release is less than 14 days old", "command": "sh check.sh", "machine": "mb",
+                "every": 3600}
+        put = lambda s, **kw: self.call("PUT", f"/api/goals/{gid}/proof", body | {"start": s}, expect=200, **kw)
+        events = lambda: self.call("GET", f"/api/goals/{gid}/events")["events"]
+        agree = lambda p, **kw: self.call("POST", f"/api/goals/{gid}/proof/agree",
+                                          {"hash": p["hash"], "start": p["start"]}, **kw)
+        # More than what was agreed to (rules, a directory): the agreement is taken back, and it isn't checked.
+        self.call("POST", f"/api/goals/{gid}/standard/condition", {"hash": h, "condition": "breached", "checks": 1},
+                  expect=201)
+        g = put(start)
+        p = g["proof"]
+        self.assertEqual((p["hash"], p["agreed"], sorted(p["start_widened"])), (h, None, ["add_dirs", "allow"]))
+        self.assertEqual((g["standard"]["condition"], g["standard"]["start"]), ("unchecked", {"status": "none"}))
+        ev = [e for e in events() if e["type"] == "proof.retargeted"][-1]
+        self.assertEqual((ev["data"]["was_agreed"], sorted(ev["data"]["widened"])), (True, ["add_dirs", "allow"]))
+        part = [x for x in p["changes"]["parts"] if x["what"] == "start"][0]
+        self.assertIn("+also allowed: Bash(decide:*), WebFetch, Bash(gh:*)", part["diff"])
+        self.call("POST", f"/api/goals/{gid}/standard/condition", {"hash": h, "condition": "holding", "checks": 1},
+                  expect=409)
+        # Whoever asked for more can't agree to it; the user agrees to the target they looked at.
+        agree(p, actor="agent", expect=403)
+        self.call("POST", f"/api/goals/{gid}/proof/agree", {"hash": h, "start": start | {"allow": []}}, actor="me",
+                  expect=409)
+        p = agree(p, actor="me", expect=200)["proof"]
+        self.assertEqual((bool(p["agreed"]), p["start_widened"], p["start_agreed"]), (True, [], p["start"]))
+        # Less takes no agreement: a narrower mode, fewer rules and directories, another schedule, no sessions.
+        for less in (start | {"permissions": "default"}, start | {"allow": ["WebFetch"], "add_dirs": []},
+                     start | {"on": ["notice", "breached"], "again": 3600}, None):
+            p = put(less)["proof"]
+            self.assertTrue(p["agreed"], less)
+            self.assertEqual(p["start"] and p["start"].get("permissions"), less and less["permissions"])
+        # Back up to what was agreed to is no more than that. Beyond it, by any step, is.
+        self.assertTrue(put(start)["proof"]["agreed"])
+        for more, what in ((start | {"permissions": "bypassPermissions"}, ["permissions"]),
+                           (start | {"permissions": "someNewMode"}, ["permissions"]),
+                           (start | {"cwd": "/elsewhere"}, ["cwd"]), (start | {"machine": "other"}, ["machine"]),
+                           ({k: v for k, v in start.items() if k != "allow"} | {"agent": "codex",
+                                                                               "permissions": "read-only"}, ["agent"])):
+            put(None), put(start | {"permissions": "plan"})
+            p = put(more)["proof"]
+            self.assertEqual((p["agreed"], p["start_widened"]), (None, what), more)
+            # Taking it back needs agreeing too: it was the check that was agreed on, and it stopped.
+            p = put(start)["proof"]
+            self.assertEqual((p["agreed"], p["start_widened"]), (None, []))
+            agree(p, actor="me", expect=200)
+        # No sessions was agreed to: starting any is more.
+        gid2, _ = self.standard(start=None)
+        p = self.call("PUT", f"/api/goals/{gid2}/proof", body | {"start": start}, expect=200)["proof"]
+        self.assertEqual((p["agreed"], p["start_widened"]), (None, ["sessions"]))
+        # A change to the check keeps what was agreed that its sessions may do, to show it against.
+        p = self.call("PUT", f"/api/goals/{gid}/proof", body | {"command": "sh other.sh", "start": start | {
+            "permissions": "auto"}}, expect=200)["proof"]
+        self.assertEqual((p["agreed"], p["start_widened"]), (None, ["permissions"]))
+        self.assertIn("+permissions auto", [x for x in p["changes"]["parts"] if x["what"] == "start"][0]["diff"])
+
+    def test_a_check_agreed_on_before_its_sessions_were_keeps_them_as_agreed_to(self):
+        gid, h = self.standard(start={"agent": "claude-code", "machine": "mb", "cwd": self.tmp, "allow": ["WebFetch"]})
+        # As the proofs written before `start_agreed` are: agreed on, with a start, and nothing saying what was agreed.
+        with self.store.tx():
+            proof = json.loads(self.store.conn.execute("SELECT proof FROM goals WHERE id=?", (gid,)).fetchone()[0])
+            del proof["start_agreed"]
+            self.store.conn.execute("UPDATE goals SET proof=? WHERE id=?", (json.dumps(proof), gid))
+        body = {"success": "The latest release is less than 14 days old", "command": "sh check.sh", "machine": "mb",
+                "every": 3600}
+        start = {"agent": "claude-code", "machine": "mb", "cwd": self.tmp}
+        p = self.call("PUT", f"/api/goals/{gid}/proof", body | {"start": start}, expect=200)["proof"]
+        self.assertEqual((bool(p["agreed"]), p["start_agreed"]["allow"]), (True, ["WebFetch"]))
+        p = self.call("PUT", f"/api/goals/{gid}/proof", body | {"start": start | {"allow": ["WebFetch"]}}, expect=200)
+        self.assertTrue(p["proof"]["agreed"])
+        p = self.call("PUT", f"/api/goals/{gid}/proof", body | {"start": start | {"allow": ["Bash"]}}, expect=200)
+        self.assertEqual((p["proof"]["agreed"], p["proof"]["start_widened"]), (None, ["allow"]))
+
     def test_a_standard_is_kept_holding_and_logs_only_its_changes_of_condition(self):
         gid = self.call("POST", "/api/goals", {"title": "Keep it up", "kind": "standard"}, expect=201)["id"]
         g = self.call("GET", f"/api/goals/{gid}")
@@ -3030,6 +3106,14 @@ class DecisionsTest(unittest.TestCase):
         self.assertNotEqual(decide("goal", "proof", gid, "--start-again", "5m").returncode, 0)
         decide("goal", "proof", gid, "--start-again", "never")
         self.assertNotIn("again", self.call("GET", f"/api/goals/{gid}")["proof"]["start"])
+        # Once the user has agreed, less for its sessions is free, and more says that it has to be agreed on again.
+        q = self.call("GET", f"/api/goals/{gid}")["proof"]
+        self.call("POST", f"/api/goals/{gid}/proof/agree", {"hash": q["hash"], "start": q["start"]}, actor="me", expect=200)
+        self.assertNotIn("agreed on again", decide("goal", "proof", gid, "--start-permissions", "acceptEdits").stdout)
+        self.assertTrue(self.call("GET", f"/api/goals/{gid}")["proof"]["agreed"])
+        out = decide("goal", "proof", gid, "--start-allow", "WebFetch", "--start-allow", "Bash")
+        self.assertIn("more than the user agreed to (allow), so it has to be agreed on again", out.stdout, out.stderr)
+        self.assertIsNone(self.call("GET", f"/api/goals/{gid}")["proof"]["agreed"])
 
     def test_resumer_checks_a_standard_and_starts_a_fresh_session_when_it_breaks(self):
         from unittest import mock
