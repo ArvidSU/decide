@@ -30,7 +30,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from . import agents, turns
 from .config import STATE_DIR, load_config
 from .markdown import FIELDS
-from .store import (FILL_TRIGGERS, MAX_VISUAL, MAX_VISUALS, NOTICE_EXIT, PROOF_RESUME_TRIGGERS, SPACE_COLORS,
+from .store import (APPOINTED, FILL_TRIGGERS, MAX_VISUAL, MAX_VISUALS, NOTICE_EXIT, PROOF_RESUME_TRIGGERS, SPACE_COLORS,
                     START_AGAIN_LIMIT, TOLD_EVENTS,
                     VISUAL_TYPES, WAIT_SETTLING, clock_minutes, event_matches, iso, now_iso, parse_ts, script_hash,
                     start_opens)
@@ -754,7 +754,7 @@ def cmd_resume(args):
     for sid in dict.fromkeys(x.strip().upper() for x in args.id):
         x = c.call("POST", f"{_subject_path(sid)}/resume-events",
                    {"status": "requested", **({"note": args.note} if args.note else {})})
-        resume, state = (x["proof"] if sid.startswith("G-") else x)["resume"], _wake_state(x)
+        resume, state = x["steward" if sid.startswith("G-") else "resume"], _wake_state(x)
         machine = resume.get("machine")
         online = bool(machine) and c.call("GET", f"/api/resumer?machine={urllib.parse.quote(machine)}")["online"]
         print(f"{sid}: the {resume['agent']} session {resume['session_id']} is resumed again with {state['trigger']}, "
@@ -834,7 +834,12 @@ def cmd_goal_create(args):
         body["description"] = args.description
     if args.space or os.environ.get("DECISIONS_SPACE"):
         body["space"] = args.space or os.environ["DECISIONS_SPACE"]
+    # The session that creates a goal tends it, until another takes it on.
+    if target := _resume_target(args):
+        body["steward"] = target
     g = Client().call("POST", "/api/goals", body)
+    if g["steward"]:  # not on stdout, which is the id or JSON
+        print(_steward_line(g), file=sys.stderr)
     if args.quiet:
         print(g["id"])
     else:
@@ -861,22 +866,22 @@ def cmd_goal_get(args):
         print(f"  decision {x['decision']} [{x['status']}] {x['title']}{picked}")
     if g["proof"]:
         print("  " + _proof_line(g["proof"]))
-        if g["status"] == "active":
-            print(_goal_leash(g), end="")
-        if (g["proof"].get("resume_state") or {}).get("status") == "queued":
-            print("  message queued in the open Codex thread")
         for v in g["proof"]["visuals"]:
             print(f"    shows {v['path']}" + (f": {v['caption']}" if v["caption"] else ""))
+    if g["status"] == "active":
+        print(_goal_leash(g), end="")
+    if (g["steward_state"] or {}).get("status") == "queued":
+        print("  message queued in the open Codex thread")
     if g["description"]:
         print("\n" + g["description"])
 
 
 def _goal_leash(g: dict) -> str:
-    """The sessions a goal's proof wakes and, for a standard, starts, a line each with what they may do."""
+    """A goal's steward and, for a standard, the sessions it starts, a line each with what they may do."""
     p = g["proof"] or {}
     start = p.get("start")
     return "".join(line + "\n" for line in (
-        _leash_line(p.get("resume"), "when it's agreed on" if p.get("every") else "when it's agreed on, and with the result"),
+        _steward_line(g),
         _leash_line(start, f"when it's {' or '.join(start['on'])}", new=True) if start else
         "  starts no sessions: its changes only get logged" if p.get("every") else "",
         (f"  and another {_every_words(start['again'])} after one ended, while it stays {' or '.join(start['on'])}"
@@ -889,6 +894,16 @@ def _goal_leash(g: dict) -> str:
            "proof (--start-instructions FILE, agreed to by the user):",
            *(f"    {line}".rstrip() for line in start["instructions"].splitlines())]
           if start and start.get("instructions") else [])) if line)
+
+
+def _steward_line(g: dict) -> str:
+    """Who hears what happens to a goal, and what that session may do."""
+    s = g["steward"]
+    if not s:
+        return (f"  no steward: nobody hears when the user agrees to its proof or comments on it. `decide goal steward "
+                f"{g['id']}` makes this session its steward")
+    return _leash_line(s, "with the user's comments on it, when they agree to its proof, and with how that went").replace(
+        "  resumes", "  steward: resumes", 1)
 
 
 def _standard_line(g: dict) -> str:
@@ -1022,7 +1037,7 @@ def cmd_goal_proof(args):
                  f"`decide goal set {args.id} --kind standard`")
     # Inside an agent session: that session hears that the proof was agreed to, and how it went, through the resumer.
     if target := _resume_target(args):
-        body["resume"] = _keep_given(target, old.get("resume"))
+        body["steward"] = _keep_given(target, goal["steward"])
     g = c.call("PUT", f"/api/goals/{args.id}/proof", {k: v for k, v in body.items() if v is not None}, timeout=180)
     if args.json:
         return _print(g)
@@ -1041,11 +1056,31 @@ def cmd_goal_ready(args):
     # The session that claims the work done is the one to wake with the result.
     c = Client()
     if not args.no and (target := _resume_target(args)):
-        old = (c.call("GET", f"/api/goals/{args.id}")["proof"] or {}).get("resume")
-        body["resume"] = _keep_given(target, old)
+        body["steward"] = _keep_given(target, c.call("GET", f"/api/goals/{args.id}")["steward"])
     g = c.call("POST", f"/api/goals/{args.id}/proof/ready", body, timeout=180)
     print(f"{g['id']}  {_proof_line(g['proof'])}\n  {g['url']}")
     print(_goal_leash(g), end="")
+
+
+def cmd_goal_steward(args):
+    """This session takes a goal on: from now on it's the one resumed with what happens to it."""
+    c = Client()
+    if args.none:
+        g = c.call("DELETE", f"/api/goals/{args.id}/steward")
+        return print(f"{g['id']}  {g['title']}\n{_steward_line(g)}")
+    target = _resume_target(args)
+    if not target:
+        sys.exit("error: a goal's steward is an agent session, and this isn't one: run it in the session that should tend "
+                 "the goal, or name it with --agent and --session. The user can have a new one started on the goal's page")
+    g = c.call("POST", f"/api/goals/{args.id}/steward",
+               {"steward": _keep_given(target, c.call("GET", f"/api/goals/{args.id}")["steward"])})
+    print(f"{g['id']}  [{g['status']}]  {g['title']}\n  {g['url']}")
+    if g["proof"]:
+        print("  " + _proof_line(g["proof"]))
+    print(_steward_line(g))
+    if said := (g["steward_state"] or {}).get("comments"):
+        print(f"  nobody heard these comments of the user's yet, so you're resumed with them once this turn is over:\n"
+              f"{_comment_lines(g['steward_state'])}")
 
 
 def cmd_goal_comment(args):
@@ -1072,7 +1107,7 @@ def cmd_goal_wait(args):
     after = args.after if args.after is not None else c.call("GET", "/api/config")["cursor"]
     g = c.call("GET", f"/api/goals/{args.id}")
     gave_up = _gave_up(c, g["id"], f"decide goal wait {g['id']} --on {args.on} --after {after}",
-                       bool((g["proof"] or {}).get("resume")))
+                       bool(g["steward"]))
     deadline = time.monotonic() + args.timeout if args.timeout else None
     while True:
         chunk = 60.0 if deadline is None else max(0.0, min(60.0, deadline - time.monotonic()))
@@ -1829,9 +1864,11 @@ def _decision_news(d: dict) -> str:
 
 
 def _goal_resume_prompt(g: dict) -> str:
-    """What the session that owns a goal is told when its proof was agreed to or has run, or the user sent it
-    comments on the goal: what happened, and what to do now."""
-    p, state = g["proof"], g["proof"]["resume_state"]
+    """What a goal's steward is told when its proof was agreed to or has run, or the user sent it comments on the
+    goal: what happened, and what to do now. A new one is told where the goal stands."""
+    p, state = g["proof"], g["steward_state"]
+    if _is_new(g) or APPOINTED in (state["trigger"], (state.get("also") or {}).get("trigger")):
+        return _steward_prompt(g)
     if state["trigger"] != "goal.told":
         news = _proof_news(g, state)
         if state.get("comments"):
@@ -1842,15 +1879,92 @@ def _goal_resume_prompt(g: dict) -> str:
     if state.get("also"):
         return head + ("Do what it asks. There's also this, which you haven't heard yet:\n\n"
                        + _proof_news(g, state["also"]))
+    answer = f'If it needs an answer in words, reply with `decide goal comment {g["id"]} "…"`. '
+    if not p:
+        return head + (f'Do what the comment asks. {answer}The goal is {g["status"]} and has no '
+                       f'{"check" if g["standard"] else "proof"} yet: '
+                       f'{_next_step(g)} Then end your turn: you\'ll be resumed with what the user says or agrees to. Don\'t '
+                       f'run `decide goal wait`. Details: `decide goal get {g["id"]} --json`.')
     command = f' `{p["command"]}`' if p["command"] else ""
+    if g["standard"]:
+        return head + (f'Do what the comment asks. If it changes the check{command}, what holding means or what it starts, '
+                       f'record that with `decide goal proof {g["id"]} …` and say why: the user has to agree to it again. '
+                       f'{answer}It is a standard, {g["standard"]["condition"]} now, and its check '
+                       f'{"is agreed on" if p["agreed"] else "waits for the user to agree to it"}. Then end your turn. '
+                       f'Don\'t run `decide goal wait`. Details: `decide goal get {g["id"]} --json`.')
     return head + (f'Do what the comment asks. If it changes the proof (its command, a script, what success looks '
                    f'like), record that with `decide goal proof {g["id"]} …` and say why: the user has to agree to it '
-                   f'again. If it needs an answer in words, reply with `decide goal comment {g["id"]} "…"`. The goal '
+                   f'again. {answer}The goal '
                    f'is {g["status"]}, and its proof{command} {_proof_state_words(p)}. '
                    f'Then carry on as before: '
                    f'when you believe the goal is achieved, run the command yourself, and when it passes run `decide '
                    f'goal ready {g["id"]} --note "what you did"` and end your turn. Don\'t run `decide goal wait`. '
                    f'Details: `decide goal get {g["id"]} --json`.')
+
+
+def _is_new(g: dict) -> bool:
+    """Whether the goal's steward is a session the user appointed that hasn't run here: it's started, not resumed."""
+    s = g["steward"]
+    return bool(s.get("appointed")) and not agents.has_transcript(s["agent"], s["session_id"])
+
+
+def _next_step(g: dict) -> str:
+    """What the steward of a goal does next, from where its proof stands."""
+    gid, p = g["id"], g["proof"]
+    if g["status"] != "active":
+        return f"the goal is {g['status']}, so there's no work left toward it."
+    if g["standard"]:
+        if not p:
+            return (f"if you know what holding means and how to check it, propose that with `decide goal proof {gid} --command … "
+                    f"--success … --every 1d`, and the user agrees to it.")
+        return ("its check is agreed on and runs by itself." if p["agreed"] else
+                "its check waits for the user to agree to it: see that it's right, and change it if it isn't.") + (
+            " Restoring it when it's breached is for the sessions it starts." if p["start"] else "")
+    if not p:
+        return (f"work out what achieved means and how to show it, and propose that with `decide goal proof {gid} --command … "
+                f"--success …`. Break the goal down first if it's more than one piece of work. Don't start the work before the "
+                f"user agreed.")
+    if p["awaiting_verdict"] or p["busy"] or (p["agreed"] and p["ready"]):
+        return "it's flagged ready, and the proof is the user's to ask for or judge: there's nothing to do until they do."
+    if not p["agreed"]:
+        return ("its proof waits for the user to agree to it. See that it's right, and change it with `decide goal proof "
+                f"{gid}` if it isn't. Don't start the work before they agreed.")
+    return (f"its proof is agreed on, so do the work. When you believe the goal is achieved, run the command yourself, and "
+            f"when it passes run `decide goal ready {gid} --note \"what you did\"`.")
+
+
+def _steward_prompt(g: dict) -> str:
+    """What a new session is told that the user appointed as a goal's steward: it knows nothing else."""
+    gid, s, state, p = g["id"], g["steward"], g["steward_state"], g["proof"]
+    lines = [f"[decisions] {gid} \"{g['title']}\" ({g['url']}): the user appointed this session its steward. You're the one "
+             "session that tends this goal: you're resumed with the user's comments on it, when they agree to its proof, and "
+             "with how the proof went. Nobody is watching this session live: the user answers through Decisions.",
+             "", f"This session works in {s.get('cwd') or '~'} on {s['machine']}, with {agents.leash(s)}. Nobody is there to "
+                 "allow it more."]
+    if g["description"].strip():
+        lines += ["", "What the goal is:", g["description"].strip()]
+    if g["serves"]:
+        lines += ["", "It serves:", *(f"- {x['goal']} [{x['status']}] {x['title']}" for x in g["serves"])]
+    if g["subgoals"]:
+        lines += ["", "Toward it, the latest last:", *(f"- {x['goal']} [{x['status']}] {x['title']}" for x in g["subgoals"][-10:])]
+    if g["decisions"]:
+        lines += ["", "Decisions toward it, the latest last (`decide get D-n` has the reasons):",
+                  *(f"- {x['decision']} [{x['status']}] {x['title']}" + (f": {', '.join(x['outcome'])}" if x["outcome"] else "")
+                    for x in g["decisions"][-10:])]
+    if p:
+        lines += ["", f"What {'holding' if g['standard'] else 'achieved'} means, as proposed: {p['success'].strip()}",
+                  f"  {_proof_line(p)}"]
+    if state.get("comments"):
+        lines += ["", "What the user said about it that nobody has heard yet:", _comment_lines(state)]
+    steps = [] if agents.takes_session_id(s["agent"]) else [
+        f"Run `decide goal steward {gid}`: it records this session as the one to resume."]
+    steps += [f"Find out where it stands: `decide goal get {gid}`, `decide map --focus {gid}`, and what's in this directory."]
+    if state.get("comments"):
+        steps.append(f"Do what the user's comments ask, and answer them with `decide goal comment {gid} \"…\"`.")
+    steps += [f"What's next: {_next_step(g)}",
+              "End your turn when it's the user's turn: you'll be resumed. Don't run `decide goal wait`. The decisions skill "
+              "(`decide skill show`) has the details."]
+    return "\n".join([*lines, "", "What to do:", *(f"{i}. {x}" for i, x in enumerate(steps, 1))])
 
 
 def _proof_state_words(p: dict) -> str:
@@ -1874,7 +1988,7 @@ def _proof_news(g: dict, state: dict) -> str:
     x = run["detail"]
     how = ", ".join(s for s in (f'exit {x["exit_code"]}' if x.get("exit_code") is not None else None,
                                 f'{x["duration_s"]}s' if x.get("duration_s") is not None else None) if s)
-    where = f' on {p["machine"]}' if p["machine"] != p["resume"]["machine"] else ""
+    where = f' on {p["machine"]}' if p["machine"] != g["steward"]["machine"] else ""
     log = f' Full log: {x["log"]}{where}.' if x.get("log") else ""
     tail = f'\n\nOutput (tail):\n{x["output_tail"].rstrip()}' if x.get("output_tail") else ""
     if x.get("judged"):
@@ -1899,7 +2013,7 @@ def _proof_news(g: dict, state: dict) -> str:
 
 
 def _judged_prompt(g: dict, run: dict, state: dict) -> str:
-    """What the session that owns a goal is told when the user gave their verdict on a judged proof's result."""
+    """What a goal's steward is told when the user gave their verdict on a judged proof's result."""
     x, gid = run["detail"], g["id"]
     said = f' They said: "{x["reason"]}".' if x.get("reason") else ""
     if run["status"] == "passed":
@@ -1991,16 +2105,16 @@ def _decision_wakeup(d: dict) -> dict:
 
 
 def _goal_wakeup(g: dict) -> dict:
-    """What `_resume_one` needs to wake the session behind a goal, after its proof was agreed to or has run."""
-    p, state = g["proof"], g["proof"]["resume_state"]
+    """What `_resume_one` needs to wake a goal's steward. `new`: it's started, not resumed."""
+    p, state = g["proof"] or {}, g["steward_state"]
     payload = {"event": {"type": state["trigger"], "seq": state["trigger_seq"]}, "delivery": {"id": ""},
                "decision": None, "goal": g}
     env = _payload_env(payload, "") | {"GOAL_ID": g["id"], "GOAL_TITLE": g["title"], "GOAL_URL": g["url"],
-                                       "PROOF_HASH": p["hash"],
+                                       "PROOF_HASH": p.get("hash", ""),
                                        "PROOF_RESULT": state["trigger"].removeprefix("proof.") if
                                        state["trigger"].startswith("proof.") else ""}
-    return {"id": g["id"], "path": f"/api/goals/{g['id']}", "resume": p["resume"], "state": state,
-            "prompt": _goal_resume_prompt(g), "env": env}
+    return {"id": g["id"], "path": f"/api/goals/{g['id']}", "resume": g["steward"], "state": state,
+            "prompt": _goal_resume_prompt(g), "env": env, "new": _is_new(g)}
 
 
 def _wait_wakeup(w: dict) -> dict:
@@ -2024,7 +2138,7 @@ def _wakeup(x: dict) -> dict:
 
 def _wake_state(x: dict) -> dict:
     """Where waking the session behind a decision, goal or wait stands."""
-    return ((x.get("proof") or {}).get("resume_state") if x["id"].startswith("G-") else x.get("resume_state")) or {}
+    return x.get("steward_state" if x["id"].startswith("G-") else "resume_state") or {}
 
 
 # Seconds between looks at whether a session that is open elsewhere has been closed (tests shorten it).
@@ -2202,7 +2316,9 @@ def _resume_when_free(client: Client, w: dict, command: str | None, log_dir: str
                             if not runs.start_run():
                                 turns.release(sid)
                                 return
-                            done = _resume_one(client, wake, command, log_dir, runs)
+                            # Looked at again each time: one cut short by a usage limit has run, and is resumed.
+                            done = _resume_one(client, wake, w.get("start_command") if wake.get("new") else command,
+                                               log_dir, runs)
                             if not (done and done.get("waiting")):
                                 return
                             said = done["waiting"]
@@ -2283,7 +2399,7 @@ def _run_resume(client: Client, w: dict, command: str | None, log_dir: str, runs
         awake = agents.keep_awake(proc.pid)
         turns.started(w["resume"]["session_id"], proc.pid, log)
         report("started", pid=proc.pid, log=log)
-        print(f"[resumer] {w['id']}: resuming {agent} session {w['resume']['session_id']} (pid {proc.pid}, log {log})",
+        print(f"[resumer] {w['id']}: {'starting' if w.get('new') else 'resuming'} {agent} session {w['resume']['session_id']} (pid {proc.pid}, log {log})",
               flush=True)
         runs.running[w["resume"]["session_id"]] = {"id": w["id"], "pid": proc.pid, "since": now_iso(), "agent": agent}
         try:
@@ -2848,8 +2964,8 @@ def cmd_resumer_run(args):
     """Long-running: resume the requesting agent session whenever a decision with a resume target
     is resolved, or expires undecided (unless --no-expired), and while it's open, when the user asks it to fill
     values in (unless --no-fill). Also runs a goal's proof when the user asks for it (unless --no-proofs), and
-    resumes the session that owns a goal when the user agrees to its proof, and when it has passed or failed, and a
-    session that waited for several decisions and goals (`decide after`) once they're all settled. Pulls the event feed with a
+    resumes a goal's steward when the user agrees to its proof, when it has passed or failed and when they comment (or
+    starts it, when they appointed a new one), and a session that waited for several decisions and goals (`decide after`) once they're all settled. Pulls the event feed with a
     persisted cursor, so nothing is missed while it (or the machine) is down; heartbeats so the GUI can warn
     you when it isn't running. Keeps itself, `decide` and the skill on the server's code (unless --no-update).
     On a machine that's opted in (Settings → Machines, or --feedback), once everything a session waited on has
@@ -2888,14 +3004,16 @@ def cmd_resumer_run(args):
                                           for a in dict.fromkeys([*agents.AGENTS, *overrides]))
     types = ",".join(["decision.resolved", *([] if args.no_expired else ["decision.expired"]),
                       *([] if args.no_fill else FILL_TRIGGERS), *([] if args.no_proofs else ["proof.requested"]),
-                      *PROOF_RESUME_TRIGGERS, *TOLD_EVENTS, "wait.done", "dependency.edited"])
+                      *PROOF_RESUME_TRIGGERS, *TOLD_EVENTS, APPOINTED, "wait.done", "dependency.edited"])
 
     def wake_up(wake: dict):
         dirs = _resume_dirs(wake["resume"])
         command = args.command or agents.resume_command(wake["resume"]["agent"], overrides, dirs,
                                                           wake["resume"].get("permissions"), wake["resume"].get("allow"))
+        start_command = wake.get("new") and (args.command or agents.start_command(
+            wake["resume"]["agent"], overrides, dirs, wake["resume"].get("permissions"), wake["resume"].get("allow")))
         native = wake["resume"]["agent"] == "codex" and not args.command and "codex" not in overrides
-        start(_resume_when_free, client, wake | {"dirs": dirs, "codex_queue": native}, command, log_dir, runs)
+        start(_resume_when_free, client, wake | {"dirs": dirs, "codex_queue": native, "start_command": start_command}, command, log_dir, runs)
 
     print(f"[resumer] {me}: watching {client.url} from event {cursor} for {types}; commands: {described}", flush=True)
     last_beat, restart = 0.0, False
@@ -2967,14 +3085,15 @@ def cmd_resumer_run(args):
                 if p.get("machine") == me and p["busy"] and p["run"]["status"] == "requested" \
                         and p["run"]["seq"] == ev["seq"]:
                     start(_prove_one, client, g, ev["seq"], log_dir)
-            elif ev["type"] in PROOF_RESUME_TRIGGERS or ev["type"] == "goal.told":
+            elif ev["type"] in (*PROOF_RESUME_TRIGGERS, "goal.told", APPOINTED):
                 # The proof ran wherever its scripts live; the session is woken where it lives, by that
                 # machine's resumer. The state is `capped` after too many failures in a row: leave it be. It's
                 # `armed` again, with nothing to tell, when the proof has changed or moved on since the event.
                 g = client.call("GET", f"/api/goals/{ev['goal_id']}")
-                if ((g["proof"] or {}).get("resume_state") or {}).get("trigger"):
+                if (g["steward_state"] or {}).get("trigger"):
                     wake = _goal_wakeup(g)
-                    skip = _skip_live(client, wake["path"], ev)
+                    # A new steward has nobody live to leave it to: whoever waits on the goal isn't it.
+                    skip = None if wake["new"] else _skip_live(client, wake["path"], ev)
             elif ev["type"] == "wait.done":
                 # Everything a session waited for is settled. A `decide wait` on the one that settled last is
                 # that session hearing it live.
@@ -3659,7 +3778,17 @@ def _main(argv):
                    help="outcome (default): achieved once, then closed. standard: a condition to keep holding, "
                         "checked on a schedule until it's retired")
     r.add_argument("--quiet", "-q", action="store_true", help="print only the goal id")
+    r.add_argument("--cwd", help="the project directory this session is resumed in as its steward (default: this one)")
+    _resume_flags(r, "with what happens to the goal, as its steward")
     r.set_defaults(fn=cmd_goal_create)
+    r = gsub.add_parser("steward", help="make this session the goal's steward: the one resumed with the user's comments on "
+                                        "it, when they agree to its proof, and with how that went. Creating a goal, "
+                                        "proposing its proof and flagging it ready do so too")
+    r.add_argument("id")
+    r.add_argument("--none", action="store_true", help="step down: the goal has no steward")
+    r.add_argument("--cwd", help="the project directory this session is resumed in (default: this one)")
+    _resume_flags(r, "with what happens to the goal")
+    r.set_defaults(fn=cmd_goal_steward)
     r = gsub.add_parser("get", help="show a goal with what it serves, its subgoals and decisions")
     r.add_argument("id")
     r.add_argument("--json", action="store_true")

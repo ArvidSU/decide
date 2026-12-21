@@ -410,6 +410,22 @@ class Handler(BaseHTTPRequestHandler):
         return {"events": self.store.events(int(self.qs.get("after", [0])[0]), goal_id=gid,
                                             limit=int(self.qs.get("limit", [1000])[0]), scope=self.scope)}
 
+    @route("POST", "/api/goals/([^/]+)/steward")
+    def set_steward(self, gid):
+        return self.store.set_steward(gid, self._body(), self.actor, self.scope)
+
+    @route("POST", "/api/goals/([^/]+)/steward/appoint")
+    def appoint_steward(self, gid):
+        return 201, self.store.appoint_steward(gid, self._body(), self.actor, self.scope, self.session)
+
+    @route("GET", "/api/goals/([^/]+)/steward/places")
+    def steward_places(self, gid):
+        return {"places": self.store.steward_places(gid, self.scope)}
+
+    @route("DELETE", "/api/goals/([^/]+)/steward")
+    def remove_steward(self, gid):
+        return self.store.remove_steward(gid, self.actor, self.scope)
+
     @route("PATCH", "/api/goals/([^/]+)/proof")  # PUT is served as PATCH
     def set_proof(self, gid):
         return self.store.set_proof(gid, self._body(), self.actor, self.scope)

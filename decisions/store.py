@@ -18,11 +18,12 @@ import sqlite3
 import threading
 import time
 import urllib.parse
+import uuid
 from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 
-from .agents import AGENTS, PERMISSIONS, leash, manual_command
+from .agents import AGENTS, PERMISSIONS, leash, manual_command, takes_session_id
 from .config import Config
 
 SCHEMA = """
@@ -137,7 +138,10 @@ CREATE TABLE IF NOT EXISTS goals (
   -- A standard's: unchecked, holding, notice or breached. NULL for an outcome.
   condition TEXT,
   -- When a standard was last checked, as its resumer reported it: how the server knows a check is overdue.
-  checked_at TEXT
+  checked_at TEXT,
+  -- The agent session that tends the goal, as a decision's `resume`: it's woken when the user agrees to the proof,
+  -- with how the proof went, and with their comments. `appointed`: the user asked for a new session to be it.
+  steward TEXT
 );
 CREATE INDEX IF NOT EXISTS goals_by_space ON goals(space, status);
 
@@ -299,7 +303,7 @@ CREATE INDEX IF NOT EXISTS waits_by_status ON waits(status);
 
 # The version of SCHEMA. Each database records the version it's at in `PRAGMA user_version`.
 # Changing SCHEMA means adding one to this and a migration below.
-SCHEMA_VERSION = 11
+SCHEMA_VERSION = 12
 
 # The accents a space can have. The GUI has the shades of each (app.css, `[data-accent]`).
 SPACE_COLORS = ("indigo", "teal", "orange", "pink", "green", "purple", "blue", "slate")
@@ -425,6 +429,20 @@ def _checked_at(conn):
 
 MIGRATIONS[11] = _checked_at
 
+
+def _stewards(conn):
+    """12: a goal has a steward, the session woken with what happens to it, with or without a proof. It was part of
+    the proof (`resume`) before; the goals there are without one there have no steward."""
+    conn.execute("ALTER TABLE goals ADD COLUMN steward TEXT")
+    for gid, raw in conn.execute("SELECT id, proof FROM goals WHERE proof IS NOT NULL").fetchall():
+        proof = json.loads(raw)
+        steward = proof.pop("resume", None)
+        conn.execute("UPDATE goals SET proof=?, steward=? WHERE id=?",
+                     (canonical(proof), canonical(steward) if steward else None, gid))
+
+
+MIGRATIONS[12] = _stewards
+
 DEFAULT_WEBHOOK_EVENTS = [
     "decision.resolved",
     "decision.reopened",
@@ -498,9 +516,11 @@ START_AGAIN_LIMIT = 3
 # These events report on a run, and put it in that state.
 # `ran`: a judged proof's command passed, and its result waits for the user's verdict (`proof.passed` / `proof.failed`).
 PROOF_RUN_EVENTS = ("started", "ran", "passed", "failed")
-# The user agreeing to a proof, and then its result, wake the session that owns the goal (`proof.resume`), the
-# way a resolution wakes a decision's.
+# The user agreeing to a proof, and then its result, wake the goal's steward, the way a resolution wakes the
+# session that asked a decision.
 PROOF_RESUME_TRIGGERS = ("proof.agreed", "proof.passed", "proof.failed")
+# The user appointed a steward: the resumer on its machine starts a new session, told where the goal stands.
+APPOINTED = "steward.appointed"
 # Loop guard: after this many `proof.failed` in a row the agent isn't resumed again, until the proof passes or
 # is proposed anew (`proof.proposed` / `proof.changed`), which reset the count.
 PROOF_RESUME_FAILURES = 3
@@ -1087,6 +1107,32 @@ def start_words(start: dict | None) -> str:
                         if not start.get("instructions") else
                         ["told what to do by the standard's own instructions:",
                          *(f"  {line}" for line in start["instructions"].splitlines())])])
+
+
+def _appointment(body: dict) -> dict:
+    """The new session the user wants as a goal's steward: `{agent, machine, cwd, permissions?, allow?, add_dirs?}`.
+    Its id is made here, for an agent that takes one; another records the session it got itself."""
+    if not all(isinstance(body.get(k), str) and body[k].strip() for k in ("agent", "machine", "cwd")):
+        raise ApiError(400, "a steward needs an 'agent', a 'machine' and a 'cwd' (the directory it works in)")
+    if not body["cwd"].strip().startswith("/"):
+        raise ApiError(400, "cwd must be a full path on that machine, like /Users/me/project")
+    target = {k: v.strip() if isinstance(v, str) else v for k, v in body.items()
+              if k in ("agent", "machine", "cwd", "permissions", "allow", "add_dirs") and v}
+    if target["agent"] in AGENTS and not AGENTS[target["agent"]].start_command:
+        raise ApiError(400, f"no command starts a new {target['agent']} session")
+    return _resume(target | {"session_id": str(uuid.uuid4())}) | {"appointed": True}
+
+
+def _as_appointed(gid: str, old: dict, steward: dict) -> dict:
+    """What's recorded when the session the user appointed records itself: where it works and what it may do stay as
+    the user set them, since nobody watches it. It can give itself less; more is a new appointment."""
+    given = [k for k in ("add_dirs", "allow") if k in steward] + (
+        ["permissions", "permissions_set"] if steward.get("permissions_set") else [])
+    if wider := [k for k in start_widened(old, steward) if k in given]:
+        raise ApiError(403, f"the user appointed this session {gid}'s steward with {leash(old)}, and nobody watches it, so "
+                            f"it can't give itself more ({', '.join(wider)}). Leave that out. If the work needs it, say so "
+                            f"with `decide goal comment {gid}`: the user can appoint a steward that may do more")
+    return old | {"session_id": steward["session_id"]} | {k: steward[k] for k in given}
 
 
 def _resume(value) -> dict | None:
@@ -2188,7 +2234,7 @@ class Store:
         return {"seq": seq, "type": etype, "text": text, "actor": actor}
 
     def comment_goal(self, raw_id: str, body: dict, actor: str, scope: Scope = ALL) -> dict:
-        """A comment on the goal as a whole, like `comment`: sent to the session that owns its proof, and to
+        """A comment on the goal as a whole, like `comment`: sent to its steward, and to
         whoever waits on the goal (`goal.told`), or kept quiet (`goal.commented`)."""
         gid = norm_goal_id(raw_id)
         text, quiet = _req_str(body, "text"), _opt_type(body, "quiet", bool, False)
@@ -2284,6 +2330,9 @@ class Store:
             "created_at": row["created_at"],
             "updated_at": row["updated_at"],
             "closed_at": row["closed_at"],
+            "steward": (steward := json.loads(row["steward"]) if row["steward"] else None),
+            "steward_command": manual_command(steward),
+            "steward_state": self._steward_state(gid, row, proof),
             "proof": proof,
             "standard": self._standard_view(gid, row, proof),
             "serves": [self._goal_ref(up) for up in self._serves_ids(gid)],
@@ -2301,17 +2350,19 @@ class Store:
         status = _opt_type(body, "status", str, "active")
         if status not in KIND_STATUSES[kind]:
             raise ApiError(400, f"a {kind}'s status is one of {', '.join(KIND_STATUSES[kind])}")
+        steward = _resume(body.get("steward"))
         with self.tx():
             num = self.conn.execute("SELECT COALESCE(MAX(num), 0) + 1 FROM goals").fetchone()[0]
             gid, ts = f"G-{num}", now_iso()
             serves = self._check_serves(gid, space, _goal_ids(body.get("serves", []), "serves"))
             self.conn.execute(
                 """INSERT INTO goals (id, num, space, title, description, status, status_note, issues, tags,
-                   created_at, updated_at, closed_at, kind, condition) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                   created_at, updated_at, closed_at, kind, condition, steward) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                 (gid, num, space, title, _opt_type(body, "description", str, ""), status,
                  _opt_type(body, "note", str, ""), canonical(_issues(body.get("issues") or [])),
                  canonical(_opt_type(body, "tags", list, [])), ts, ts,
-                 None if status == "active" else ts, kind, "unchecked" if kind == "standard" else None))
+                 None if status == "active" else ts, kind, "unchecked" if kind == "standard" else None,
+                 canonical(steward) if steward else None))
             self._write_serves(gid, serves)
             out = self._goal_dict(gid)
             self._event(None, "goal.created", actor, {"goal": out}, goal_id=gid)
@@ -2346,6 +2397,7 @@ class Store:
                     "FROM decision_goals x JOIN decisions d ON d.id = x.decision_id WHERE x.goal_id=?",
                     (row["id"],)).fetchone()
                 p = self._proof_view(row["id"], row)
+                steward = json.loads(row["steward"]) if row["steward"] else None
                 out.append({k: row[k] for k in ("id", "space", "kind", "condition", "title", "status", "status_note",
                                                 "created_at", "updated_at", "closed_at")} | {
                     "url": f"{self.cfg.public_url}/g/{row['id']}", "tags": json.loads(row["tags"]),
@@ -2361,8 +2413,11 @@ class Store:
                                           else p["ready"]["at"]) if p["awaiting_verdict"] else None,
                         # A run of an earlier version says nothing about this one.
                         "proved": bool(p["run"] and p["run"]["status"] == "passed" and p["run"]["hash"] == p["hash"]),
-                        "run": p["run"] and p["run"]["status"],
-                        "resume": p["resume_state"] and p["resume_state"]["status"]},
+                        "run": p["run"] and p["run"]["status"]},
+                    # Who hears what happens to it, and where waking them stands. None: nobody.
+                    "steward": steward and {"agent": steward["agent"], "machine": steward["machine"],
+                                            "session_id": steward["session_id"],
+                                            "status": self._steward_state(row["id"], row, p)["status"]},
                     "standard": self._standard_view(row["id"], row, p),
                     "decisions": {"total": n["total"], "open": n["open"], "resolved": n["resolved"]}})
         return out
@@ -2450,19 +2505,119 @@ class Store:
             "FROM events WHERE goal_id=? AND type IN ('proof.passed', 'proof.proposed', 'proof.changed')), 0)",
             (gid, gid)).fetchone()[0]
 
-    def _proof_resume_state(self, gid: str, proof: dict, run: dict | None) -> dict | None:
-        """Where the owning session's resumption stands for the latest thing it should hear about the current
-        proof: that the user agreed to it, or how its latest run went; or a comment sent to it after that (see
+    # ------------------------------------------------------------------ the steward: who hears what happens to a goal
+
+    def _steward_state(self, gid: str, row, proof: dict | None) -> dict | None:
+        """Where waking the goal's steward stands for the latest thing to tell it: that the user agreed to the proof,
+        or how its latest run went; that they appointed it; or a comment sent to it after that (see
         `_with_comments`). Mirrors `_resume_state`: `pending` until a `resume.*` event reports on the trigger;
         `capped` when the proof has failed too many times in a row for the agent to be woken again."""
-        if not proof.get("resume"):
+        if not row["steward"]:
             return None
-        # Comments count from when the session came to own the goal: before that there was nobody to tell.
-        owned = self.conn.execute("SELECT COALESCE(MAX(seq), 0) FROM events WHERE goal_id=? AND type IN "
-                                  "('proof.proposed', 'proof.retargeted')", (gid,)).fetchone()[0]
-        return self._with_comments("goal_id", gid, self._proof_news_state(gid, proof, run), owned)
+        steward = json.loads(row["steward"])
+        state = self._proof_news_state(gid, proof, steward) if proof else {"status": "armed"}
+        since = self._latest(gid, ("steward.set", APPOINTED))
+        if since and since["seq"] > (state.get("trigger_seq") or 0):
+            # It came after that news, and knows it: a session that takes a goal on reads where it stands, and one
+            # the user appoints is told when it starts.
+            state = (self._wake_state("goal_id", gid, APPOINTED, since["seq"], since["ts"])
+                     if since["type"] == APPOINTED and steward.get("appointed") else {"status": "armed"})
+        # A comment nobody heard yet is for whoever is the steward now. Until there were stewards, one from before a
+        # session came to own the goal's proof (events that name it as `resume`) was for nobody.
+        owned = self.conn.execute(
+            "SELECT COALESCE(MAX(seq), 0) FROM events WHERE goal_id=? AND type IN ('proof.proposed', 'proof.retargeted') "
+            "AND COALESCE(json_extract(data, '$.resume'), json_extract(data, '$.proof.resume')) IS NOT NULL",
+            (gid,)).fetchone()[0]
+        return self._with_comments("goal_id", gid, state, owned)
 
-    def _proof_news_state(self, gid: str, proof: dict, run: dict | None) -> dict:
+    def _write_steward(self, gid: str, row, steward: dict | None, actor: str):
+        """Make a session the goal's steward (`steward.set`), or record it anew with other directories or permissions
+        (`steward.updated`). Nothing when it's all as it was."""
+        old = json.loads(row["steward"]) if row["steward"] else None
+        same = old and steward and old["session_id"] == steward["session_id"]
+        if old and steward and old.get("appointed") and (same or self._is_appointed(gid, old, steward)):
+            steward = _as_appointed(gid, old, steward)
+        if steward == old or not steward:
+            return
+        self.conn.execute("UPDATE goals SET steward=?, updated_at=? WHERE id=?", (canonical(steward), now_iso(), gid))
+        self._event(None, "steward.updated" if same else "steward.set", actor, {"steward": steward} | (
+            {"previous": old["session_id"]} if old and not same else {}), goal_id=gid)
+
+    def _is_appointed(self, gid: str, old: dict, steward: dict) -> bool:
+        """Whether the session is the one the user appointed, saying who it is: an agent that names its own sessions
+        (Codex) is started without the id the appointment was made with. Only the first to say so on that machine."""
+        return (not takes_session_id(old["agent"]) and (old["agent"], old["machine"]) == (steward["agent"], steward["machine"])
+                and self._latest(gid, ("steward.set", APPOINTED))["type"] == APPOINTED)
+
+    def set_steward(self, raw_id: str, body: dict, actor: str, scope: Scope = ALL) -> dict:
+        """An agent session takes the goal on (`{steward: {session_id, agent, machine, cwd, …}}`)."""
+        gid, steward = norm_goal_id(raw_id), _resume(body.get("steward"))
+        if not steward:
+            raise ApiError(400, "steward: the session that takes the goal on ({session_id, agent, machine, cwd}); `decide "
+                                "goal steward` records the one it runs in")
+        with self.tx():
+            self._write_steward(gid, self._goal_row(gid, scope), steward, actor)
+            return self._goal_dict(gid)
+
+    def appoint_steward(self, raw_id: str, body: dict, actor: str, scope: Scope = ALL, session: str | None = None) -> dict:
+        """The user asks for a new session to tend the goal, saying where it works and what it may do. The resumer on
+        that machine starts it, told where the goal stands and what the user said that nobody heard. It runs
+        unattended, so appointing one is the user's: an agent session can only take a goal on itself."""
+        gid = norm_goal_id(raw_id)
+        if session:
+            raise ApiError(403, "only the user appoints a new session, on the goal's page: it would run unattended. To tend "
+                                f"the goal in this session, run `decide goal steward {gid}`")
+        steward = _appointment(body)
+        with self.tx():
+            row = self._goal_row(gid, scope)
+            if row["status"] != "active":
+                raise ApiError(409, f"{gid} is {row['status']}: make it active again to appoint a steward")
+            old = json.loads(row["steward"]) if row["steward"] else None
+            self.conn.execute("UPDATE goals SET steward=?, updated_at=? WHERE id=?", (canonical(steward), now_iso(), gid))
+            self._event(None, APPOINTED, actor, {"steward": steward} | ({"previous": old["session_id"]} if old else {}),
+                        goal_id=gid)
+            return self._goal_dict(gid)
+
+    def remove_steward(self, raw_id: str, actor: str, scope: Scope = ALL) -> dict:
+        """Nobody tends the goal any more (`steward.removed`)."""
+        gid = norm_goal_id(raw_id)
+        with self.tx():
+            row = self._goal_row(gid, scope)
+            if not row["steward"]:
+                raise ApiError(409, f"{gid} has no steward")
+            self.conn.execute("UPDATE goals SET steward=NULL, updated_at=? WHERE id=?", (now_iso(), gid))
+            self._event(None, "steward.removed", actor, {"previous": json.loads(row["steward"])["session_id"]}, goal_id=gid)
+            return self._goal_dict(gid)
+
+    def steward_places(self, raw_id: str, scope: Scope = ALL) -> list[dict]:
+        """Where a new steward could work, the likeliest first, for the user to pick from: where the steward it has
+        works, where its proof runs, where the sessions that asked decisions toward it work, and the stewards of the
+        goals it serves and those that serve it. Each {agent, machine, cwd, permissions?, why}."""
+        gid = norm_goal_id(raw_id)
+        with self.lock:
+            row = self._goal_row(gid, scope)
+            found = [(json.loads(row["steward"]), "the steward it has")] if row["steward"] else []
+            if row["proof"]:
+                proof = json.loads(row["proof"])
+                if proof.get("start"):
+                    found.append((proof["start"], "where its sessions start"))
+                found.append(({"agent": (proof.get("start") or {}).get("agent") or next(iter(AGENTS)),
+                               "machine": proof["machine"], "cwd": proof["cwd"]}, "where its proof runs"))
+            found += [(json.loads(d["resume"]), f"{d['id']} was asked from there") for d in self.conn.execute(
+                "SELECT d.* FROM decision_goals x JOIN decisions d ON d.id = x.decision_id WHERE x.goal_id=? AND "
+                "d.resume IS NOT NULL ORDER BY d.num DESC LIMIT 20", (gid,))]
+            found += [(json.loads(g["steward"]), f"{g['id']}'s steward works there") for g in self.conn.execute(
+                "SELECT g.* FROM goals g WHERE g.steward IS NOT NULL AND g.id IN (SELECT serves FROM goal_links WHERE "
+                "goal_id=? UNION SELECT goal_id FROM goal_links WHERE serves=?) ORDER BY g.num DESC", (gid, gid))]
+        out = {}
+        for target, why in found:
+            if target.get("cwd") and target["agent"] in AGENTS:
+                out.setdefault((target["agent"], target["machine"], target["cwd"]),
+                               {k: target[k] for k in ("agent", "machine", "cwd", "permissions") if k in target} | {"why": why})
+        return list(out.values())[:8]
+
+    def _proof_news_state(self, gid: str, proof: dict, steward: dict) -> dict:
+        run = proof["run"]
         agreed = proof.get("agreed") and self.conn.execute(
             "SELECT * FROM events WHERE goal_id=? AND type='proof.agreed' ORDER BY seq DESC LIMIT 1", (gid,)).fetchone()
         if agreed and json.loads(agreed["data"])["hash"] != proof["hash"]:
@@ -2478,7 +2633,7 @@ class Store:
         failures = self._proof_failures(gid) if trigger == "proof.failed" else 0
         state = self._wake_state("goal_id", gid, trigger, seq, since) | {
             "failures": failures, "max_failures": PROOF_RESUME_FAILURES}
-        if w := self._holding_wait(gid, proof["resume"], trigger, seq):
+        if w := self._holding_wait(gid, steward, trigger, seq):
             return self._held_state(state, w)
         if state["status"] in WAKE_DUE and failures > PROOF_RESUME_FAILURES and not state.get("requested"):
             state["status"] = "capped"
@@ -2538,8 +2693,6 @@ class Store:
             start_widened(proof["start_agreed"], proof.get("start"))
         return proof | {"run": run, "busy": busy, "awaiting_verdict": verdict, "wrong_proof": wrong,
                         "start_widened": widened,
-                        "resume_command": manual_command(proof.get("resume")),
-                        "resume_state": self._proof_resume_state(gid, proof, run),
                         "changes": self._proof_changes(gid, proof)}
 
     def _proof_row(self, gid: str, scope: Scope) -> tuple:
@@ -2551,18 +2704,17 @@ class Store:
 
     def _write_proof(self, gid: str, proof: dict | None):
         stored = proof and {k: v for k, v in proof.items()
-                            if k not in ("run", "busy", "awaiting_verdict", "wrong_proof", "resume_command", "resume_state",
+                            if k not in ("run", "busy", "awaiting_verdict", "wrong_proof",
                                          "changes", "start_widened")}
         self.conn.execute("UPDATE goals SET proof=?, updated_at=? WHERE id=?",
                           (canonical(stored) if stored else None, now_iso(), gid))
 
     def set_proof(self, raw_id: str, body: dict, actor: str, scope: Scope = ALL) -> dict:
         """Propose how the goal is proved achieved, or change it. A change is logged with both hashes and
-        has to be agreed on again. `resume` (as on a decision) is the session to wake with the result; it isn't
-        part of what's agreed on, and is kept when left out. A standard's `start` is kept when left out too, and
-        isn't part of the hash, but what it lets the sessions it starts do is agreed to: giving them more than
+        has to be agreed on again. `steward` (as a decision's `resume`): the session that proposes it, which takes
+        the goal on. A standard's `start` is kept when left out, and isn't part of the hash, but what it lets the sessions it starts do is agreed to: giving them more than
         that (`start_widened`) takes the agreement back, as a change to the check does. Less doesn't."""
-        gid = norm_goal_id(raw_id)
+        gid, steward = norm_goal_id(raw_id), _resume(body.get("steward"))
         with self.tx():
             row = self._goal_row(gid, scope)
             standard = row["kind"] == "standard"
@@ -2571,9 +2723,8 @@ class Store:
                 raise ApiError(400, f"{gid} is an outcome: only a standard starts sessions of its own (start)")
             self._store_files(files)
             old = self._proof_view(gid, row)
-            resume = _resume(body["resume"]) if "resume" in body else old and old.get("resume")
-            targets = {"resume": resume} | (
-                {"start": _start(body["start"]) if "start" in body else old and old.get("start")} if standard else {})
+            self._write_steward(gid, row, steward, actor)
+            targets = {"start": _start(body["start"]) if "start" in body else old and old.get("start")} if standard else {}
             # What the user agreed that its sessions may do. Proofs agreed on before that was kept: what they had.
             leashed = (old["start_agreed"] if "start_agreed" in old else old.get("start")) if old and standard else None
             if old and old["hash"] == proof["hash"]:
@@ -2831,7 +2982,7 @@ class Store:
         for g in serving:
             p = self._proof_view(g["id"], g)
             if p and (not p["agreed"] or p["ready"] or p["busy"] or p["awaiting_verdict"]
-                      or (p["resume_state"] or {}).get("status") in (*WAKE_DUE, "started")):
+                      or (self._steward_state(g["id"], g, p) or {}).get("status") in (*WAKE_DUE, "started")):
                 return {"by": "outcome", "id": g["id"]}
         # Progress: an outcome toward it achieved. Setting what it starts anew lets it try again too.
         reset = self.conn.execute(
@@ -2945,9 +3096,9 @@ class Store:
 
     def ready_proof(self, raw_id: str, body: dict, actor: str, scope: Scope = ALL) -> dict:
         """The agent's claim that the goal is achieved (or, `ready: false`, that it isn't after all). It's what
-        lets the user ask for the proof. A `resume` given here replaces the session the result wakes: the
-        session that claims the work done is the one that hears how it went."""
-        gid = norm_goal_id(raw_id)
+        lets the user ask for the proof. A `steward` given here takes the goal on: the session that claims the work
+        done is the one that hears how it went."""
+        gid, steward = norm_goal_id(raw_id), _resume(body.get("steward"))
         ready = _opt_type(body, "ready", bool, True)
         note = _opt_type(body, "note", str, "")
         # What the agent shows of the result: what's judged when a judged proof has no command.
@@ -2956,13 +3107,14 @@ class Store:
             row, proof = self._proof_row(gid, scope)
             self._outcome_only(row)
             self._store_files(files)
-            retarget = {"resume": _resume(body["resume"])} if "resume" in body and ready else {}
+            if ready:
+                self._write_steward(gid, row, steward, actor)
             if ready or proof["ready"]:
-                self._write_proof(gid, proof | retarget | {
+                self._write_proof(gid, proof | {
                     "ready": {"by": actor, "at": now_iso(), "note": note} | ({"visuals": shown} if shown else {})
                     if ready else None})
                 self._event(None, "proof.ready" if ready else "proof.not_ready", actor,
-                            {"note": note} | ({"visuals": shown} if shown else {}) | retarget, goal_id=gid)
+                            {"note": note} | ({"visuals": shown} if shown else {}), goal_id=gid)
             return self._goal_dict(gid)
 
     def request_proof(self, raw_id: str, actor: str, scope: Scope = ALL) -> dict:
@@ -3303,17 +3455,16 @@ class Store:
             return self._decision_dict(did)
 
     def goal_resume_event(self, raw_id: str, body: dict, actor: str, scope: Scope = ALL) -> dict:
-        """The resumer's (or a person's) report on waking the session that owns a goal, after its proof was
-        agreed to or has run."""
+        """The resumer's (or a person's) report on waking a goal's steward."""
         gid = norm_goal_id(raw_id)
         kind = body.get("status")
         if kind not in self.RESUME_EVENTS:
             raise ApiError(400, f"status must be one of {', '.join(self.RESUME_EVENTS)}")
         with self.tx():
-            _, proof = self._proof_row(gid, scope)
-            if not proof.get("resume"):
-                raise ApiError(400, f"{gid}'s proof has no resume target")
-            data = (self._resume_request(gid, self._proof_view(gid, self._goal_row(gid, scope))["resume_state"], body)
+            row = self._goal_row(gid, scope)
+            if not row["steward"]:
+                raise ApiError(400, f"{gid} has no steward to resume")
+            data = (self._resume_request(gid, self._steward_state(gid, row, self._proof_view(gid, row)), body)
                     if kind == "requested" else {k: v for k, v in body.items() if k != "status"})
             self._event(None, f"resume.{kind}", actor, data, goal_id=gid)
             return self._goal_dict(gid)
@@ -3480,7 +3631,8 @@ class Store:
             held = []
             for x in json.loads(row["subjects"]):
                 if x.startswith("G-"):
-                    state = (self._proof_view(x, self._goal_row(x)) or {}).get("resume_state") or {}
+                    goal = self._goal_row(x)
+                    state = self._steward_state(x, goal, self._proof_view(x, goal)) or {}
                 else:
                     state = self._resume_state(x, self._decision_row(x)) or {}
                 if state.get("status") == "held" and state["wait"]["id"] == wid:
@@ -3561,8 +3713,8 @@ class Store:
                         f"type IN ('resume.waiting', 'resume.requested') OR ts>=?){cond} ORDER BY id",
                         (cutoff, *args)).fetchall():
                     if table == "goals":
-                        p = self._proof_view(row["id"], row)
-                        resume, state = p and p.get("resume"), p and p.get("resume_state")
+                        resume = json.loads(row["steward"] or "null")
+                        state = resume and self._steward_state(row["id"], row, self._proof_view(row["id"], row))
                     else:
                         resume, state = json.loads(row["resume"] or "null"), self._resume_state(row["id"], row)
                     if resume and resume.get("machine") == machine:
@@ -3778,8 +3930,8 @@ class Store:
 
             for row in self.conn.execute("SELECT * FROM decisions WHERE resume IS NOT NULL" + cond, args).fetchall():
                 add(json.loads(row["resume"]), row)
-            for row in self.conn.execute("SELECT * FROM goals WHERE proof IS NOT NULL" + cond, args).fetchall():
-                add(json.loads(row["proof"]).get("resume"), row)
+            for row in self.conn.execute("SELECT * FROM goals WHERE steward IS NOT NULL" + cond, args).fetchall():
+                add(json.loads(row["steward"]), row)
             # A session with a wait still waiting, or still to be woken when it's done, isn't done.
             busy = {json.loads(w["resume"])["session_id"] for w in self.conn.execute(
                 "SELECT * FROM waits WHERE status != 'cancelled'" + cond, args).fetchall()
@@ -3799,7 +3951,7 @@ class Store:
                     f"OR goal_id IN ({marks(ids[True])})", (*ids[False], *ids[True])).fetchone()[0])
                 if not last or not FEEDBACK_QUIET <= (now - last).total_seconds() <= FEEDBACK_WINDOW:
                     continue
-                states = [self._proof_view(row["id"], row)["resume_state"] if is_goal(row)
+                states = [self._steward_state(row["id"], row, self._proof_view(row["id"], row)) if is_goal(row)
                           else self._resume_state(row["id"], row) for row in s["on"]]
                 if any(state["status"] in (*WAKE_DUE, "started") for state in states):
                     continue  # still to be resumed with the news, or being resumed right now
@@ -3839,20 +3991,18 @@ class Store:
 
     def _session_rows(self, sid: str | None, scope: Scope) -> dict[str, dict[str, list]]:
         """Everything an agent session left here, by session id (or only `sid`'s): the decisions it asked
-        (`resume`), the goals whose proof it owns, its waits, the feedback it sent, and its asking for feedback."""
+        (`resume`), the goals it's the steward of, its waits, the feedback it sent, and its asking for feedback."""
         cond, args = scope.where("space")
         out: dict[str, dict[str, list]] = {}
         for part, sql, key in (
                 ("decisions", "SELECT * FROM decisions WHERE resume IS NOT NULL", "$.session_id"),
-                ("goals", "SELECT * FROM goals WHERE proof IS NOT NULL", "$.resume.session_id"),
+                ("goals", "SELECT * FROM goals WHERE steward IS NOT NULL", "$.session_id"),
                 ("waits", "SELECT * FROM waits WHERE 1=1", "$.session_id"),
                 ("feedback", "SELECT * FROM feedback WHERE session IS NOT NULL", "$.session_id")):
-            col = {"decisions": "resume", "goals": "proof", "waits": "resume", "feedback": "session"}[part]
+            col = {"decisions": "resume", "goals": "steward", "waits": "resume", "feedback": "session"}[part]
             match = f" AND json_extract({col}, '{key}')=?" if sid else f" AND json_extract({col}, '{key}') IS NOT NULL"
             for row in self.conn.execute(sql + match + cond + " ORDER BY created_at", ((sid,) if sid else ()) + tuple(args)):
-                s = json.loads(row[col])
-                out.setdefault((s.get("resume") or {} if part == "goals" else s).get("session_id"), {}).setdefault(
-                    part, []).append(row)
+                out.setdefault(json.loads(row[col]).get("session_id"), {}).setdefault(part, []).append(row)
         for row in self.conn.execute("SELECT * FROM feedback_asks WHERE 1=1" + (" AND session_id=?" if sid else "")
                                      + cond, ((sid,) if sid else ()) + tuple(args)):
             out.setdefault(row["session_id"], {}).setdefault("asks", []).append(row)
@@ -3861,7 +4011,7 @@ class Store:
     def _session_identity(self, sid: str, rows: dict[str, list]) -> dict:
         """Who the session is, as the latest thing it left here says: agent, machine, cwd, permissions."""
         seen = [(r["created_at"], json.loads(r["resume"])) for r in rows.get("decisions", [])]
-        seen += [(r["updated_at"], json.loads(r["proof"])["resume"]) for r in rows.get("goals", [])]
+        seen += [(r["updated_at"], json.loads(r["steward"])) for r in rows.get("goals", [])]
         seen += [(r["created_at"], json.loads(r["resume"])) for r in rows.get("waits", [])]
         seen += [(r["created_at"], json.loads(r["session"])) for r in rows.get("feedback", [])]
         seen += [(r["asked_at"], {"session_id": sid, "agent": r["agent"], "machine": r["machine"]})
@@ -3900,14 +4050,14 @@ class Store:
                               "activity": self._activity("decision", open_, wake, "decide" if open_ else None)})
         for row in rows.get("goals", []):
             p = self._proof_view(row["id"], row)
+            wake = self._steward_state(row["id"], row, p)
             active = row["status"] == "active"
-            ask = active and ("agree" if not p["agreed"] else "verdict" if p["awaiting_verdict"] else None)
+            ask = active and p and ("agree" if not p["agreed"] else "verdict" if p["awaiting_verdict"] else None)
             goals.append({"id": row["id"], "space": row["space"], "title": row["title"], "status": row["status"],
                           "created_at": row["created_at"], "updated_at": row["updated_at"],
-                          "proof": {"agreed": p["agreed"], "awaiting_verdict": p["awaiting_verdict"],
-                                    "busy": p["busy"], "run": p["run"] and p["run"]["status"]},
-                          "resume_state": p["resume_state"],
-                          "activity": self._activity("goal", active, p["resume_state"], ask or None)})
+                          "proof": p and {"agreed": p["agreed"], "awaiting_verdict": p["awaiting_verdict"],
+                                          "busy": p["busy"], "run": p["run"] and p["run"]["status"]},
+                          "resume_state": wake, "activity": self._activity("goal", active, wake, ask or None)})
         for row in rows.get("waits", []):
             wake = self._wait_resume_state(row)
             waits.append(self._wait_brief(row) | {"space": row["space"], "created_at": row["created_at"],
@@ -3950,7 +4100,7 @@ class Store:
         with self.lock:
             rows = self._session_rows(sid, scope).get(sid)
             if not rows:
-                raise ApiError(404, f"no session {sid} here: it asked no decision, owns no proof, made no wait and "
+                raise ApiError(404, f"no session {sid} here: it asked no decision, tends no goal, made no wait and "
                                     "sent no feedback")
             return self._session_dict(sid, rows, history)
 

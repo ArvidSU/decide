@@ -1091,7 +1091,7 @@ class DecisionsTest(unittest.TestCase):
             client.request.assert_not_called()
             run.reset_mock()
             run.return_value.returncode = 0
-            state = {"id": "G-1", "proof": {"resume_state": {"trigger_seq": 8, "status": "waiting"}}}
+            state = {"id": "G-1", "steward_state": {"trigger_seq": 8, "status": "waiting"}}
             client.request.side_effect = [cli.Unreachable("offline"), state, {}]
             self.assertTrue(cli._queue_codex(client, wake))
             run.assert_called_once()
@@ -1394,7 +1394,7 @@ class DecisionsTest(unittest.TestCase):
         self.call("POST", f"/api/goals/{gid}/proof/agree", {"hash": proof["hash"]}, actor="me", expect=200)
         p = run("goal", "ready", gid, "--note", "done")
         self.assertEqual(p.returncode, 0, p.stderr)
-        self.assertEqual(self.call("GET", f"/api/goals/{gid}")["proof"]["resume"]["add_dirs"], [notes])
+        self.assertEqual(self.call("GET", f"/api/goals/{gid}")["steward"]["add_dirs"], [notes])
 
     def test_a_resumed_session_has_the_permissions_it_had(self):
         from decisions import agents
@@ -1822,7 +1822,7 @@ class DecisionsTest(unittest.TestCase):
         self.create()  # no session
         gid = self.goal("Ship it")["id"]
         self.call("PUT", f"/api/goals/{gid}/proof", {"success": "x", "command": "true", "machine": "mb",
-                                                     "resume": resume}, expect=200)
+                                                     "steward": resume}, expect=200)
         self.call("GET", "/api/sessions/nope", expect=404)
 
         s = self.call("GET", "/api/sessions/sess-s")
@@ -1972,10 +1972,10 @@ class DecisionsTest(unittest.TestCase):
         session = {"session_id": "sess-w", "cwd": "/work", "agent": "claude-code", "machine": "mb"}
         gid, other = self.goal("Ship it")["id"], self.goal("Document it")["id"]
         p = self.call("PUT", f"/api/goals/{gid}/proof", {"success": "released", "command": "./prove.sh",
-                                                         "machine": "mb", "resume": session}, expect=200)["proof"]
+                                                         "machine": "mb", "steward": session}, expect=200)["proof"]
         self.call("POST", "/api/waits", {"on": [gid, other], "resume": session}, expect=201)
         self.call("POST", f"/api/goals/{gid}/proof/agree", {"hash": p["hash"]}, actor="me", expect=200)
-        self.assertEqual(self.call("GET", f"/api/goals/{gid}")["proof"]["resume_state"]["status"], "pending")
+        self.assertEqual(self.call("GET", f"/api/goals/{gid}")["steward_state"]["status"], "pending")
         self.call("POST", f"/api/goals/{gid}/resume-events", {"status": "finished"}, actor="resumer", expect=201)
         self.call("POST", f"/api/goals/{gid}/proof/ready", {}, expect=200)
         self.call("POST", f"/api/goals/{gid}/proof/run", actor="me", expect=201)
@@ -1983,7 +1983,7 @@ class DecisionsTest(unittest.TestCase):
         self.call("POST", f"/api/goals/{gid}/proof/events", {"status": "passed", "request_seq": seq, "exit_code": 0},
                   actor="resumer", expect=201)
         g = self.call("GET", f"/api/goals/{gid}")
-        self.assertEqual((g["status"], g["proof"]["resume_state"]["status"], g["proof"]["resume_state"]["trigger"]),
+        self.assertEqual((g["status"], g["steward_state"]["status"], g["steward_state"]["trigger"]),
                          ("achieved", "held", "proof.passed"))
         self.assertEqual(self.call("GET", "/api/waits/W-1")["status"], "waiting")
         self.call("PATCH", f"/api/goals/{other}", {"status": "abandoned", "note": "nobody reads it"}, actor="me")
@@ -2358,12 +2358,12 @@ class DecisionsTest(unittest.TestCase):
         self.assertEqual(types[-2:], ["goal.told", "goal.commented"])
         self.assertEqual([e["type"] for e in self.call("GET", f"/api/events?goal={gid}&types=goal.*")["events"]],
                          ["goal.created", "goal.told"])
-        # Once a session owns its proof, what you send it from then on wakes it.
+        # Once it has a steward, what you send the agent wakes it, with what nobody had heard before that.
         self.call("PUT", f"/api/goals/{gid}/proof", {
             "success": "x", "command": "true", "machine": "mb", "cwd": self.tmp,
-            "resume": {"session_id": "sess-g", "cwd": self.tmp, "agent": "claude-code", "machine": "mb"}}, expect=200)
-        proof_state = lambda: self.call("GET", f"/api/goals/{gid}")["proof"]["resume_state"]
-        self.assertEqual(proof_state(), {"status": "armed"})
+            "steward": {"session_id": "sess-g", "cwd": self.tmp, "agent": "claude-code", "machine": "mb"}}, expect=200)
+        proof_state = lambda: self.call("GET", f"/api/goals/{gid}")["steward_state"]
+        self.assertEqual((proof_state()["status"], [c["text"] for c in proof_state()["comments"]]), ("pending", ["Keep it small"]))
         told = self.call("POST", f"/api/goals/{gid}/comments", {"text": "Also check the logs"}, actor="me", expect=201)
         st = proof_state()
         self.assertEqual((st["status"], st["trigger"], st["trigger_seq"]), ("pending", "goal.told", told["seq"]))
@@ -2714,7 +2714,7 @@ class DecisionsTest(unittest.TestCase):
                          {"hash": p["hash"], "machine": "mb", "every": None,
                           "agreed": True, "ready": True, "proposed_at": p["proposed_at"], "ready_at": p["ready"]["at"],
                           "busy": False, "judged": False, "awaiting_verdict": False, "wrong_proof": False, "verdict_since": None,
-                          "proved": False, "run": None, "resume": None})
+                          "proved": False, "run": None})
 
         run(actor="agent", expect=403)
         p = run(expect=201)["proof"]
@@ -3194,7 +3194,7 @@ class DecisionsTest(unittest.TestCase):
         out = decide(*proof, "--permissions", "auto")
         self.assertIn("with permissions auto", out.stdout)
         decide("goal", "ready", gid)  # the same session, recorded again, keeps what it was given
-        self.assertEqual(self.call("GET", f"/api/goals/{gid}")["proof"]["resume"]["permissions"], "auto")
+        self.assertEqual(self.call("GET", f"/api/goals/{gid}")["steward"]["permissions"], "auto")
         self.assertIn("--kind standard", decide(*proof, "--start-permissions", "auto").stderr)
         self.assertNotEqual(decide("goal", "set", gid, "--kind", "standard").returncode, 0)
         decide("goal", "proof", gid, "--remove")
@@ -3203,7 +3203,7 @@ class DecisionsTest(unittest.TestCase):
         self.assertIn("starts a new claude-code session on mb", out.stdout, out.stderr)
         p = self.call("GET", f"/api/goals/{gid}")["proof"]
         self.assertEqual((p["start"]["permissions"], p["start"]["allow"]), ("bypassPermissions", ["WebFetch"]))
-        self.assertNotIn("allow", p["resume"])
+        self.assertNotIn("allow", self.call("GET", f"/api/goals/{gid}")["steward"])
         # Another session that changes the check, or only where sessions start, keeps them.
         decide("goal", "proof", gid, "--start-on", "notice", DECISIONS_SESSION_ID="s2")
         q = self.call("GET", f"/api/goals/{gid}")["proof"]
@@ -3246,8 +3246,9 @@ class DecisionsTest(unittest.TestCase):
         out = decide("goal", "proof", gid, "--command", "sh check.sh", "--script", "check.sh", "--every", "6h",
                      "--success", "The latest release is less than 14 days old", "--start-on", "notice,breached")
         self.assertIn("waiting for the user to agree", out.stdout, out.stderr)
-        p = self.call("GET", f"/api/goals/{gid}")["proof"]
-        self.assertEqual((p["every"], p["start"]["on"], p["start"]["agent"], p["resume"]["session_id"]),
+        g = self.call("GET", f"/api/goals/{gid}")
+        p = g["proof"]
+        self.assertEqual((p["every"], p["start"]["on"], p["start"]["agent"], g["steward"]["session_id"]),
                          (21600, ["notice", "breached"], "claude-code", "proposer"))
         self.assertNotIn("session_id", p["start"])
         self.call("POST", f"/api/goals/{gid}/proof/agree", {"hash": p["hash"]}, actor="me", expect=200)
@@ -3785,7 +3786,7 @@ class DecisionsTest(unittest.TestCase):
         gid = self.goal("Settings page")["id"]
         session = {"session_id": "sess-1", "cwd": "/w", "agent": "claude-code", "machine": "mb"}
         p = self.call("PUT", f"/api/goals/{gid}/proof", {"success": "Like the mockup", "command": "./prove.sh", "machine": "mb",
-                                                        "judged": True, "resume": session}, expect=200)["proof"]
+                                                        "judged": True, "steward": session}, expect=200)["proof"]
         self.call("POST", f"/api/goals/{gid}/proof/agree", {"hash": p["hash"]}, actor="me", expect=200)
 
         def judged(body):
@@ -3793,9 +3794,9 @@ class DecisionsTest(unittest.TestCase):
             seq = self.call("POST", f"/api/goals/{gid}/proof/run", actor="me", expect=201)["proof"]["run"]["seq"]
             g = self.call("POST", f"/api/goals/{gid}/proof/events", {"request_seq": seq, "status": "ran", "exit_code": 0},
                           actor="resumer", expect=201)
-            self.assertEqual(g["proof"]["resume_state"], {"status": "armed"})  # nothing to tell until the verdict
+            self.assertEqual(g["steward_state"], {"status": "armed"})  # nothing to tell until the verdict
             g = self.call("POST", f"/api/goals/{gid}/proof/verdict", {"hash": p["hash"]} | body, actor="me", expect=201)
-            self.assertEqual((g["proof"]["resume_state"]["status"], g["proof"]["resume_state"]["trigger"]),
+            self.assertEqual((g["steward_state"]["status"], g["steward_state"]["trigger"]),
                              ("pending", f"proof.{'passed' if body['passed'] else 'failed'}"))
             return _goal_resume_prompt(g)
 
@@ -3862,33 +3863,32 @@ class DecisionsTest(unittest.TestCase):
         spec = {"success": "released", "command": "./prove.sh", "machine": "mb", "cwd": "/work"}
         session = {"session_id": "sess-1", "cwd": "/work", "agent": "claude-code", "machine": "mb"}
         proof = lambda: self.call("GET", f"/api/goals/{gid}")["proof"]
-        state = lambda: proof()["resume_state"]
-        # No session recorded: nothing to resume. A session on the proof is armed, outside what's agreed on.
-        self.assertIsNone(self.call("PUT", f"/api/goals/{gid}/proof", spec, expect=200)["proof"]["resume_state"])
+        steward = lambda: self.call("GET", f"/api/goals/{gid}")["steward"]
+        state = lambda: self.call("GET", f"/api/goals/{gid}")["steward_state"]
+        # No session recorded: nothing to resume. The session that proposes the proof is armed, outside what's agreed on.
+        self.assertIsNone(self.call("PUT", f"/api/goals/{gid}/proof", spec, expect=200)["steward_state"])
         self.call("POST", f"/api/goals/{gid}/resume-events", {"status": "manual"}, actor="me", expect=400)
         first = proof()["hash"]
-        p = self.call("PUT", f"/api/goals/{gid}/proof", spec | {"resume": session}, expect=200)["proof"]
-        self.assertEqual((p["hash"], p["resume"], p["resume_state"]), (first, session, {"status": "armed"}))
-        self.assertIn("claude --resume sess-1", p["resume_command"])
-        self.assertEqual(self.call("GET", f"/api/goals/{gid}/events")["events"][-1]["type"], "proof.retargeted")
+        g = self.call("PUT", f"/api/goals/{gid}/proof", spec | {"steward": session}, expect=200)
+        self.assertEqual((g["proof"]["hash"], g["steward"], g["steward_state"]), (first, session, {"status": "armed"}))
+        self.assertIn("claude --resume sess-1", g["steward_command"])
+        self.assertEqual(self.call("GET", f"/api/goals/{gid}/events")["events"][-1]["type"], "steward.set")
         # Agreeing is news for the session: pending against that event, until the resumer reports in.
         self.call("POST", f"/api/goals/{gid}/proof/agree", {"hash": first}, actor="me", expect=200)
         agreed = self.call("GET", f"/api/goals/{gid}/events")["events"][-1]
         self.assertEqual(state(), {"status": "pending", "trigger": "proof.agreed", "trigger_seq": agreed["seq"],
                                    "since": agreed["ts"], "failures": 0, "max_failures": 3})
-        # Flagging ready from another session makes that one the target; leaving `resume` out keeps it. A session
-        # that flags the goal ready knows it was agreed on: nothing is left to tell it.
-        self.call("POST", f"/api/goals/{gid}/proof/ready", {"resume": session | {"session_id": "sess-2"}}, expect=200)
+        # Flagging ready from another session makes that one the steward; leaving `steward` out keeps it. A session
+        # that takes the goal on knows it was agreed on: nothing is left to tell it.
+        self.call("POST", f"/api/goals/{gid}/proof/ready", {"steward": session | {"session_id": "sess-2"}}, expect=200)
         self.assertEqual(state(), {"status": "armed"})
         self.call("POST", f"/api/goals/{gid}/proof/ready", {"ready": False}, expect=200)
         self.call("POST", f"/api/goals/{gid}/resume-events", {"status": "finished", "trigger_seq": agreed["seq"]},
                   actor="resumer", expect=201)
-        self.assertEqual((state()["status"], state()["trigger"]), ("finished", "proof.agreed"))
-        self.call("POST", f"/api/goals/{gid}/proof/ready", {}, expect=200)
-        self.assertEqual(state()["status"], "finished")
-        self.assertEqual(proof()["resume"]["session_id"], "sess-2")
+        self.assertEqual(state(), {"status": "armed"})
+        self.assertEqual(steward()["session_id"], "sess-2")
         self.call("PUT", f"/api/goals/{gid}/proof", spec, expect=200)
-        self.assertEqual(proof()["resume"]["session_id"], "sess-2")
+        self.assertEqual(steward()["session_id"], "sess-2")
 
         report = lambda status, **x: self.call("POST", f"/api/goals/{gid}/proof/events",
                                                {"status": status, "request_seq": proof()["run"]["seq"]} | x,
@@ -3907,7 +3907,7 @@ class DecisionsTest(unittest.TestCase):
         resumed("started", pid=1)
         self.assertEqual(state()["status"], "started")
         g = resumed("finished", exit_code=0)
-        self.assertEqual((g["proof"]["resume_state"]["status"], g["proof"]["resume_state"]["actor"]), ("finished", "resumer"))
+        self.assertEqual((g["steward_state"]["status"], g["steward_state"]["actor"]), ("finished", "resumer"))
         # The loop guard: the fourth failure in a row isn't offered for resumption.
         fail()
         self.assertEqual((state()["status"], state()["failures"]), ("pending", 2))
@@ -3939,7 +3939,7 @@ class DecisionsTest(unittest.TestCase):
         self.call("POST", f"/api/goals/{gid}/proof/ready", {}, expect=200)
         self.call("POST", f"/api/goals/{gid}/proof/run", actor="me", expect=201)
         g = report("passed", exit_code=0)
-        self.assertEqual((g["status"], g["proof"]["resume_state"]["trigger"], g["proof"]["resume_state"]["failures"]),
+        self.assertEqual((g["status"], g["steward_state"]["trigger"], g["steward_state"]["failures"]),
                          ("achieved", "proof.passed", 0))
         # A session in `decide goal wait` is listed, so the resumer can leave it to hear the result itself.
         self.assertEqual(self.call("GET", f"/api/goals/{gid}/listeners")["listeners"], [])
@@ -3950,6 +3950,176 @@ class DecisionsTest(unittest.TestCase):
         self.assertEqual((live[0]["actor"], live[0]["connected"], live[0]["events"]), ("claude-code", True, ["proof.passed"]))
         t.join()
         self.assertTrue(self.call("GET", "/api/events/verify")["ok"])
+
+    def test_a_goal_has_a_steward_with_or_without_a_proof(self):
+        session = lambda sid, **x: {"session_id": sid, "agent": "claude-code", "machine": "mb", "cwd": "/w"} | x
+        goal = lambda: self.call("GET", f"/api/goals/{gid}")
+        tell = lambda text: self.call("POST", f"/api/goals/{gid}/comments", {"text": text}, actor="me", expect=201)["seq"]
+        types = lambda: [e["type"] for e in self.call("GET", f"/api/goals/{gid}/events")["events"]]
+        # The session that creates it is its steward, and hears comments on it: no proof needed.
+        g = self.call("POST", "/api/goals", {"title": "Ship it", "steward": session("s1")}, expect=201)
+        gid = g["id"]
+        self.assertEqual((g["steward"], g["steward_state"], g["proof"]), (session("s1"), {"status": "armed"}, None))
+        listed = lambda: next(x for x in self.call("GET", "/api/goals")["goals"] if x["id"] == gid)["steward"]
+        self.assertEqual(listed(), {"agent": "claude-code", "machine": "mb", "session_id": "s1", "status": "armed"})
+        seq = tell("Is this still on track?")
+        self.assertEqual((goal()["steward_state"]["trigger"], goal()["steward_state"]["trigger_seq"]), ("goal.told", seq))
+        self.assertEqual([d["id"] for d in self.call("GET", "/api/resumer/due?machine=mb")["due"]], [gid])
+        s = self.call("GET", "/api/sessions/s1")
+        self.assertEqual((s["state"], s["goals"][0]["proof"]), ("to_wake", None))
+        # A comment nobody heard goes to the session that takes the goal on. One that was heard doesn't.
+        self.call("POST", f"/api/goals/{gid}/steward", {"steward": session("s2")}, expect=200)
+        self.assertEqual((goal()["steward"]["session_id"], goal()["steward_state"]["trigger_seq"]), ("s2", seq))
+        self.call("POST", f"/api/goals/{gid}/resume-events", {"status": "finished", "trigger_seq": seq}, actor="resumer", expect=201)
+        self.call("PUT", f"/api/goals/{gid}/proof", {"success": "x", "command": "true", "machine": "mb",
+                                                     "steward": session("s3")}, expect=200)
+        self.assertEqual((goal()["steward"]["session_id"], goal()["steward_state"]["status"]), ("s3", "finished"))
+        # The same session again changes nothing, or only what it may do.
+        n = len(types())
+        self.call("POST", f"/api/goals/{gid}/steward", {"steward": session("s3")}, expect=200)
+        self.assertEqual(len(types()), n)
+        self.call("POST", f"/api/goals/{gid}/steward", {"steward": session("s3", permissions="auto")}, expect=200)
+        self.assertEqual(types()[-5:], ["steward.set", "resume.finished", "steward.set", "proof.proposed", "steward.updated"])
+        # It stays when the proof goes, until it steps down: then nobody hears.
+        self.call("DELETE", f"/api/goals/{gid}/proof", expect=200)
+        tell("Try another approach")
+        self.assertEqual((goal()["steward"]["session_id"], goal()["steward_state"]["status"]), ("s3", "pending"))
+        g = self.call("DELETE", f"/api/goals/{gid}/steward", expect=200)
+        self.assertEqual((g["steward"], g["steward_state"], listed()), (None, None, None))
+        self.call("DELETE", f"/api/goals/{gid}/steward", expect=409)
+        self.call("POST", f"/api/goals/{gid}/steward", {}, expect=400)
+        self.assertEqual(self.call("GET", "/api/resumer/due?machine=mb")["due"], [])
+        self.assertTrue(self.call("GET", "/api/events/verify")["ok"])
+
+    def test_the_user_appoints_a_steward(self):
+        from decisions import cli
+        up = self.call("POST", "/api/goals", {"title": "Vision", "steward": {
+            "session_id": "s-up", "agent": "claude-code", "machine": "mb", "cwd": "/up", "permissions": "auto"}}, expect=201)["id"]
+        gid = self.call("POST", "/api/goals", {"title": "Close the tickets", "description": "All of them.", "serves": [up]},
+                        actor="me", expect=201)["id"]
+        self.create(goals=[gid], resume={"session_id": "s-d", "agent": "claude-code", "machine": "ci", "cwd": "/tickets"})
+        # Where it could work is known from what's around the goal.
+        places = self.call("GET", f"/api/goals/{gid}/steward/places")["places"]
+        self.assertEqual([(p["machine"], p["cwd"], p.get("permissions"), p["why"]) for p in places],
+                         [("ci", "/tickets", None, "D-1 was asked from there"), ("mb", "/up", "auto", f"{up}'s steward works there")])
+        self.call("POST", f"/api/goals/{gid}/comments", {"text": "Start with the oldest"}, actor="me", expect=201)
+        where = {"agent": "claude-code", "machine": "mb", "cwd": "/tickets", "permissions": "auto"}
+        appoint = lambda body, **x: self.call("POST", f"/api/goals/{gid}/steward/appoint", body, **{"actor": "me"} | x)
+        # It runs unattended, so it's the user's to ask for: an agent session is told what it can do instead.
+        self.assertIn(f"decide goal steward {gid}", appoint(where, actor="claude-code", session="s9", expect=403)["error"])
+        appoint(where | {"cwd": "tickets"}, expect=400)
+        appoint({"agent": "claude-code", "machine": "mb"}, expect=400)
+        appoint(where | {"permissions": "x; rm -rf ~"}, expect=400)
+        g = appoint(where, expect=201)
+        sid, st = g["steward"]["session_id"], g["steward_state"]
+        self.assertEqual(g["steward"], where | {"session_id": sid, "appointed": True})
+        self.assertEqual((st["status"], st["trigger"], [c["text"] for c in st["comments"]]),
+                         ("pending", "steward.appointed", ["Start with the oldest"]))
+        # It's told everything it needs to start from.
+        prompt = cli._goal_wakeup(g)["prompt"]
+        for text in (f'{gid} "Close the tickets"', "appointed this session its steward", "All of them.", f"- {up} [active] Vision",
+                     "- D-1 [open] Which jacket?", "Start with the oldest", "permissions auto", f"decide goal proof {gid} --command",
+                     f"decide goal comment {gid}", "Don't run `decide goal wait`"):
+            self.assertIn(text, prompt)
+        self.assertNotIn(f"Run `decide goal steward {gid}`", prompt)
+        # Codex names its own sessions, so that one is asked to say which it is.
+        codex = appoint(where | {"agent": "codex", "permissions": "workspace-write"}, expect=201)
+        self.assertIn(f"1. Run `decide goal steward {gid}`", cli._goal_wakeup(codex)["prompt"])
+        g = self.call("POST", f"/api/goals/{gid}/steward", {"steward": {"session_id": "thread", "agent": "codex", "machine": "mb",
+                                                                         "cwd": "/tickets"}}, expect=200)
+        # Where it works and what it may do stay as the user set them. It can give itself less, not more.
+        self.assertEqual(g["steward"], where | {"agent": "codex", "permissions": "workspace-write", "session_id": "thread",
+                                                 "appointed": True})
+        tend = lambda expect=200, **x: self.call("POST", f"/api/goals/{gid}/steward", {"steward": {
+            "session_id": sid, "agent": "claude-code", "machine": "mb", "cwd": "/tickets/sub"} | x}, expect=expect)
+        g = appoint(where | {"permissions": "acceptEdits"}, expect=201)
+        sid = g["steward"]["session_id"]
+        self.assertEqual(tend(permissions="auto")["steward"], g["steward"])
+        for more in ({"permissions": "bypassPermissions", "permissions_set": True}, {"allow": ["Bash(gh:*)"]}, {"add_dirs": ["/"]}):
+            self.assertIn("can't give itself more", tend(403, **more)["error"])
+        self.assertEqual(tend(permissions="plan", permissions_set=True)["steward"]["permissions"], "plan")
+        # Another session that takes the goal on is an ordinary steward, with its own.
+        self.assertNotIn("appointed", tend(session_id="other", permissions="auto")["steward"])
+        self.call("PATCH", f"/api/goals/{gid}", {"status": "abandoned"}, actor="me", expect=200)
+        appoint(where, expect=409)
+        self.assertTrue(self.call("GET", "/api/events/verify")["ok"])
+
+    def test_resumer_starts_an_appointed_steward_once_and_resumes_it_after(self):
+        work, home, fakes = (os.path.join(self.tmp, d) for d in ("work", "claude-home", "bin"))
+        for d in (work, os.path.join(home, "projects", "p"), fakes):
+            os.makedirs(d)
+        out = os.path.join(self.tmp, "runs.jsonl")
+        # A stand-in for Claude Code: notes how it was run, and leaves a transcript as the real one does.
+        with open(os.path.join(fakes, "claude"), "w") as fh:
+            fh.write(f"""#!{sys.executable}
+import json, os, sys, time
+a = sys.argv[1:]
+flag = "--session-id" if "--session-id" in a else "--resume"
+sid = a[a.index(flag) + 1]
+path = os.path.join({home!r}, "projects", "p", sid + ".jsonl")
+if (flag == "--session-id") == os.path.exists(path): sys.exit("wrong way to run " + sid)
+with open({out!r}, "a") as f: f.write(json.dumps([flag, sid, os.getcwd(), a[a.index("-p") + 1], a[a.index("--permission-mode") + 1]]) + "\\n")
+open(path, "a").close()
+time.sleep(1.5)
+""")
+        os.chmod(os.path.join(fakes, "claude"), 0o755)
+        env = {k: v for k, v in os.environ.items() if k not in ("CLAUDE_CODE_SESSION_ID", "CODEX_THREAD_ID")} | {
+            "DECISIONS_URL": self.base, "PYTHONPATH": ROOT, "DECISIONS_MACHINE": "mb", "CLAUDE_CONFIG_DIR": home,
+            "DECISIONS_STATE_DIR": os.path.join(self.tmp, "state"), "PATH": fakes + os.pathsep + os.environ["PATH"],
+            "DECISIONS_ACTOR": "resumer", "DECISIONS_RESUME_WAIT_POLL": "0.2"}
+        ran = lambda: [json.loads(x) for x in open(out)] if os.path.exists(out) else []
+        gid = self.goal("Close the tickets")["id"]
+        goal = lambda: self.call("GET", f"/api/goals/{gid}")
+        until = lambda ok: next((True for _ in range(150) if ok() or time.sleep(0.1)), False)
+        resumer = subprocess.Popen([sys.executable, "-m", "decisions", "resumer", "run", "--no-update"], env=env,
+                                   stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        try:
+            self.assertEqual(resumer.stdout.readline()[:10], "[resumer] ")
+            time.sleep(0.3)
+            sid = self.call("POST", f"/api/goals/{gid}/steward/appoint", {
+                "agent": "claude-code", "machine": "mb", "cwd": work, "permissions": "plan"}, actor="me", expect=201)["steward"]["session_id"]
+            self.assertTrue(until(lambda: goal()["steward_state"]["status"] == "started"), goal()["steward_state"])
+            # A comment while it runs waits for it to end, and then resumes that same session.
+            self.call("POST", f"/api/goals/{gid}/comments", {"text": "And the newest"}, actor="me", expect=201)
+            self.assertTrue(until(lambda: goal()["steward_state"]["status"] == "waiting"), goal()["steward_state"])
+            self.assertTrue(until(lambda: len(ran()) == 1))
+            self.assertEqual(goal()["steward_state"]["status"], "waiting")
+            self.assertTrue(until(lambda: goal()["steward_state"]["status"] == "finished"), goal()["steward_state"])
+        finally:
+            resumer.terminate()
+            log = resumer.communicate(timeout=10)[0]
+        runs = ran()
+        self.assertEqual([(r[0], r[1], os.path.realpath(r[2]), r[4]) for r in runs],
+                         [(flag, sid, os.path.realpath(work), "plan") for flag in ("--session-id", "--resume")], log)
+        self.assertIn("appointed this session its steward", runs[0][3])
+        self.assertIn("And the newest", runs[1][3])
+        self.assertNotIn("appointed", runs[1][3])
+        self.assertIn("has no proof yet", runs[1][3])
+
+    def test_cli_a_session_tends_the_goals_it_creates_and_takes_on(self):
+        env = {k: v for k, v in os.environ.items() if k not in ("CLAUDE_CODE_SESSION_ID", "CODEX_THREAD_ID")} | {
+            "DECISIONS_URL": self.base, "PYTHONPATH": ROOT, "DECISIONS_MACHINE": "mb"}
+        decide = lambda *a, sid=None: subprocess.run([sys.executable, "-m", "decisions", *a], cwd=self.tmp, capture_output=True,
+                                                     text=True, env=env | ({"CLAUDE_CODE_SESSION_ID": sid} if sid else {}))
+        made = decide("goal", "create", "Ship it", "-q", "--permissions", "auto", sid="s1")
+        gid = made.stdout.strip()
+        self.assertRegex(gid, r"^G-\d+$")
+        self.assertIn("steward: resumes claude-code session s1 on mb", made.stderr)
+        goal = lambda: self.call("GET", f"/api/goals/{gid}")
+        self.assertEqual((goal()["steward"]["session_id"], goal()["steward"]["permissions"]), ("s1", "auto"))
+        decide("goal", "steward", gid, sid="s1")  # recorded again, it keeps what it was given
+        self.assertEqual(goal()["steward"]["permissions"], "auto")
+        self.call("POST", f"/api/goals/{gid}/comments", {"text": "Smaller"}, actor="me", expect=201)
+        took = decide("goal", "steward", gid, sid="s2")
+        self.assertIn("steward: resumes claude-code session s2", took.stdout, took.stderr)
+        self.assertIn("Smaller", took.stdout)
+        self.assertIn("steward: resumes claude-code session s2", decide("goal", "get", gid).stdout)
+        self.assertIn("isn't one", decide("goal", "steward", gid).stderr)
+        self.assertIn("no steward", decide("goal", "steward", gid, "--none").stdout)
+        self.assertIn("no steward: nobody hears", decide("goal", "get", gid).stdout)
+        self.assertIsNone(self.call("GET", f"/api/goals/{decide('goal', 'create', 'x', '-q').stdout.strip()}")["steward"])
+        there = decide("goal", "create", "y", "-q", "--cwd", ROOT, sid="s3").stdout.strip()
+        self.assertEqual(self.call("GET", f"/api/goals/{there}")["steward"]["cwd"], ROOT)
 
     def test_resumer_wakes_the_goals_session_with_the_proofs_result(self):
         work = os.path.join(self.tmp, "work")
@@ -3965,14 +4135,14 @@ class DecisionsTest(unittest.TestCase):
         gid = decide("goal", "create", "Ship it", "-q").stdout.strip()
         decide("goal", "proof", gid, "--command", "sh prove.sh", "--success", "`released` exists", "--script", "prove.sh")
         goal = lambda i=gid: self.call("GET", f"/api/goals/{i}")
-        self.assertEqual((goal()["proof"]["resume"]["session_id"], goal()["proof"]["resume"]["machine"],
-                          goal()["proof"]["resume_state"]), ("sess-g", "mb", {"status": "armed"}))
+        self.assertEqual((goal()["steward"]["session_id"], goal()["steward"]["machine"],
+                          goal()["steward_state"]), ("sess-g", "mb", {"status": "armed"}))
         agree = lambda i=gid: self.call("POST", f"/api/goals/{i}/proof/agree", {"hash": goal(i)["proof"]["hash"]},
                                         actor="me", expect=200)
         agree()
         # One record per wake-up: the prompt spans lines (it ends with the proof's output).
         lines = lambda: open(out).read().split("<<END>>\n")[:-1] if os.path.exists(out) else []
-        settled = lambda i=gid: next((True for _ in range(150) if goal(i)["proof"]["resume_state"]["status"]
+        settled = lambda i=gid: next((True for _ in range(150) if goal(i)["steward_state"]["status"]
                                       in ("finished", "failed", "skipped", "capped") or time.sleep(0.1)), False)
         start = lambda: subprocess.Popen(
             [sys.executable, "-m", "decisions", "resumer", "run", "--command",
@@ -3991,7 +4161,7 @@ class DecisionsTest(unittest.TestCase):
         for s in ("failed (exit 1", "failure 1 of 3 in a row", "Fix the work, not the proof", f"decide goal ready {gid}",
                   "Don't run `decide goal wait`", f"checking {gid}"):
             self.assertIn(s, lines()[0])
-        self.assertEqual(goal()["proof"]["resume_state"]["status"], "finished")
+        self.assertEqual(goal()["steward_state"]["status"], "finished")
 
         # Replaying the whole feed resumes nothing twice: the result was already acted on.
         resumer.terminate(); resumer.wait()
@@ -4010,7 +4180,7 @@ class DecisionsTest(unittest.TestCase):
         self.call("POST", f"/api/goals/{gid}/proof/run", actor="me", expect=201)
         self.assertTrue(waiter.communicate(timeout=30)[0].startswith("event: proof.failed"))
         self.assertTrue(settled())
-        self.assertEqual((goal()["proof"]["resume_state"]["status"], len(lines())), ("skipped", 1))
+        self.assertEqual((goal()["steward_state"]["status"], len(lines())), ("skipped", 1))
 
         # Passing: the goal is achieved and the session (its wait long over) is told to carry on.
         time.sleep(5.5)
@@ -4027,11 +4197,11 @@ class DecisionsTest(unittest.TestCase):
         other = self.goal("Elsewhere")["id"]
         self.call("PUT", f"/api/goals/{other}/proof", {
             "success": "x", "command": "x", "machine": "ci", "cwd": "/w",
-            "resume": {"session_id": "sess-e", "cwd": work, "agent": "claude-code", "machine": "mb"}}, expect=200)
+            "steward": {"session_id": "sess-e", "cwd": work, "agent": "claude-code", "machine": "mb"}}, expect=200)
         # It's first woken when the user agrees to the proof, and told to do the work.
         agree(other)
         self.assertTrue(settled(other))
-        self.assertEqual((goal(other)["proof"]["resume_state"]["status"], len(lines())), ("finished", 3))
+        self.assertEqual((goal(other)["steward_state"]["status"], len(lines())), ("finished", 3))
         self.assertTrue(lines()[2].startswith(f'sess-e|agreed|{other}|[decisions] {other} "Elsewhere": me agreed to '
                                               f'its proof `x`. Do the work now.'), lines())
         self.assertIn(f"decide goal ready {other}", lines()[2])
@@ -4040,14 +4210,14 @@ class DecisionsTest(unittest.TestCase):
             waited = self.goal(f"Waited for {n}")["id"]
             self.call("PUT", f"/api/goals/{waited}/proof", {
                 "success": "x", "command": "x", "machine": "ci", "cwd": "/w",
-                "resume": {"session_id": "sess-w", "cwd": work, "agent": "claude-code", "machine": "mb"}}, expect=200)
+                "steward": {"session_id": "sess-w", "cwd": work, "agent": "claude-code", "machine": "mb"}}, expect=200)
             waiter = subprocess.Popen([sys.executable, "-m", "decisions", "goal", "wait", waited, "--on", on,
                                        "--timeout", "5"], env=env | {"DECISIONS_ACTOR": "claude-code"}, cwd=work,
                                       stdout=subprocess.PIPE, text=True)
             time.sleep(0.5)
             agree(waited)
             self.assertTrue(settled(waited))
-            self.assertEqual((goal(waited)["proof"]["resume_state"]["status"], len(lines())), (status, 3 + n))
+            self.assertEqual((goal(waited)["steward_state"]["status"], len(lines())), (status, 3 + n))
             waiter.kill(); waiter.wait(); waiter.stdout.close()
         self.assertTrue(lines()[3].startswith("sess-w|agreed|"))
         for n in range(1, 5):
@@ -4056,7 +4226,7 @@ class DecisionsTest(unittest.TestCase):
             self.call("POST", f"/api/goals/{other}/proof/events", {"status": "failed", "request_seq": seq, "exit_code": 2},
                       actor="ci-resumer", expect=201)
             self.assertTrue(settled(other))
-            self.assertEqual((goal(other)["proof"]["resume_state"]["status"], len(lines())),
+            self.assertEqual((goal(other)["steward_state"]["status"], len(lines())),
                              ("finished" if n <= 3 else "capped", 4 + min(n, 3)), n)
         self.assertIn("failure 3 of 3 in a row. After this one you won't be resumed again", lines()[-1])
         self.assertTrue(lines()[-1].startswith("sess-e|failed|"))
@@ -4065,7 +4235,7 @@ class DecisionsTest(unittest.TestCase):
         theirs = self.goal("Theirs")["id"]
         self.call("PUT", f"/api/goals/{theirs}/proof", {
             "success": "x", "command": "x", "machine": "mb", "cwd": work,
-            "resume": {"session_id": "sess-t", "cwd": work, "agent": "claude-code", "machine": "desktop"}}, expect=200)
+            "steward": {"session_id": "sess-t", "cwd": work, "agent": "claude-code", "machine": "desktop"}}, expect=200)
         agree(theirs)
         self.call("POST", f"/api/goals/{theirs}/proof/ready", {}, expect=200)
         self.call("POST", f"/api/goals/{theirs}/proof/run", actor="me", expect=201)
@@ -4075,7 +4245,7 @@ class DecisionsTest(unittest.TestCase):
             time.sleep(0.1)
         time.sleep(0.5)
         resumer.terminate(); resumer.wait()
-        self.assertEqual((goal(theirs)["proof"]["run"]["status"], goal(theirs)["proof"]["resume_state"]["status"]),
+        self.assertEqual((goal(theirs)["proof"]["run"]["status"], goal(theirs)["steward_state"]["status"]),
                          ("failed", "pending"))
         self.assertEqual(len(lines()), 7)
 
@@ -4328,7 +4498,7 @@ class DecisionsTest(unittest.TestCase):
         d4 = self.create(resume=session("s3", "other"))["id"]
         gid = self.goal("Ship it")["id"]
         self.call("PUT", f"/api/goals/{gid}/proof", {"success": "released", "command": "./prove.sh", "machine": "mb",
-                                                     "resume": session("s1")}, expect=200)
+                                                     "steward": session("s1")}, expect=200)
         with mock.patch.object(st, "FEEDBACK_QUIET", 0):
             self.assertEqual(due(), [])
             # Decided, but the session hasn't heard yet.
@@ -5976,8 +6146,17 @@ class SchemaTest(unittest.TestCase):
             conn.execute(f"ALTER TABLE decisions DROP COLUMN {column}")
 
     @staticmethod
+    def before_stewards(conn):
+        """Take a database back to before version 12: the session to wake is the proof's `resume`."""
+        for gid, proof, steward in conn.execute("SELECT id, proof, steward FROM goals WHERE proof IS NOT NULL").fetchall():
+            old = json.loads(proof) | {"resume": json.loads(steward) if steward else None}
+            conn.execute("UPDATE goals SET proof=? WHERE id=?", (json.dumps(old), gid))
+        conn.execute("ALTER TABLE goals DROP COLUMN steward")
+
+    @staticmethod
     def before_checked_at(conn):
         """Take a database back to before version 11."""
+        SchemaTest.before_stewards(conn)
         conn.execute("ALTER TABLE goals DROP COLUMN checked_at")
 
     @staticmethod
@@ -6095,6 +6274,39 @@ class SchemaTest(unittest.TestCase):
         self.assertEqual([store.get_goal(g) for g in (outcome, *gids)], before)
         checked = dict(store.conn.execute("SELECT id, checked_at FROM goals").fetchall())
         self.assertEqual(checked, {outcome: None, gids[0]: before[1]["standard"]["since"], gids[1]: None})
+        fresh = sqlite3.connect(":memory:")
+        fresh.executescript(st.SCHEMA)
+        self.assertEqual(st.schema_differences(st.schema_structure(store.conn), st.schema_structure(fresh)), [])
+        self.assertTrue(store.verify_chain()["ok"])
+
+    def test_version_12_makes_the_session_of_a_proof_the_goals_steward(self):
+        from decisions import store as st
+        store = self.open()
+        session = {"session_id": "s1", "agent": "claude-code", "machine": "mb", "cwd": "/w", "permissions": "auto"}
+        owned, unowned, bare = (store.create_goal({"title": t}, "agent")["id"] for t in ("Owned", "Unowned", "No proof"))
+        for gid in (owned, unowned):
+            p = store.set_proof(gid, {"success": "it works", "command": "true", "machine": "mb"}, "agent")["proof"]
+        # As the versions before logged it: the session is in the proof, and in its event.
+        store.conn.execute("UPDATE goals SET steward=? WHERE id=?", (json.dumps(session), owned))
+        with store.tx():
+            store._event(None, "goal.told", "me", {"text": "nobody there"}, goal_id=owned)
+            store._event(None, "proof.retargeted", "agent", {"hash": p["hash"], "resume": session}, goal_id=owned)
+        store.agree_proof(owned, {"hash": p["hash"]}, "me")
+        before = [store.get_goal(g) for g in (owned, unowned, bare)]
+        self.before_stewards(store.conn)
+        store.conn.execute("PRAGMA user_version=11")
+        store.conn.close()
+        store = self.open()
+        self.assertEqual((store.schema_was, self.version()), (11, st.SCHEMA_VERSION))
+        self.assertEqual([store.get_goal(g) for g in (owned, unowned, bare)], before)
+        kept = store.get_goal(owned)
+        self.assertEqual((kept["steward"], kept["steward_state"]["status"], kept["steward_state"]["trigger"], bool(kept["proof"]["agreed"])),
+                         (session, "pending", "proof.agreed", True))
+        self.assertNotIn("resume", kept["proof"])
+        self.assertEqual([store.get_goal(g)["steward"] for g in (unowned, bare)], [None, None])
+        # What was said before that session came to own it was for nobody then, and doesn't wake it by itself now.
+        store.goal_resume_event(owned, {"status": "finished", "trigger_seq": kept["steward_state"]["trigger_seq"]}, "resumer")
+        self.assertEqual(store.get_goal(owned)["steward_state"]["status"], "finished")
         fresh = sqlite3.connect(":memory:")
         fresh.executescript(st.SCHEMA)
         self.assertEqual(st.schema_differences(st.schema_structure(store.conn), st.schema_structure(fresh)), [])

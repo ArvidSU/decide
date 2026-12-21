@@ -37,7 +37,7 @@ class Agent:
     mode_option: str = ""   # how to give a session its permissions, in place of {mode} in the commands
     # how to let a session use tools its permissions alone don't, in place of {allow}; none if the agent has no such rules
     allow_option: str = ""
-    # headless, a new session for a standard's change of condition; gets $RESUME_PROMPT, $RESUME_CWD, and
+    # headless, a new session, for a standard's change of condition or as a goal's steward; gets $RESUME_PROMPT, $RESUME_CWD, and
     # $RESUME_SESSION_ID when the agent takes the new session's id up front
     start_command: str = ""
 
@@ -220,6 +220,11 @@ def _transcripts(agent: str, session_id: str) -> list[str]:
         home = os.environ.get("CODEX_HOME") or os.path.expanduser("~/.codex")
         return glob.glob(os.path.join(glob.escape(home), "sessions", "*", "*", "*", f"*{glob.escape(session_id)}.jsonl"))
     return []
+
+
+def has_transcript(agent: str, session_id: str) -> bool:
+    """Whether the session has run on this machine, and can be resumed."""
+    return bool(_transcripts(agent, session_id))
 
 
 ACTIVITY_TAIL = 1 << 20  # bytes at the end of a transcript to look at for what the session did last
@@ -496,8 +501,8 @@ def _fill(a: Agent, command: str, dirs: list[str] | None, permissions: str | Non
 
 def start_command(agent: str, overrides: dict[str, str] | None = None, dirs: list[str] | None = None,
                   permissions: str | None = None, allow: list[str] | None = None) -> str | None:
-    """The headless command that starts a new session, for a standard: like resume_command, without a session to
-    pick up."""
+    """The headless command that starts a new session, for a standard or as a goal's steward: like resume_command,
+    without a session to pick up."""
     if overrides and agent in overrides:
         return overrides[agent]
     a = AGENTS.get(agent)

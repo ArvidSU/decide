@@ -243,17 +243,20 @@ const fail = (e) => toast(e.message || String(e), { error: true });
 // In-page replacement for prompt()/confirm(). Resolves to the field's text ("" without a field),
 // or null when dismissed. `body` is HTML. With `choices` ([{value, label}]) the field is a select.
 // With `multiline` it is a textarea, where Enter starts a new line and ⌘↵ confirms. `fields`
-// ([{name, label, value, placeholder, type, multiline, required}]) asks for several, and resolves to {name: text};
+// ([{name, label, value, placeholder, type, multiline, required, choices, suggest, hint}]) asks for several, and resolves
+// to {name: text}; `choices` can be a function of the other fields' values, and `suggest` is a list to pick text from.
 // `onDraft` then gets that on every edit, for a caller that keeps what was typed when the dialog is dismissed.
 function ask({ title, body = "", field, value = "", placeholder = "", type = "text", multiline = false, fields, onDraft, ok = "OK", cancel = "Cancel", danger = false, choices }) {
   const single = !fields;
   if (single) fields = field !== undefined ? [{ name: "v", label: field, value, placeholder, type, multiline, choices }] : [];
   const long = fields.some((f) => f.multiline);
+  const optionsOf = (f, now) => (typeof f.choices === "function" ? f.choices(now) : f.choices)
+    .map((c) => `<option value="${esc(c.value)}" ${c.value === now[f.name] ? "selected" : ""}>${esc(c.label)}</option>`).join("");
   const control = (f) => {
-    const attrs = `class="input" name="${esc(f.name)}" placeholder="${esc(f.placeholder || "")}" ${f.required ? "required" : ""}`;
-    if (f.choices) return `<select class="input" name="${esc(f.name)}">${f.choices.map((c) => `<option value="${esc(c.value)}" ${c.value === f.value ? "selected" : ""}>${esc(c.label)}</option>`).join("")}</select>`;
+    const attrs = `class="input" name="${esc(f.name)}" placeholder="${esc(f.placeholder || "")}" ${f.required ? "required" : ""} ${f.pattern ? `pattern="${esc(f.pattern)}" title="${esc(f.title || "")}"` : ""} ${f.suggest?.length ? `list="dlg-${esc(f.name)}"` : ""}`;
+    if (f.choices) return `<select class="input" name="${esc(f.name)}">${optionsOf(f, Object.fromEntries(fields.map((x) => [x.name, x.value])))}</select>`;
     if (f.multiline) return `<textarea ${attrs} rows="6">${esc(f.value || "")}</textarea>`;
-    return `<input ${attrs} type="${f.type || "text"}" value="${esc(f.value || "")}" autocomplete="off">`;
+    return `<input ${attrs} type="${f.type || "text"}" value="${esc(f.value || "")}" autocomplete="off">${f.suggest?.length ? `<datalist id="dlg-${esc(f.name)}">${f.suggest.map((x) => `<option value="${esc(x)}"></option>`).join("")}</datalist>` : ""}`;
   };
   return new Promise((done) => {
     const dlg = document.createElement("dialog");
@@ -262,7 +265,7 @@ function ask({ title, body = "", field, value = "", placeholder = "", type = "te
     dlg.innerHTML = `<form method="dialog">
       <h3 id="dlg-title">${esc(title)}</h3>
       ${body ? `<div class="dialog-body">${body}</div>` : ""}
-      ${fields.map((f) => `<label class="dialog-field">${esc(f.label)}${control(f)}</label>`).join("")}
+      ${fields.map((f) => `<label class="dialog-field">${esc(f.label)}${control(f)}${f.hint ? `<span class="field-hint">${f.hint}</span>` : ""}</label>`).join("")}
       <div class="dialog-actions">
         ${cancel ? `<button type="button" class="btn" data-close>${esc(cancel)}</button>` : ""}
         <button class="btn ${danger ? "danger-fill" : "primary"}" value="ok" ${long ? `aria-keyshortcuts="Meta+Enter Control+Enter"` : ""}>${esc(ok)}${long ? `<span class="kbd" aria-hidden="true">⌘↵</span>` : ""}</button></div>
@@ -272,6 +275,8 @@ function ask({ title, body = "", field, value = "", placeholder = "", type = "te
     const text = (f) => form.elements[f.name].value.trim();
     const values = () => Object.fromEntries(fields.map((f) => [f.name, text(f)]));
     if (onDraft) form.addEventListener("input", () => onDraft(values()));
+    form.addEventListener("change", (e) => fields.filter((f) => typeof f.choices === "function" && f.name !== e.target.name)
+      .forEach((f) => { form.elements[f.name].innerHTML = optionsOf(f, values()); }));
     const input = dlg.querySelector("input, select, textarea");
     dlg.querySelector("[data-close]")?.addEventListener("click", () => dlg.close());
     if (long) dlg.addEventListener("keydown", (e) => {
@@ -1160,7 +1165,7 @@ const HOOK_EVENTS = {
   "Activity": { "decision.created": "Created", "decision.updated": "Edited or deadline moved", "decision.reminded": "Still undecided: high priority reminder", "decision.told": "Commented for the agent", "attributes.requested": "Attributes requested" },
   "Options": { "options.added": "Options added", "options.suggested": "Options suggested", "options.updated": "Options updated", "options.excluded": "Options ruled out" },
   "Dependencies": { "decision.unblocked": "Unlocked: what it waited on is settled", "dependency.changed": "Something it depends on changed", "dependency.edited": "Something it depends on was edited while open" },
-  "Goals": { "goal.created": "Goal created", "goal.updated": "Goal edited", "goal.achieved": "Goal achieved", "goal.abandoned": "Goal abandoned", "goal.reactivated": "Goal active again", "goal.told": "Commented for the agent" },
+  "Goals": { "goal.created": "Goal created", "goal.updated": "Goal edited", "goal.achieved": "Goal achieved", "goal.abandoned": "Goal abandoned", "goal.reactivated": "Goal active again", "goal.told": "Commented for the agent", "steward.appointed": "Steward appointed", "steward.set": "A session took the goal on", "steward.removed": "Steward removed" },
   "Proof": { "proof.proposed": "Proof proposed", "proof.changed": "Proof changed", "proof.agreed": "Proof agreed on", "proof.ready": "Flagged ready to prove", "proof.requested": "Proof asked for", "proof.ran": "Result waiting for a verdict", "proof.passed": "Proof passed", "proof.failed": "Proof failed" },
 };
 
@@ -1850,7 +1855,7 @@ function heldParts(w, agent) {
 function leashHtml(r) {
   const claude = r.agent === "claude-code", allow = [...(claude ? ["Bash(decide:*)"] : []), ...(r.allow || [])];
   const fallback = { "claude-code": "acceptEdits", codex: "workspace-write" }[r.agent];
-  const mode = r.permissions ? `<code>${esc(r.permissions)}</code>${r.permissions_set ? ", set by the agent" : ", as the session had them"}`
+  const mode = r.permissions ? `<code>${esc(r.permissions)}</code>${r.permissions_set ? ", set by the agent" : r.appointed ? ", as you set them" : ", as the session had them"}`
     : fallback ? `<code>${fallback}</code>, the default` : "whatever the resumer's command gives it";
   return `${mode}${allow.length ? ` · also allowed: ${allow.map((x) => `<code>${esc(x)}</code>`).join(", ")}` : ""}`;
 }
@@ -2796,12 +2801,13 @@ async function loadGoal(id) {
     api("GET", `/api/goals/${id}/events`),
     api("GET", `/api/graph?focus=${encodeURIComponent(id)}`),
   ]);
-  let resumer = null;
-  if (g.proof) try { resumer = await api("GET", `/api/resumer?machine=${encodeURIComponent(g.proof.machine)}`); } catch {}
+  const resumerOn = (x) => x ? api("GET", `/api/resumer?machine=${encodeURIComponent(x.machine)}`).catch(() => null) : null;
+  const [resumer, stewardResumer] = await Promise.all([resumerOn(g.proof), resumerOn(g.steward)]);
   if (seq !== loadSeq) return;
   if (S.goal?.id !== g.id) S.editingGoal = S.addingTag = false;
   S.goal = g;
   S.goalResumer = resumer;
+  S.stewardResumer = stewardResumer;
   S.goalEvents = ev.events;
   S.goalGraph = graph;
   renderGoal();
@@ -2817,7 +2823,8 @@ function issueChangeText([was, now] = [[], []]) {
 }
 
 const GOAL_EVENT_ICONS = { "goal.created": "sparkle", "goal.updated": "pencil", "goal.achieved": "check", "goal.abandoned": "ban", "goal.retired": "ban", "goal.reactivated": "rotate", "goal.commented": "message", "goal.told": "send", "proof.requested": "play", "proof.started": "play", "proof.passed": "check", "proof.failed": "ban",
-  "standard.unchecked": "help", "standard.holding": "check-circle", "standard.notice": "eye", "standard.breached": "ban", "standard.started": "play", "standard.session_ended": "check", "standard.start_failed": "ban", "standard.start_waits": "clock" };
+  "standard.unchecked": "help", "standard.holding": "check-circle", "standard.notice": "eye", "standard.breached": "ban", "standard.started": "play", "standard.session_ended": "check", "standard.start_failed": "ban", "standard.start_waits": "clock",
+  "steward.set": "terminal", "steward.updated": "terminal", "steward.appointed": "terminal", "steward.removed": "ban" };
 const goalEventIcon = (e) => GOAL_EVENT_ICONS[e.type] || EVENT_ICONS[e.type] || (e.type.startsWith("proof.") ? "shield" : "sparkle");
 const goalEventTone = (e) => ["goal.achieved", "proof.passed", "standard.holding"].includes(e.type) ? "resolved"
   : ["goal.abandoned", "proof.failed", "resume.failed", "standard.breached", "standard.start_failed"].includes(e.type) ? "bad" : "";
@@ -2867,14 +2874,18 @@ function goalEventText(e) {
       : "start" in x && !x.resume ? (x.start ? `made it start ${esc(x.start.agent)} sessions in <code>${esc(x.start.cwd || "~")}</code> when it's ${esc(x.start.on.join(" or "))}, with permissions ${leashHtml(x.start)}` : "made it start no sessions")
       : "start" in x ? `changed the sessions it wakes or starts${x.start ? `: a new ${esc(x.start.agent)} session when it's ${esc(x.start.on.join(" or "))}, with permissions ${leashHtml(x.start)}` : ": it starts none"}`
       : `made the ${esc(x.resume?.agent || "agent")} session <code>${esc(x.resume?.session_id || "")}</code> the one to tell how it goes`;
-    case "resume.started": return "started resuming the agent session";
+    case "steward.set": return `took the goal on: the ${esc(x.steward.agent)} session <code>${esc(x.steward.session_id.slice(0, 8))}</code> on ${esc(x.steward.machine)} is its steward${x.previous ? `, after <code>${esc(x.previous.slice(0, 8))}</code>` : ""}`;
+    case "steward.updated": return `changed what the steward has: it works in <code>${esc(x.steward.cwd || "~")}</code>, with permissions ${leashHtml(x.steward)}`;
+    case "steward.appointed": return `appointed a new ${esc(x.steward.agent)} session its steward, in <code>${esc(x.steward.cwd)}</code> on ${esc(x.steward.machine)}, with permissions ${leashHtml({ ...x.steward, appointed: false, permissions_set: false }).replace(", as the session had them", "")}`;
+    case "steward.removed": return "removed its steward";
+    case "resume.started": return "started the steward's session on it";
     case "resume.queued": return "queued the message in the open Codex thread";
-    case "resume.finished": return "resumed the agent session";
-    case "resume.failed": return `couldn't resume the agent session${quote(x.error || (x.exit_code != null ? `exit ${x.exit_code}` : ""))}`;
+    case "resume.finished": return "told the steward";
+    case "resume.failed": return `couldn't start the steward's session${quote(x.error || (x.exit_code != null ? `exit ${x.exit_code}` : ""))}`;
     case "resume.skipped": return `left it to the live session to hear${quote(x.reason)}`;
-    case "resume.waiting": return `held off resuming the agent session${quote(x.reason)}`;
-    case "resume.manual": return "resumed the agent session by hand";
-    case "resume.requested": return `asked for the agent session to be resumed again${quote(x.note)}`;
+    case "resume.waiting": return `held off waking the steward${quote(x.reason)}`;
+    case "resume.manual": return "told the steward by hand";
+    case "resume.requested": return `asked for the steward to be woken again${quote(x.note)}`;
     default: return esc(e.type);
   }
 }
@@ -2889,36 +2900,88 @@ function goalStatusHtml(g) {
     <button class="btn small" data-action="goal-status" data-status="active">${icon("rotate", 14)}Reactivate</button></div>`;
 }
 
-// After the proof was agreed to or has run: is the agent session that owns the goal being told? It's woken by
-// the resumer on its own machine, like a decision's requester (resumeHtml), with a cap on failures in a row.
-function proofResumeHtml(p) {
-  const st = p.resume_state, r = p.resume;
-  if (!r || !st || st.status === "armed") return "";
-  const agent = esc(r.agent), failed = st.trigger === "proof.failed", agreed = st.trigger === "proof.agreed", told = st.trigger === "goal.told";
-  const copyBtn = `<button class="btn small" data-action="goal-copy-resume">${icon("terminal", 14)}${p.resume_command ? "Copy resume command" : "Copy session ID"}</button>`;
+// The goal's steward: the one session that's woken when the user agrees to the proof, when it has run, and with their
+// comments. It says whether anybody listens, and where the latest news to it stands: like a decision's requester
+// (resumeHtml), it's woken by the resumer on its own machine, with a cap on failures in a row.
+function stewardHtml(g) {
+  const r = g.steward, st = g.steward_state, active = g.status === "active";
+  const appointBtn = (primary) => `<button class="btn small ${primary ? "primary" : "ghost"}" data-action="steward-appoint" title="Start a new agent session that tends this goal">${icon(primary ? "play" : "rotate", 14)}${primary ? "Appoint a steward…" : "Appoint another…"}</button>`;
+  if (!r) return !active ? "" : `<section class="block steward"><div class="block-head"><h2>Steward</h2></div>
+    <div class="callout warn" style="margin-top:0">${icon("help", 18)}
+      <div class="callout-main"><div><strong class="c-title">Nobody is listening</strong> <span class="muted">· No agent session is on this goal, so nobody ${g.proof && !g.proof.agreed ? "starts when you agree to its proof, or " : ""}answers your comments. Appoint one, or give an agent session ${esc(g.id)}: it takes the goal on with <code>decide goal steward ${esc(g.id)}</code>.</span></div></div>
+      <div class="callout-actions">${appointBtn(true)}</div></div></section>`;
+  const agent = esc(r.agent), rs = S.stewardResumer || {}, where = `the ${agent} session on ${esc(r.machine)}`;
+  const news = { "proof.failed": "that the proof failed", "proof.passed": "that the proof passed", "proof.agreed": "that you agreed to the proof", "goal.told": "your comment" }[st.trigger] || "the news";
+  const doing = { "proof.failed": "fixing what failed", "proof.passed": "carrying on after the proof passed", "proof.agreed": "doing the work you agreed to", "goal.told": "working on your comment" }[st.trigger] || "working on it";
+  const born = st.trigger === "steward.appointed";
+  const copyBtn = `<button class="btn small" data-action="goal-copy-resume">${icon("terminal", 14)}${g.steward_command ? "Copy resume command" : "Copy session ID"}</button>`;
   const stale = st.status === "pending" && Date.now() - new Date(st.since).getTime() > 60000;
-  let text = "", actions = "";
+  let cls = "", ic = "terminal", title, text = "", actions = "";
   switch (st.status) {
+    case "armed":
+      title = "Listening"; ic = "check-circle"; cls = "ok";
+      text = `${where[0].toUpperCase()}${where.slice(1)} hears when you agree to the proof, how it goes, and what you send it.`;
+      break;
     case "pending":
-      if (stale) { text = `<strong>The ${agent} session on ${esc(r.machine)} hasn't been told.</strong> Is that machine's resumer running?${requestedText(st)}`; actions = againBtn(S.goal.id, st) + " " + copyBtn; }
-      else text = `Telling the ${agent} session${st.requested ? " again" : told ? " your comment" : failed ? " to fix it" : agreed ? " to start" : " to carry on"}…${requestedText(st)}`;
+      if (stale || !rs.online) { cls = "warn"; ic = "clock"; title = born ? "Not started yet" : "Not told yet"; text = `${where[0].toUpperCase()}${where.slice(1)} ${born ? "starts" : `hears ${news}`} when that machine's resumer picks it up.${requestedText(st)}`; actions = againBtn(g.id, st) + (born ? "" : copyBtn); }
+      else { ic = "play"; title = born ? "Starting…" : "Waking…"; text = `${born ? `Starting ${where}` : `Telling ${where} ${news}${st.requested ? " again" : ""}`}.${requestedText(st)}`; }
       break;
     case "waiting": {
       const w = waitingText(st, agent);
-      text = `<strong>Telling the ${agent} session waits.</strong> ${w.text}`;
-      if (w.live) actions = `<button class="btn small" data-action="goal-copy-prompt">${icon("copy", 14)}Copy message</button> <button class="btn small ghost" data-action="goal-mark-resumed">Mark resumed</button>`;
+      cls = "warn"; ic = "clock"; title = "Waits to be told"; text = w.text;
+      if (w.live) actions = `<button class="btn small primary" data-action="goal-copy-prompt">${icon("copy", 14)}Copy message</button><button class="btn small ghost" data-action="goal-mark-resumed">Mark resumed</button>`;
       break;
     }
-    case "started": text = `The ${agent} session is ${told ? "working on your comment" : failed || agreed ? "working on it" : "carrying on"}, resumed ${ago(st.since)}.`; break;
-    case "queued": text = queuedText(st); break;
-    case "finished": text = `The ${agent} session was told ${ago(st.since)}.`; break;
-    case "failed": text = `<strong>Resuming the ${agent} session failed</strong> ${ago(st.since)}${st.detail?.error ? `: ${esc(st.detail.error)}` : ""}. Resume it again, or tell it yourself.`; actions = againBtn(S.goal.id, st) + " " + copyBtn; break;
-    case "skipped": text = `The ${agent} session heard it live.`; break;
-    case "manual": text = `You resumed the ${agent} session yourself ${ago(st.since)}.`; break;
-    case "held": { const h = heldParts(st.wait, agent); text = `<strong>${h.title}.</strong> ${h.text}`; actions = h.actions || ""; break; }
-    case "capped": text = `<strong>The ${agent} session wasn't told:</strong> the proof has failed ${st.failures} times in a row, and the agent is woken for at most ${st.max_failures}. Look into it, or resume it anyway; a new proof or a pass starts the count over.`; actions = againBtn(S.goal.id, st, false) + " " + copyBtn; break;
+    case "started": ic = "play"; title = "Working"; text = born ? `You appointed it: ${where} started ${ago(st.since)}.` : `${where[0].toUpperCase()}${where.slice(1)} is ${doing}, since ${ago(st.since)}.`; break;
+    case "queued": title = "Queued in Codex"; text = queuedText(st); break;
+    case "finished": cls = "ok"; ic = "check-circle"; title = "Listening"; text = `${where[0].toUpperCase()}${where.slice(1)} ${born ? "read up on the goal" : `heard ${news}`} ${ago(st.since)}, and is woken by the next thing that happens.`; break;
+    case "failed": cls = "bad"; ic = "ban"; title = born ? "Couldn't start" : "Couldn't be woken"; text = `${where[0].toUpperCase()}${where.slice(1)} failed ${ago(st.since)}${st.detail?.error ? `: ${esc(st.detail.error)}` : ""}. ${born ? "Try again, or appoint another." : `It may not have heard ${news}.`}`; actions = againBtn(g.id, st) + copyBtn; break;
+    case "skipped": cls = "ok"; ic = "check-circle"; title = "Listening"; text = `${where[0].toUpperCase()}${where.slice(1)} heard ${news} live.`; break;
+    case "manual": cls = "ok"; ic = "check-circle"; title = "Listening"; text = `You told ${where} yourself ${ago(st.since)}.`; break;
+    case "held": { const h = heldParts(st.wait, agent); cls = h.cls || ""; ic = h.ic || "clock"; title = h.title; text = h.text; actions = h.actions || ""; break; }
+    case "capped": cls = "bad"; ic = "ban"; title = "Not told"; text = `The proof has failed ${st.failures} times in a row, and an agent is woken for at most ${st.max_failures}. Look into it, or resume it anyway; a new proof or a pass starts the count over.`; actions = againBtn(g.id, st, false) + copyBtn; break;
   }
-  return `${text} ${sessionLink(r, "Session history")}${actions ? ` ${actions}` : ""}${progressHtml(st.status === "held" ? st.wait.resume_state : st)}`;
+  // Nothing left to tell it, but what comes next can't reach it.
+  if (title === "Listening" && !rs.online) { cls = "warn"; ic = "clock"; title = "Not reachable now"; text += ` What you agree to and write here waits until that machine's resumer is back.`; }
+  return `<section class="block steward"><div class="block-head"><h2>Steward</h2><span class="spacer"></span>
+      ${active ? appointBtn(false) : ""}<button class="btn small ghost danger" data-action="steward-remove">Remove</button></div>
+    <div class="callout ${cls}" style="margin-top:0">${icon(ic, 18)}
+      <div class="callout-main"><div><strong class="c-title">${title}</strong> <span class="muted">· ${text}</span></div>${progressHtml(st.status === "held" ? st.wait.resume_state : st)}</div>
+      ${actions ? `<div class="callout-actions">${actions}</div>` : ""}</div>
+    <details class="steward-more"><summary>Where it works, and what it may do</summary><dl class="kv">
+      <dt>Session</dt><dd>${sessionLink(r, `<code>${esc(r.session_id.slice(0, 8))}</code>`)} · ${r.appointed ? "you appointed it" : "it took the goal on"}</dd>
+      <dt>Runs on</dt><dd>${esc(r.machine)} · ${resumerState(rs, "resumer ")}</dd>
+      ${r.cwd ? `<dt>Works in</dt><dd><code>${esc(r.cwd.replace(/^\/(Users|home)\/[^/]+/, "~"))}</code></dd>` : ""}
+      <dt>Permissions</dt><dd>${leashHtml(r)}</dd></dl></details>
+  </section>`;
+}
+
+// What a session the user starts may do, the usual one first. Nobody watches it, so it's said in words.
+const APPOINT_MODES = {
+  "claude-code": [["acceptEdits", "Edit files in its folder, and run decide (acceptEdits)"], ["auto", "Also what Claude's safety check lets through (auto)"], ["bypassPermissions", "Anything, without asking (bypassPermissions)"]],
+  codex: [["workspace-write", "Edit files and run commands in its folder (workspace-write)"], ["danger-full-access", "Anything, without asking (danger-full-access)"], ["read-only", "Only read (read-only)"]],
+};
+
+// The user picks where a new steward works and what it may do; the resumer on that machine starts it.
+async function appointSteward(g) {
+  let places, resumers;
+  try { [{ places }, { resumers }] = await Promise.all([api("GET", `/api/goals/${g.id}/steward/places`), api("GET", "/api/resumer")]); }
+  catch (e) { return toast(e.message || String(e), { error: true }); }
+  if (!resumers?.length) return ask({ title: "No machine to start it on", ok: "Close", cancel: "",
+    body: `<p>A new session is started by a resumer, and none has checked in since the server started. Run <code>decide resumer run</code> on the machine it should work on.</p>` });
+  const known = places.filter((p) => resumers.some((x) => x.machine === p.machine));
+  const first = known.find((p) => resumers.find((x) => x.machine === p.machine).online) || known[0]
+    || { machine: (resumers.find((x) => x.online) || resumers[0]).machine, agent: "claude-code", cwd: "" };
+  const v = await ask({ title: `Appoint a steward for ${g.id}`, ok: "Appoint", fields: [
+      { name: "machine", label: "Machine", value: first.machine, choices: resumers.map((x) => ({ value: x.machine, label: x.online ? x.machine : `${x.machine} (offline: starts when it's back)` })) },
+      { name: "agent", label: "Agent", value: first.agent, choices: Object.keys(APPOINT_MODES).map((x) => ({ value: x, label: x })) },
+      { name: "cwd", label: "Folder it works in", value: first.cwd, required: true, pattern: "/.*", title: "A full path on that machine, like /Users/me/project", placeholder: "/Users/me/project",
+        suggest: [...new Set(places.map((p) => p.cwd))], hint: first.why ? `Suggested: ${esc(first.why)}.` : "" },
+      { name: "permissions", label: "What it may do, with nobody watching", value: first.permissions || APPOINT_MODES[first.agent][0][0],
+        choices: ({ agent }) => APPOINT_MODES[agent].map(([value, label]) => ({ value, label })) }],
+    body: `<p>A new agent session starts now${g.steward ? "," : " and"} reads up on the goal${g.steward ? ` and takes over from the ${esc(g.steward.agent)} session on ${esc(g.steward.machine)}` : ""}. After that it's woken when you agree to the proof, when the proof has run, and with your comments.</p>` });
+  if (!v) return;
+  return goalAct(() => api("POST", `/api/goals/${g.id}/steward/appoint`, v), "Appointed");
 }
 
 // What a proof that waits to be agreed on changed, as diffs against the version last agreed on (or else the one
@@ -3076,8 +3139,6 @@ function proofHtml(g) {
   const can = p.agreed && p.ready && !p.busy && !p.awaiting_verdict;
   // A judged proof without a command has nothing to run: you judge what the agent shows.
   if (p.command) action += `<button class="btn small ${can ? "primary" : ""}" data-action="proof-run" ${can ? "" : `disabled title="${esc(why)}"`}>${icon("play", 14)}${run?.status === "passed" ? "Prove again" : "Prove it"}</button>`;
-  const told = proofResumeHtml(p);
-  if (told) text += ` ${told}`;
   const online = resumerState(rs, "resumer ");
   return `<section class="block proof"><div class="block-head"><h2>Proof</h2><span class="count" title="${esc(p.hash)}: identifies exactly what was agreed on">sha256 ${esc(p.hash.slice(0, 12))}</span><span class="spacer"></span>
       <button class="btn small ghost danger" data-action="proof-remove" ${p.busy ? "disabled" : ""}>Remove</button></div>
@@ -3095,7 +3156,6 @@ function proofHtml(g) {
       <dt>Runs on</dt><dd>${esc(p.machine)} · ${online}</dd>
       ${p.cwd ? `<dt>Directory</dt><dd><code>${esc(p.cwd.replace(/^\/(Users|home)\/[^/]+/, "~"))}</code></dd>` : ""}
       <dt>Gives up after</dt><dd>${p.timeout >= 120 ? `${Math.round(p.timeout / 60)} minutes` : `${p.timeout} seconds`}</dd>
-      ${p.resume ? `<dt>Wakes</dt><dd>the ${esc(p.resume.agent)} session on ${esc(p.resume.machine)} that proposed it or did the work · ${sessionLink(p.resume, "Session")}<br>Permissions: ${leashHtml(p.resume)}</dd>` : ""}
       <dt>Agreed</dt><dd>${p.agreed ? `by ${esc(p.agreed.by)} ${ago(p.agreed.at)}` : "not yet"}</dd></dl>
     ${p.scripts.map((f) => `<details class="proof-script"><summary><code>${esc(f.path)}</code> <span class="muted">· sha256 ${esc(f.sha256.slice(0, 12))} · only runs while unchanged</span></summary><pre>${esc(f.content)}</pre></details>`).join("")}
   </section>`;
@@ -3172,7 +3232,6 @@ function standardHtml(g) {
       ${p.start ? `<dt>It may use</dt><dd>${leashHtml(p.start)}</dd>${p.start.cwd ? `<dt>It works in</dt><dd><code>${esc(p.start.cwd.replace(/^\/(Users|home)\/[^/]+/, "~"))}</code></dd>` : ""}
       <dt>It's told</dt><dd>${startToldHtml(p.start)}</dd>` : ""}
       <dt>Gives up after</dt><dd>${p.timeout >= 120 ? `${Math.round(p.timeout / 60)} minutes` : `${p.timeout} seconds`}</dd>
-      ${p.resume ? `<dt>Wakes</dt><dd>the ${esc(p.resume.agent)} session on ${esc(p.resume.machine)} that proposed it or did the work · ${sessionLink(p.resume, "Session")}<br>Permissions: ${leashHtml(p.resume)}</dd>` : ""}
       <dt>Agreed</dt><dd>${p.agreed ? `by ${esc(p.agreed.by)} ${ago(p.agreed.at)}` : "not yet"}</dd></dl>
     ${p.scripts.map((f) => `<details class="proof-script"><summary><code>${esc(f.path)}</code> <span class="muted">· sha256 ${esc(f.sha256.slice(0, 12))} · only runs while unchanged</span></summary><pre>${esc(f.content)}</pre></details>`).join("")}
   </section>`;
@@ -3220,6 +3279,7 @@ function renderGoal() {
     ${head}
     ${goalStatusHtml(g)}
     ${waitsHtml(g)}
+    ${stewardHtml(g)}
     ${proofHtml(g)}
     <div class="cols goal-cols">
       <section class="block"><div class="block-head"><h2>Serves</h2><span class="spacer"></span>
@@ -3241,7 +3301,7 @@ function renderGoal() {
     ${S.goalGraph.nodes.length > 1 ? `<section class="block"><div class="block-head"><h2>On the map</h2><span class="count">what it serves, and everything working toward it</span><span class="spacer"></span>
         <a class="btn small ghost" href="/map?focus=${esc(g.id)}" data-nav>${icon("map", 14)}Open in the map</a></div>${mapHtml(S.goalGraph, { focus: g.id })}</section>` : ""}
     <section class="block"><div class="block-head"><h2>Activity</h2><span class="count">${S.goalEvents.length} event${S.goalEvents.length === 1 ? "" : "s"} · tamper-evident</span></div>
-      ${composerHtml("goal", g.proof?.resume ? "" : `<p class="section-note">No agent session owns this goal yet (it gets one by proposing a proof), so only an agent waiting on it live hears what you send.</p>`)}
+      ${composerHtml("goal", g.steward ? "" : `<p class="section-note">This goal has no steward, so only an agent waiting on it live hears what you send now. One you appoint later reads it.</p>`)}
       <ul class="timeline">${[...S.goalEvents].reverse().map((e) => `<li>
         <span class="ic ${goalEventTone(e)}">${icon(goalEventIcon(e), 14)}</span>
         <div class="ev"><span class="who">${esc(e.actor)}</span> <span class="what">${goalEventText(e)}</span><span class="when" title="${esc(fullTime(e.ts))}">${ago(e.ts)}</span>
@@ -3773,15 +3833,22 @@ document.addEventListener("click", async (e) => {
         v.why === "proof" ? "Failed: the agent proposes the proof anew" : "Failed: the agent fixes it");
     }
     case "goal-copy-prompt": {
-      const st = S.goal.proof.resume_state;
+      const st = S.goal.steward_state;
       await copy(st.detail.prompt, "message");
       toast(`Copied. Paste it into the session in ${st.detail.live.client}.`, { undo: () => markGoalResumed(), undoLabel: "Mark resumed" });
       return;
     }
     case "goal-mark-resumed": return markGoalResumed();
     case "goal-copy-resume": {
-      const p = S.goal.proof;
-      return p.resume_command ? copy(p.resume_command, "resume command") : copy(p.resume.session_id, "session ID");
+      const g = S.goal;
+      return g.steward_command ? copy(g.steward_command, "resume command") : copy(g.steward.session_id, "session ID");
+    }
+    case "steward-appoint": return appointSteward(S.goal);
+    case "steward-remove": {
+      const g = S.goal;
+      const ok = await ask({ title: `Remove ${g.id}'s steward?`, ok: "Remove", danger: true,
+        body: `<p>The ${esc(g.steward.agent)} session isn't told about this goal any more: nobody hears that you agree to its proof, or answers your comments. If it's working now, it isn't stopped.</p>` });
+      return ok === null ? undefined : goalAct(() => api("DELETE", `/api/goals/${g.id}/steward`), "Removed");
     }
     case "proof-remove": {
       const ok = await ask({ title: `Remove ${S.goal.id}'s proof?`, body: `<p>The log keeps what was agreed on and every run.</p>`, ok: "Remove proof", danger: true });
@@ -3848,7 +3915,7 @@ async function addDependency() {
 
 function markGoalResumed() {
   const g = S.goal;
-  return goalAct(() => api("POST", `/api/goals/${g.id}/resume-events`, { status: "manual", trigger_seq: g.proof.resume_state?.trigger_seq }), "Marked as resumed");
+  return goalAct(() => api("POST", `/api/goals/${g.id}/resume-events`, { status: "manual", trigger_seq: g.steward_state?.trigger_seq }), "Marked as resumed");
 }
 // Has the resumer on the session's machine wake it again with the latest news (`decide resume`).
 async function resumeAgain(id, seq) {
@@ -3960,7 +4027,7 @@ setInterval(async () => {
     if (S.d && running(S.d.resume_state)) {
       const d = await api("GET", `/api/decisions/${S.d.id}`);
       if (S.d?.id === d.id) { S.d.resume_state = d.resume_state; setHtml($("#resume-card"), resumeHtml(S.d)); }
-    } else if (S.goal && running(S.goal.proof?.resume_state)) await loadGoal(S.goal.id);
+    } else if (S.goal && running(S.goal.steward_state)) await loadGoal(S.goal.id);
     else if (S.session && location.pathname.startsWith("/s/") && S.session.state === "working") await loadSession(S.session.session_id);
   } catch {}
 }, 20000);
