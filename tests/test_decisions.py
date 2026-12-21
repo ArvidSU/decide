@@ -2711,7 +2711,8 @@ class DecisionsTest(unittest.TestCase):
         p = self.call("POST", f"/api/goals/{gid}/proof/ready", {"note": "released 1.4"}, expect=200)["proof"]
         self.assertEqual((p["ready"]["by"], p["ready"]["note"]), ("agent", "released 1.4"))
         self.assertEqual(self.call("GET", "/api/goals?status=all")["goals"][0]["proof"],
-                         {"agreed": True, "ready": True, "proposed_at": p["proposed_at"], "ready_at": p["ready"]["at"],
+                         {"hash": p["hash"], "machine": "mb", "every": None,
+                          "agreed": True, "ready": True, "proposed_at": p["proposed_at"], "ready_at": p["ready"]["at"],
                           "busy": False, "judged": False, "awaiting_verdict": False, "wrong_proof": False, "verdict_since": None,
                           "proved": False, "run": None, "resume": None})
 
@@ -2845,6 +2846,170 @@ class DecisionsTest(unittest.TestCase):
         heard, g = prove("passed")
         self.assertEqual((g["status"], g["proof"]["run"]["status"]), ("achieved", "passed"))
         self.assertIn("passed", decide("goal", "get", gid).stdout)
+
+    # ---------------------------------------------------------------- standards
+
+    def standard(self, **proof):
+        """A standard with an agreed check on machine mb, which starts a session on mb when it's breached."""
+        gid = self.call("POST", "/api/goals", {"title": "Users never more than 2 weeks behind", "kind": "standard"},
+                        expect=201)["id"]
+        body = {"success": "The latest release is less than 14 days old", "command": "sh check.sh", "machine": "mb",
+                "every": 3600, "start": {"agent": "claude-code", "machine": "mb", "cwd": self.tmp}} | proof
+        p = self.call("PUT", f"/api/goals/{gid}/proof", body, expect=200)["proof"]
+        self.call("POST", f"/api/goals/{gid}/proof/agree", {"hash": p["hash"]}, actor="me", expect=200)
+        return gid, p["hash"]
+
+    def test_a_standard_is_kept_holding_and_logs_only_its_changes_of_condition(self):
+        gid = self.call("POST", "/api/goals", {"title": "Keep it up", "kind": "standard"}, expect=201)["id"]
+        g = self.call("GET", f"/api/goals/{gid}")
+        self.assertEqual((g["kind"], g["standard"]["condition"], g["standard"]["start"]), ("standard", "unchecked", {"status": "none"}))
+        self.call("POST", "/api/goals", {"title": "Nope", "kind": "standard", "status": "achieved"}, expect=400)
+        self.call("PATCH", f"/api/goals/{gid}", {"status": "achieved"}, expect=400)
+        # Its proof is a check that runs on its own: a command, not judged, at most hourly.
+        check = {"success": "holds", "machine": "mb", "command": "true"}
+        self.call("PUT", f"/api/goals/{gid}/proof", check | {"command": "", "judged": True}, expect=400)
+        self.call("PUT", f"/api/goals/{gid}/proof", check | {"every": 60}, expect=400)
+        self.call("PUT", f"/api/goals/{gid}/proof", check | {"start": {"agent": "claude-code", "machine": "mb", "on": ["holding"]}},
+                  expect=400)
+        p = self.call("PUT", f"/api/goals/{gid}/proof", check, expect=200)["proof"]
+        self.assertEqual((p["every"], p["start"]), (86400, None))
+        # An outcome's proof has no schedule.
+        outcome = self.call("POST", "/api/goals", {"title": "Ship it"}, expect=201)["id"]
+        self.call("PUT", f"/api/goals/{outcome}/proof", check | {"every": 3600}, expect=400)
+        self.call("PUT", f"/api/goals/{outcome}/proof", check, expect=200)
+
+        gid, h = self.standard()
+        self.call("POST", f"/api/goals/{gid}/proof/ready", {}, expect=409)
+        self.call("POST", f"/api/goals/{gid}/proof/run", actor="me", expect=409)
+        report = lambda cond, checks, **kw: self.call("POST", f"/api/goals/{gid}/standard/condition",
+                                                      {"hash": h, "condition": cond, "checks": checks} | kw,
+                                                      actor="resumer", expect=201)
+        self.call("POST", f"/api/goals/{gid}/standard/condition", {"hash": "old", "condition": "holding"}, expect=409)
+        report("holding", 0, exit_code=0)
+        report("holding", 7)  # no change: nothing logged
+        g = report("notice", 18, exit_code=3, output_tail="latest release 10 days old")
+        self.assertEqual((g["standard"]["condition"], g["standard"]["start"]["status"]), ("notice", "none"))
+        g = report("breached", 2, exit_code=1)
+        st = g["standard"]["start"]
+        self.assertEqual((st["status"], st["condition"], st["machine"]), ("due", "breached", "mb"))
+        changes = [e for e in self.call("GET", f"/api/goals/{gid}/events")["events"] if e["type"].startswith("standard.")]
+        self.assertEqual([(e["type"], e["data"]["from"], e["data"]["checks"]) for e in changes],
+                         [("standard.holding", "unchecked", 0), ("standard.notice", "holding", 18),
+                          ("standard.breached", "notice", 2)])
+        self.assertEqual(changes[1]["data"]["output_tail"], "latest release 10 days old")
+
+        # One session per change: the first claim wins.
+        claim = {"trigger_seq": st["trigger_seq"], "session_id": "s1", "agent": "claude-code", "cwd": self.tmp}
+        g = self.call("POST", f"/api/goals/{gid}/standard/start", claim, actor="resumer", expect=201)
+        self.assertEqual((g["standard"]["start"]["status"], g["standard"]["start"]["session_id"]), ("started", "s1"))
+        self.call("POST", f"/api/goals/{gid}/standard/start", claim, actor="resumer", expect=409)
+        # While the outcome that session made is active, the next breach doesn't start another.
+        incident = self.call("POST", "/api/goals", {"title": "Cut release 27.1", "serves": [gid]}, expect=201)["id"]
+        report("holding", 3)
+        g = report("breached", 1)
+        self.assertEqual((g["standard"]["start"]["status"], g["standard"]["start"]["outcome"]), ("busy", incident))
+        self.call("PATCH", f"/api/goals/{incident}", {"status": "achieved"}, expect=200)
+        self.assertEqual(self.call("GET", f"/api/goals/{gid}")["standard"]["start"]["status"], "due")
+
+        # A new version of the check starts unchecked; the heartbeat carries the latest check of this one.
+        self.call("POST", "/api/resumer/heartbeat", {"machine": "mb", "checks": [
+            {"goal": gid, "hash": h, "condition": "breached", "at": "2026-12-21T10:00:00Z", "checks": 4}]},
+            actor="resumer", expect=200)
+        g = self.call("GET", f"/api/goals/{gid}")
+        self.assertEqual((g["standard"]["check"]["checks"], g["standard"]["overdue"]), (4, True))
+        g = self.call("PUT", f"/api/goals/{gid}/proof", g["proof"] | {"every": 7200}, expect=200)
+        self.assertEqual((g["standard"]["condition"], g["standard"]["check"]), ("unchecked", None))
+        self.assertEqual(g["standard"]["changed"]["data"]["reason"], "a new proof")
+        self.assertEqual([x["kind"] for x in self.call("GET", "/api/goals?kind=standard&status=all")["goals"]],
+                         ["standard", "standard"])
+
+        g = self.call("PATCH", f"/api/goals/{gid}", {"status": "retired", "note": "nobody uses releases"}, expect=200)
+        self.assertEqual((g["status"], g["standard"]["start"]["status"]), ("retired", "none"))
+        self.call("POST", f"/api/goals/{gid}/standard/condition", {"hash": g["proof"]["hash"], "condition": "holding"},
+                  expect=409)
+        # A goal changes kind only without a proof.
+        self.call("PATCH", f"/api/goals/{outcome}", {"kind": "standard"}, expect=409)
+        self.call("DELETE", f"/api/goals/{outcome}/proof", expect=200)
+        g = self.call("PATCH", f"/api/goals/{outcome}", {"kind": "standard"}, expect=200)
+        self.assertEqual((g["kind"], g["standard"]["condition"]), ("standard", "unchecked"))
+        self.assertTrue(self.call("GET", "/api/events/verify")["ok"])
+
+    def test_resumer_checks_a_standard_and_starts_a_fresh_session_when_it_breaks(self):
+        from unittest import mock
+        from decisions import cli
+        work = os.path.join(self.tmp, "work")
+        os.makedirs(work)
+        with open(os.path.join(work, "check.sh"), "w") as fh:
+            fh.write('n=$(cat "$PROOF_STATE/n" 2>/dev/null || echo 0); echo $((n+1)) > "$PROOF_STATE/n"\n'
+                     'echo "release age: $(cat age)"; exit $(cat code)\n')
+        code = lambda c: open(os.path.join(work, "code"), "w").write(str(c))
+        open(os.path.join(work, "age"), "w").write("3d")
+        env = os.environ | {"DECISIONS_URL": self.base, "PYTHONPATH": ROOT, "DECISIONS_MACHINE": "mb",
+                            "DECISIONS_AGENT": "claude-code", "DECISIONS_SESSION_ID": "proposer"}
+        decide = lambda *a: subprocess.run([sys.executable, "-m", "decisions", *a], env=env, cwd=work,
+                                           capture_output=True, text=True)
+        gid = decide("goal", "create", "Users never more than 2 weeks behind", "--kind", "standard", "-q").stdout.strip()
+        out = decide("goal", "proof", gid, "--command", "sh check.sh", "--script", "check.sh", "--every", "6h",
+                     "--success", "The latest release is less than 14 days old", "--start-on", "notice,breached")
+        self.assertIn("waiting for the user to agree", out.stdout, out.stderr)
+        p = self.call("GET", f"/api/goals/{gid}")["proof"]
+        self.assertEqual((p["every"], p["start"]["on"], p["start"]["agent"], p["resume"]["session_id"]),
+                         (21600, ["notice", "breached"], "claude-code", "proposer"))
+        self.assertNotIn("session_id", p["start"])
+        self.call("POST", f"/api/goals/{gid}/proof/agree", {"hash": p["hash"]}, actor="me", expect=200)
+
+        client = cli.Client(url=self.base, token="", actor="resumer")
+        state = os.path.join(self.tmp, "state")
+        os.makedirs(state)
+        standards = cli._Standards(os.path.join(state, "standards.json"))
+        listed = lambda: next(g for g in self.call("GET", "/api/goals?kind=standard")["goals"] if g["id"] == gid)
+        self.assertTrue(standards.due(listed(), "mb"))
+        self.assertFalse(standards.due(listed(), "elsewhere"))
+        check = lambda: cli._check_one(client, gid, standards, state)
+        code(0)
+        for _ in range(3):
+            check()
+        self.assertFalse(standards.due(listed(), "mb"))
+        self.assertTrue(standards.due(listed(), "mb", now=time.time() + 21600))
+        self.assertEqual(standards.state[gid]["checks"], 3)
+        with open(os.path.join(cli.STATE_DIR, "standards", gid, "n")) as fh:
+            self.assertEqual(fh.read().strip(), "3")  # what the check keeps lasts from run to run
+        code(3)
+        check()
+        g = self.call("GET", f"/api/goals/{gid}")
+        self.assertEqual(g["standard"]["condition"], "notice")
+        self.assertEqual((g["standard"]["changed"]["data"]["checks"], g["standard"]["changed"]["data"]["exit_code"]), (3, 3))
+        self.assertIn("release age: 3d", g["standard"]["changed"]["data"]["output_tail"])
+
+        # The resumer starts a fresh session for it, told what the standard is and what to do.
+        started = os.path.join(self.tmp, "started.txt")
+        fake = f'printf "%s\\n---\\n%s" "$RESUME_SESSION_ID" "$RESUME_PROMPT" > {started}'
+        threads = []
+        run = lambda target, *a: threads.append(threading.Thread(target=target, args=a)) or threads[-1].start()
+        with mock.patch.object(cli.agents, "start_command", return_value=fake):
+            cli._tend_standards(client, "mb", standards, set(), 86400, state, run)
+            for t in threads:
+                t.join(30)
+        with open(started) as fh:
+            session, _, prompt = fh.read().partition("\n---\n")
+        g = self.call("GET", f"/api/goals/{gid}")
+        self.assertEqual((g["standard"]["start"]["status"], g["standard"]["start"]["session_id"]), ("started", session))
+        self.assertNotEqual(session, "proposer")
+        self.assertIn(f"standard {gid}", prompt)
+        self.assertIn("something should happen", prompt)
+        self.assertIn(f"--serves {gid}", prompt)
+        self.assertIn("git worktree is up to you", prompt)
+        self.assertIn("release age: 3d", prompt)
+
+        # A check that can't run (its script changed) makes it unchecked, with why.
+        with open(os.path.join(work, "check.sh"), "a") as fh:
+            fh.write("# edited\n")
+        check()
+        g = self.call("GET", f"/api/goals/{gid}")
+        self.assertEqual(g["standard"]["condition"], "unchecked")
+        self.assertIn("changed since it was agreed on", g["standard"]["changed"]["data"]["error"])
+        self.assertIn("unchecked since", decide("goal", "get", gid).stdout)
+        self.assertEqual([r["goal"] for r in standards.reports()], [gid])
 
     def visual(self, path, content: bytes, caption=""):
         import base64
@@ -5206,8 +5371,15 @@ class SchemaTest(unittest.TestCase):
     @staticmethod
     def before_priorities(conn):
         """Take a database back to before version 9."""
+        SchemaTest.before_standards(conn)
         for column in ("priority", "due_reason", "fallback", "remind_at"):
             conn.execute(f"ALTER TABLE decisions DROP COLUMN {column}")
+
+    @staticmethod
+    def before_standards(conn):
+        """Take a database back to before version 10."""
+        for column in ("kind", "condition"):
+            conn.execute(f"ALTER TABLE goals DROP COLUMN {column}")
 
     def test_version_7_gives_decisions_visuals_and_keeps_their_options(self):
         from decisions import store as st
@@ -5275,6 +5447,28 @@ class SchemaTest(unittest.TestCase):
         self.assertEqual(st.schema_differences(st.schema_structure(store.conn), st.schema_structure(fresh)), [])
         high = store.update_decision(soon["id"], {"priority": "high"}, "me")
         self.assertEqual((high["priority"], high["due_at"]), ("high", None))
+        self.assertTrue(store.verify_chain()["ok"])
+
+    def test_version_10_makes_the_goals_there_are_outcomes(self):
+        from decisions import store as st
+        store = self.open()
+        gid = store.create_goal({"title": "Keep me"}, "me")["id"]
+        p = store.set_proof(gid, {"success": "it works", "command": "true", "machine": "mb"}, "agent")["proof"]
+        store.agree_proof(gid, {"hash": p["hash"]}, "me")
+        self.before_standards(store.conn)
+        store.conn.execute("PRAGMA user_version=9")
+        store.conn.close()
+        store = self.open()
+        self.assertEqual((store.schema_was, self.version()), (9, st.SCHEMA_VERSION))
+        kept = store.get_goal(gid)
+        self.assertEqual((kept["title"], kept["kind"], kept["standard"], kept["proof"]["hash"], bool(kept["proof"]["agreed"])),
+                         ("Keep me", "outcome", None, p["hash"], True))
+        self.assertTrue(store.verify_chain()["ok"])
+        fresh = sqlite3.connect(":memory:")
+        fresh.executescript(st.SCHEMA)
+        self.assertEqual(st.schema_differences(st.schema_structure(store.conn), st.schema_structure(fresh)), [])
+        standard = store.create_goal({"title": "Hold it", "kind": "standard"}, "me")
+        self.assertEqual(standard["standard"]["condition"], "unchecked")
         self.assertTrue(store.verify_chain()["ok"])
 
     def test_a_migration_that_misses_the_schema_changes_nothing(self):

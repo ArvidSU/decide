@@ -131,7 +131,11 @@ CREATE TABLE IF NOT EXISTS goals (
   proof TEXT,
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL,
-  closed_at TEXT
+  closed_at TEXT,
+  -- outcome: achieved once, then closed. standard: a condition kept holding, checked on a schedule.
+  kind TEXT NOT NULL DEFAULT 'outcome',
+  -- A standard's: unchecked, holding, notice or breached. NULL for an outcome.
+  condition TEXT
 );
 CREATE INDEX IF NOT EXISTS goals_by_space ON goals(space, status);
 
@@ -293,7 +297,7 @@ CREATE INDEX IF NOT EXISTS waits_by_status ON waits(status);
 
 # The version of SCHEMA. Each database records the version it's at in `PRAGMA user_version`.
 # Changing SCHEMA means adding one to this and a migration below.
-SCHEMA_VERSION = 9
+SCHEMA_VERSION = 10
 
 # The accents a space can have. The GUI has the shades of each (app.css, `[data-accent]`).
 SPACE_COLORS = ("indigo", "teal", "orange", "pink", "green", "purple", "blue", "slate")
@@ -399,6 +403,15 @@ def _priorities(conn):
 
 MIGRATIONS[9] = _priorities
 
+
+def _standards(conn):
+    """10: a goal is an outcome (achieved once) or a standard (kept holding). The goals there are, are outcomes."""
+    conn.execute("ALTER TABLE goals ADD COLUMN kind TEXT NOT NULL DEFAULT 'outcome'")
+    conn.execute("ALTER TABLE goals ADD COLUMN condition TEXT")
+
+
+MIGRATIONS[10] = _standards
+
 DEFAULT_WEBHOOK_EVENTS = [
     "decision.resolved",
     "decision.reopened",
@@ -440,9 +453,25 @@ DEADLINE_ACTOR = "deadline"
 DEPENDENCY_ACTOR = "dependency"
 # Events after which a decision that depends on this one may need another look.
 SETTLING_EVENTS = ("decision.resolved", "decision.reopened", "decision.cancelled", "decision.expired")
-GOAL_STATUSES = ("active", "achieved", "abandoned")
+GOAL_STATUSES = ("active", "achieved", "abandoned", "retired")
+# An outcome is achieved once and then closed; a standard is a condition kept holding until it's retired.
+GOAL_KINDS = ("outcome", "standard")
+KIND_STATUSES = {"outcome": ("active", "achieved", "abandoned"), "standard": ("active", "retired")}
 # The event a goal's status change is logged as.
-GOAL_EVENTS = {"active": "goal.reactivated", "achieved": "goal.achieved", "abandoned": "goal.abandoned"}
+GOAL_EVENTS = {"active": "goal.reactivated", "achieved": "goal.achieved", "abandoned": "goal.abandoned",
+               "retired": "goal.retired"}
+# Where a standard stands, from its latest check: `unchecked` until one ran on the version agreed on (or when it
+# couldn't run), then `holding` (exit 0), `notice` (exit NOTICE_EXIT: it holds, but something should happen) or
+# `breached` (any other exit). Only a change of condition is logged, as `standard.<condition>`, with how many checks
+# the condition before it lasted. The checks in between are counted by the resumer that runs them.
+CONDITIONS = ("unchecked", "holding", "notice", "breached")
+CONDITION_EVENTS = tuple(f"standard.{c}" for c in CONDITIONS)
+NOTICE_EXIT = 3
+# A standard's check runs at most this often (seconds), and once a day unless it says otherwise.
+MIN_CHECK_EVERY = 3600
+CHECK_EVERY = 86400
+# The conditions that start a fresh agent session (the standard's `start` target), unless it says which.
+START_ON = ("breached",)
 # How a goal is proved achieved: a command the resumer runs on the agent's machine when the user asks for it.
 # These events report on a run, and put it in that state.
 # `ran`: a judged proof's command passed, and its result waits for the user's verdict (`proof.passed` / `proof.failed`).
@@ -457,7 +486,8 @@ PROOF_RESUME_FAILURES = 3
 # off because something else runs the session (the desktop app, a terminal, its own run for another wake-up).
 WAKE_DUE = ("pending", "waiting")
 # The events that settle what a wait (`decide after`) waits for: a decision closing, a goal achieved or abandoned.
-WAIT_SETTLING = ("decision.resolved", "decision.cancelled", "decision.expired", "goal.achieved", "goal.abandoned")
+WAIT_SETTLING = ("decision.resolved", "decision.cancelled", "decision.expired", "goal.achieved", "goal.abandoned",
+                 "goal.retired")
 # The news a wait of the same session holds back, to tell it with the rest: a decision's outcome, a proof that
 # passed. What asks the agent to act meanwhile (fill values in, a comment, a failed proof) still wakes it.
 WAIT_HELD = ("decision.resolved", "decision.expired", "proof.passed")
@@ -802,6 +832,9 @@ def proof_hash(proof: dict) -> str:
         agreed["visuals"] = [{k: v[k] for k in ("path", "caption", "sha256")} for v in proof["visuals"]]
     if proof.get("judged"):
         agreed["judged"] = True
+    # A standard's: how often it's checked. Outcomes' proofs have none, and keep their hashes.
+    if proof.get("every"):
+        agreed["every"] = proof["every"]
     return hashlib.sha256(canonical(agreed).encode()).hexdigest()
 
 
@@ -852,6 +885,9 @@ def proof_changes(was: dict, now: dict) -> list[dict]:
     yes = lambda p: "yes" if p.get("judged") else "no"
     if yes(was) != yes(now):
         parts.append({"what": "judged", "change": "changed", "diff": _line_diff(yes(was), yes(now))})
+    if was.get("every") != now.get("every"):
+        parts.append({"what": "every", "change": "changed",
+                      "diff": _line_diff(duration_words(was.get("every")), duration_words(now.get("every")))})
     old, new = ({v["path"]: v for v in p.get("visuals") or []} for p in (was, now))
     for path in dict.fromkeys([*old, *new]):
         if path not in old or path not in new:
@@ -869,10 +905,22 @@ def proof_changes(was: dict, now: dict) -> list[dict]:
     return parts
 
 
-def _proof(body: dict) -> tuple[dict, dict]:
+def duration_words(seconds) -> str:
+    """3600 -> '1h', 86400 -> '1d', 90 -> '90s'; '' for none."""
+    if not seconds:
+        return ""
+    for unit, n in (("w", 604800), ("d", 86400), ("h", 3600), ("m", 60)):
+        if seconds % n == 0:
+            return f"{int(seconds // n)}{unit}"
+    return f"{seconds:g}s"
+
+
+def _proof(body: dict, standard: bool = False) -> tuple[dict, dict]:
     """`proof`: {success, command, machine, cwd?, timeout?, scripts?: [{path, content}], visuals?, judged?}, and the
     visuals' files to store. A judged proof ends with the user's verdict on the result, so it needn't have a
-    command: then the agent's own visuals, when it flags the goal ready, are what's judged."""
+    command: then the agent's own visuals, when it flags the goal ready, are what's judged. A standard's proof is
+    its check: it has a command, isn't judged (nobody gives a verdict on every check), and says how often it runs
+    (`every`, seconds)."""
     timeout = _opt_type(body, "timeout", (int, float), PROOF_TIMEOUT)
     if isinstance(timeout, bool) or timeout <= 0:
         raise ApiError(400, "timeout must be a positive number of seconds")
@@ -893,7 +941,35 @@ def _proof(body: dict) -> tuple[dict, dict]:
     proof = {"success": _req_str(body, "success"), "command": command,
              "machine": _req_str(body, "machine"), "cwd": _opt_type(body, "cwd", str, ""), "timeout": timeout,
              "scripts": list(scripts.values()), "visuals": shown, "judged": judged}
+    if standard:
+        if judged or not command:
+            raise ApiError(400, "a standard's proof is a check the resumer runs on its own: it needs a command, "
+                                "and can't be judged")
+        every = _opt_type(body, "every", (int, float), CHECK_EVERY)
+        if isinstance(every, bool) or every < MIN_CHECK_EVERY:
+            raise ApiError(400, f"every must be at least {MIN_CHECK_EVERY} seconds ({duration_words(MIN_CHECK_EVERY)})")
+        proof["every"] = int(every)
+    elif "every" in body:
+        raise ApiError(400, "only a standard's proof runs on a schedule (every); an outcome's runs when the user asks")
     return proof | {"hash": proof_hash(proof)}, files
+
+
+def _start(value) -> dict | None:
+    """Where a standard starts a fresh agent session when its condition turns to one of `on`: like a resume target
+    without a session, since each start is a new one."""
+    if value is None:
+        return None
+    if not isinstance(value, dict) or not all(isinstance(value.get(k), str) and value[k].strip()
+                                              for k in ("agent", "machine")):
+        raise ApiError(400, "start must be an object with 'agent' and 'machine' (and usually 'cwd')")
+    on = value.get("on", list(START_ON))
+    if not isinstance(on, list) or not on or not all(c in ("notice", "breached") for c in on):
+        raise ApiError(400, "start.on must be a list of the conditions that start a session: notice, breached")
+    out = _resume(value | {"session_id": "-"})
+    del out["session_id"]
+    if "prompt" in out:
+        raise ApiError(400, "start.prompt isn't taken: the session is told about the standard")
+    return out | {"on": [c for c in ("notice", "breached") if c in on]}
 
 
 def _resume(value) -> dict | None:
@@ -1008,6 +1084,9 @@ class Store:
         # What each run the resumers have going says it's doing, by the subject it was woken for, as their last
         # heartbeats told. In memory only: it's news, not history.
         self.run_progress: dict[tuple[str, str], dict] = {}  # (machine, subject) -> what its run says
+        # Each standard's latest check, as the resumer that runs it last told in its heartbeat: when, how it went,
+        # how many checks its condition has lasted. In memory only: a change of condition is what's logged.
+        self.standard_checks: dict[str, dict] = {}  # goal id -> its latest check
         self.started = time.time()
         # Who is long-polling which decision right now: (decision, actor, types) -> info. In memory only.
         self.waiters: dict[tuple, dict] = {}
@@ -2059,10 +2138,12 @@ class Store:
                      for r in self.conn.execute(
                          "SELECT d.* FROM decision_goals x JOIN decisions d ON d.id = x.decision_id "
                          "WHERE x.goal_id=? ORDER BY d.num", (gid,))]
+        proof = self._proof_view(gid, row)
         return {
             "id": row["id"],
             "space": row["space"],
             "url": f"{self.cfg.public_url}/g/{row['id']}",
+            "kind": row["kind"],
             "title": row["title"],
             "description": row["description"],
             "status": row["status"],
@@ -2072,7 +2153,8 @@ class Store:
             "created_at": row["created_at"],
             "updated_at": row["updated_at"],
             "closed_at": row["closed_at"],
-            "proof": self._proof_view(gid, row),
+            "proof": proof,
+            "standard": self._standard_view(gid, row, proof),
             "serves": [self._goal_ref(up) for up in self._serves_ids(gid)],
             "subgoals": subgoals,
             "decisions": decisions,
@@ -2082,20 +2164,23 @@ class Store:
     def create_goal(self, body: dict, actor: str, scope: Scope = ALL) -> dict:
         title = _req_str(body, "title")
         space = self._space_for(scope, body.get("space"))
+        kind = _opt_type(body, "kind", str, "outcome")
+        if kind not in GOAL_KINDS:
+            raise ApiError(400, f"kind must be one of {', '.join(GOAL_KINDS)}")
         status = _opt_type(body, "status", str, "active")
-        if status not in GOAL_STATUSES:
-            raise ApiError(400, f"status must be one of {', '.join(GOAL_STATUSES)}")
+        if status not in KIND_STATUSES[kind]:
+            raise ApiError(400, f"a {kind}'s status is one of {', '.join(KIND_STATUSES[kind])}")
         with self.tx():
             num = self.conn.execute("SELECT COALESCE(MAX(num), 0) + 1 FROM goals").fetchone()[0]
             gid, ts = f"G-{num}", now_iso()
             serves = self._check_serves(gid, space, _goal_ids(body.get("serves", []), "serves"))
             self.conn.execute(
                 """INSERT INTO goals (id, num, space, title, description, status, status_note, issues, tags,
-                   created_at, updated_at, closed_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
+                   created_at, updated_at, closed_at, kind, condition) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                 (gid, num, space, title, _opt_type(body, "description", str, ""), status,
                  _opt_type(body, "note", str, ""), canonical(_issues(body.get("issues") or [])),
                  canonical(_opt_type(body, "tags", list, [])), ts, ts,
-                 None if status == "active" else ts))
+                 None if status == "active" else ts, kind, "unchecked" if kind == "standard" else None))
             self._write_serves(gid, serves)
             out = self._goal_dict(gid)
             self._event(None, "goal.created", actor, {"goal": out}, goal_id=gid)
@@ -2106,9 +2191,12 @@ class Store:
         with self.lock:
             return self._goal_dict(gid, self._goal_row(gid, scope))
 
-    def list_goals(self, status=None, space=None, tag=None, scope: Scope = ALL) -> list[dict]:
+    def list_goals(self, status=None, space=None, tag=None, kind=None, scope: Scope = ALL) -> list[dict]:
         cond, args = scope.where("space")
         sql = "SELECT * FROM goals WHERE 1=1" + cond
+        if kind:
+            sql += " AND kind=?"
+            args.append(kind)
         if space:
             sql += " AND space=?"
             args.append(space)
@@ -2126,12 +2214,14 @@ class Store:
                     "COALESCE(SUM(d.status='resolved'), 0) AS resolved "
                     "FROM decision_goals x JOIN decisions d ON d.id = x.decision_id WHERE x.goal_id=?",
                     (row["id"],)).fetchone()
-                out.append({k: row[k] for k in ("id", "space", "title", "status", "status_note", "created_at",
-                                                "updated_at", "closed_at")} | {
+                p = self._proof_view(row["id"], row)
+                out.append({k: row[k] for k in ("id", "space", "kind", "condition", "title", "status", "status_note",
+                                                "created_at", "updated_at", "closed_at")} | {
                     "url": f"{self.cfg.public_url}/g/{row['id']}", "tags": json.loads(row["tags"]),
                     "issues": json.loads(row["issues"]),
                     "serves": self._serves_ids(row["id"]),
-                    "proof": (p := self._proof_view(row["id"], row)) and {
+                    "proof": p and {
+                        "hash": p["hash"], "machine": p["machine"], "every": p.get("every"),
                         "agreed": bool(p["agreed"]), "ready": bool(p["ready"]), "proposed_at": p["proposed_at"],
                         "ready_at": p["ready"] and p["ready"]["at"], "busy": p["busy"],
                         "judged": p["judged"], "awaiting_verdict": p["awaiting_verdict"], "wrong_proof": p["wrong_proof"],
@@ -2142,6 +2232,7 @@ class Store:
                         "proved": bool(p["run"] and p["run"]["status"] == "passed" and p["run"]["hash"] == p["hash"]),
                         "run": p["run"] and p["run"]["status"],
                         "resume": p["resume_state"] and p["resume_state"]["status"]},
+                    "standard": self._standard_view(row["id"], row, p),
                     "decisions": {"total": n["total"], "open": n["open"], "resolved": n["resolved"]}})
         return out
 
@@ -2173,9 +2264,19 @@ class Store:
                 if val != old:
                     changes["serves"] = [old, val]
                     self._write_serves(gid, val)
+            kind = _opt_type(body, "kind", str, row["kind"])
+            if kind not in GOAL_KINDS:
+                raise ApiError(400, f"kind must be one of {', '.join(GOAL_KINDS)}")
+            if kind != row["kind"]:
+                # An outcome's proof and a standard's check are agreed on for different things.
+                if row["proof"] or row["status"] != "active":
+                    raise ApiError(409, f"{gid} can only become a{'' if kind == 'standard' else 'n'} {kind} while it's "
+                                        "active and has no proof: remove the proof first")
+                changes["kind"] = [row["kind"], kind]
+                sets |= {"kind": kind, "condition": "unchecked" if kind == "standard" else None}
             status = _opt_type(body, "status", str, row["status"])
-            if status not in GOAL_STATUSES:
-                raise ApiError(400, f"status must be one of {', '.join(GOAL_STATUSES)}")
+            if status not in KIND_STATUSES[kind]:
+                raise ApiError(400, f"a {kind}'s status is one of {', '.join(KIND_STATUSES[kind])}")
             note = _opt_type(body, "note", str, "")
             ts = now_iso()
             if status != row["status"]:
@@ -2320,21 +2421,27 @@ class Store:
         has to be agreed on again. `resume` (as on a decision) is the session to wake with the result; it isn't
         part of what's agreed on, and is kept when left out."""
         gid = norm_goal_id(raw_id)
-        proof, files = _proof(body)
         with self.tx():
             row = self._goal_row(gid, scope)
+            standard = row["kind"] == "standard"
+            proof, files = _proof(body, standard)
+            if "start" in body and not standard:
+                raise ApiError(400, f"{gid} is an outcome: only a standard starts sessions of its own (start)")
             self._store_files(files)
             old = self._proof_view(gid, row)
             resume = _resume(body["resume"]) if "resume" in body else old and old.get("resume")
+            # A standard's `start` is, like `resume`, not part of what's agreed on, and is kept when left out.
+            targets = {"resume": resume} | (
+                {"start": _start(body["start"]) if "start" in body else old and old.get("start")} if standard else {})
             if old and old["hash"] == proof["hash"]:
-                if resume != old.get("resume"):
-                    self._write_proof(gid, old | {"resume": resume})
-                    self._event(None, "proof.retargeted", actor, {"hash": proof["hash"], "resume": resume}, goal_id=gid)
+                if any(v != old.get(k) for k, v in targets.items()):
+                    self._write_proof(gid, old | targets)
+                    self._event(None, "proof.retargeted", actor, {"hash": proof["hash"]} | targets, goal_id=gid)
                 return self._goal_dict(gid)
             if old and old["busy"]:
                 raise ApiError(409, f"{gid}'s proof is running; change it when it has finished")
             # Whether the goal is ready to be proved is the agent's claim about the work, not about the script.
-            proof |= {"resume": resume}
+            proof |= targets
             self._write_proof(gid, proof | {"proposed_by": actor, "proposed_at": now_iso(), "agreed": None,
                                             "ready": old["ready"] if old else None})
             if old:
@@ -2344,6 +2451,9 @@ class Store:
                     "was_agreed": bool(old["agreed"]), "proof": proof}, goal_id=gid)
             else:
                 self._event(None, "proof.proposed", actor, {"hash": proof["hash"], "proof": proof}, goal_id=gid)
+            # How a check of another version went says nothing about this one.
+            if standard:
+                self._set_condition(gid, row, "unchecked", actor, {"hash": proof["hash"], "reason": "a new proof"})
             return self._goal_dict(gid)
 
     def remove_proof(self, raw_id: str, actor: str, scope: Scope = ALL) -> dict:
@@ -2352,8 +2462,11 @@ class Store:
             _, proof = self._proof_row(gid, scope)
             if proof["busy"]:
                 raise ApiError(409, f"{gid}'s proof is running; remove it when it has finished")
+            row = self._goal_row(gid)
             self._write_proof(gid, None)
             self._event(None, "proof.removed", actor, {"hash": proof["hash"]}, goal_id=gid)
+            if row["kind"] == "standard":
+                self._set_condition(gid, row, "unchecked", actor, {"reason": "no proof"})
             return self._goal_dict(gid)
 
     def _changed_visuals(self, did: str, old: list[dict], body: dict) -> tuple[list[dict], dict]:
@@ -2420,6 +2533,121 @@ class Store:
             raise ApiError(404, f"{gid} has no file {sha[:12]}")
         return f["content_type"], f["content"]
 
+    # ------------------------------------------------------------------ standards: conditions kept holding
+
+    def _set_condition(self, gid: str, row, to: str, actor: str, data: dict):
+        """Log a standard's change of condition (`standard.<to>`); nothing when it's already there."""
+        if row["condition"] == to:
+            return
+        self.conn.execute("UPDATE goals SET condition=?, updated_at=? WHERE id=?", (to, now_iso(), gid))
+        self._event(None, f"standard.{to}", actor, {"from": row["condition"]} | data, goal_id=gid)
+
+    def _latest(self, gid: str, types) -> sqlite3.Row | None:
+        return self.conn.execute(
+            f"SELECT * FROM events WHERE goal_id=? AND type IN ({','.join('?' * len(types))}) ORDER BY seq DESC LIMIT 1",
+            (gid, *types)).fetchone()
+
+    def _standard_view(self, gid: str, row, proof: dict | None) -> dict | None:
+        """A standard's condition and since when, the change that put it there, its latest check as its resumer
+        reported it, whether a check is overdue, and where starting a session for it stands."""
+        if row["kind"] != "standard":
+            return None
+        last = self._latest(gid, CONDITION_EVENTS)
+        check = self.standard_checks.get(gid)
+        check = check if check and proof and check.get("hash") == proof["hash"] else None
+        every = proof and proof.get("every")
+        overdue = False
+        if row["status"] == "active" and proof and proof["agreed"] and every:
+            grace = every * 0.5 + 600
+            since = check and parse_ts(check["at"]) or parse_ts(proof["agreed"]["at"])
+            # Right after the server starts it hasn't heard from the resumers yet.
+            heard = check or time.time() - self.started > 300
+            overdue = bool(heard and (datetime.now(timezone.utc) - since).total_seconds() > every + grace)
+        return {"condition": row["condition"], "since": last and last["ts"],
+                "changed": last and {"seq": last["seq"], "at": last["ts"], "by": last["actor"],
+                                     "data": json.loads(last["data"])},
+                "check": check, "overdue": overdue, "start": self._start_state(gid, row, proof, last)}
+
+    def _start_state(self, gid: str, row, proof: dict | None, last) -> dict:
+        """Whether a fresh session is to be started for the standard's latest change of condition: `due` when it
+        turned to a condition its `start` target names and no session was started for that yet; `started` or
+        `failed` once the resumer reported; `busy` while the outcome a session started for an earlier change is
+        still active (one incident, one session); `none` otherwise."""
+        start = proof and proof.get("start")
+        cond = last and last["type"].split(".", 1)[1]
+        if not start or row["status"] != "active" or cond not in start["on"]:
+            return {"status": "none"}
+        state = {"trigger_seq": last["seq"], "condition": cond, "since": last["ts"], "machine": start["machine"]}
+        prev = self._latest(gid, ("standard.started",))
+        for ev in self.conn.execute("SELECT * FROM events WHERE goal_id=? AND seq>? AND type IN "
+                                    "('standard.started', 'standard.start_failed') ORDER BY seq DESC",
+                                    (gid, last["seq"])).fetchall():
+            data = json.loads(ev["data"])
+            if data.get("trigger_seq") == last["seq"]:
+                return state | {"status": "started" if ev["type"] == "standard.started" else "failed",
+                                "at": ev["ts"]} | {k: data[k] for k in ("session_id", "agent", "cwd", "error") if k in data}
+        if prev:
+            busy = self.conn.execute(
+                "SELECT g.id FROM goal_links l JOIN goals g ON g.id = l.goal_id WHERE l.serves=? AND g.kind='outcome' "
+                "AND g.status='active' AND g.created_at >= ? ORDER BY g.num LIMIT 1", (gid, prev["ts"])).fetchone()
+            if busy:
+                return state | {"status": "busy", "outcome": busy["id"]}
+        return state | {"status": "due"}
+
+    def report_condition(self, raw_id: str, body: dict, actor: str, scope: Scope = ALL) -> dict:
+        """The resumer's report of a check that changed a standard's condition: `{hash, condition, checks,
+        exit_code?, output_tail?, error?, checked_at?, duration_s?}`, `checks` being how many checks the condition
+        before it lasted. A report of the condition it's in already changes nothing."""
+        gid = norm_goal_id(raw_id)
+        cond = body.get("condition")
+        if cond not in CONDITIONS:
+            raise ApiError(400, f"condition must be one of {', '.join(CONDITIONS)}")
+        checks = body.get("checks", 0)
+        if not isinstance(checks, int) or isinstance(checks, bool) or checks < 0:
+            raise ApiError(400, "checks must be a count")
+        with self.tx():
+            row, proof = self._proof_row(gid, scope)
+            if row["kind"] != "standard":
+                raise ApiError(409, f"{gid} is an outcome: its proof runs when the user asks for it")
+            if row["status"] != "active":
+                raise ApiError(409, f"{gid} is {row['status']}: it isn't checked any more")
+            if not proof["agreed"] or body.get("hash") != proof["hash"]:
+                raise ApiError(409, f"{gid}'s check that ran isn't the one agreed on now ({proof['hash'][:12]})")
+            clip = {"output_tail": 4000, "error": 1000}
+            data = {"hash": proof["hash"], "checks": checks} | {
+                k: (body[k][-clip[k]:] if k in clip and isinstance(body[k], str) else body[k])
+                for k in ("exit_code", "output_tail", "error", "checked_at", "duration_s") if body.get(k) is not None}
+            self._set_condition(gid, row, cond, actor, data)
+            return self._goal_dict(gid)
+
+    def record_start(self, raw_id: str, body: dict, actor: str, scope: Scope = ALL) -> dict:
+        """The resumer started a fresh session for the standard's latest change of condition (`standard.started`:
+        {trigger_seq, session_id?, agent, cwd, log?}), or couldn't (`status: failed`, with an `error`). Only once
+        per change, so two resumers can't both start one."""
+        gid = norm_goal_id(raw_id)
+        status = body.get("status", "started")
+        if status not in ("started", "failed"):
+            raise ApiError(400, "status must be started or failed")
+        with self.tx():
+            row = self._goal_row(gid, scope)
+            proof = self._proof_view(gid, row)
+            view = self._standard_view(gid, row, proof)
+            state = view and view["start"]
+            if not state or state["status"] != "due" or state["trigger_seq"] != body.get("trigger_seq"):
+                raise ApiError(409, f"{gid} has no session to start for event {body.get('trigger_seq')} "
+                                    f"({state['status'] if state else 'not a standard'})")
+            data = {"trigger_seq": state["trigger_seq"], "condition": state["condition"], "machine": state["machine"]} | {
+                k: str(body[k])[:1000] for k in ("session_id", "agent", "cwd", "log", "error") if body.get(k)}
+            self._event(None, "standard.started" if status == "started" else "standard.start_failed", actor, data,
+                        goal_id=gid)
+            return self._goal_dict(gid)
+
+    @staticmethod
+    def _outcome_only(row):
+        if row["kind"] == "standard":
+            raise ApiError(409, f"{row['id']} is a standard: its proof is a check the resumer runs every interval, "
+                                "not one anybody flags ready or asks for")
+
     @staticmethod
     def _not_proposer(proof: dict, actor: str, what: str):
         if actor == proof["proposed_by"]:
@@ -2449,7 +2677,8 @@ class Store:
         # What the agent shows of the result: what's judged when a judged proof has no command.
         shown, files = visuals(body.get("visuals")) if ready else ([], {})
         with self.tx():
-            _, proof = self._proof_row(gid, scope)
+            row, proof = self._proof_row(gid, scope)
+            self._outcome_only(row)
             self._store_files(files)
             retarget = {"resume": _resume(body["resume"])} if "resume" in body and ready else {}
             if ready or proof["ready"]:
@@ -2464,7 +2693,8 @@ class Store:
         """The user asks for the proof. The resumer on the proof's machine hears `proof.requested` and runs it."""
         gid = norm_goal_id(raw_id)
         with self.tx():
-            _, proof = self._proof_row(gid, scope)
+            row, proof = self._proof_row(gid, scope)
+            self._outcome_only(row)
             self._not_proposer(proof, actor, "ask for it")
             if not proof["agreed"]:
                 raise ApiError(409, f"{gid}'s proof hasn't been agreed on")
@@ -2664,6 +2894,7 @@ class Store:
                 keep &= tagged | {a for t in tagged for a in self._reach(t, up)}
             history = self._history({d for d in decisions if d in keep})
             nodes = [{"id": g, "kind": "goal", "space": r["space"], "title": r["title"], "status": r["status"]}
+                     | ({"condition": r["condition"]} if r["kind"] == "standard" else {})
                      for g, r in goals.items() if g in keep]
             nodes += [{"id": d, "kind": "decision", "space": r["space"], "title": r["title"], "status": r["status"],
                        "outcome": self._outcome(r), "changed": len(history[d]["turns"]),
@@ -3084,8 +3315,19 @@ class Store:
                           "waiting": [clip(x, 300) for x in r.get("waiting") or [] if x][:3]
                           if isinstance(r.get("waiting"), list) else []}
                 for r in body.get("runs") or [] if isinstance(r, dict) and isinstance(r.get("id"), str)}
+        # The latest check of each standard it runs: when, what it found, how long its condition has lasted.
+        checks = {}
+        for c in body.get("checks") or [] if isinstance(body.get("checks"), list) else []:
+            if isinstance(c, dict) and isinstance(c.get("goal"), str) and c.get("condition") in CONDITIONS \
+                    and isinstance(c.get("at"), str):
+                checks[c["goal"]] = {"machine": machine, "hash": clip(c.get("hash"), 64), "at": clip(c["at"], 40),
+                                     "condition": c["condition"], "checks": c.get("checks") if isinstance(
+                                         c.get("checks"), int) else None, "next_at": clip(c.get("next_at"), 40),
+                                     "exit_code": c.get("exit_code") if isinstance(c.get("exit_code"), int) else None,
+                                     "output_tail": clip(c.get("output_tail"), 2000), "error": clip(c.get("error"), 500)}
         with self.lock:
             self.run_progress = {k: v for k, v in self.run_progress.items() if k[0] != machine} | runs
+            self.standard_checks |= checks
             self.resumers[machine] = {"name": actor, "pid": body.get("pid"), "machine": machine,
                                       "command": body.get("command"), "build": body.get("build"),
                                       "commit": body.get("commit") if isinstance(body.get("commit"), dict) else None,

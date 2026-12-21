@@ -24,13 +24,14 @@ from datetime import datetime, timezone
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from . import agents, turns
 from .config import STATE_DIR, load_config
 from .markdown import FIELDS
-from .store import (FILL_TRIGGERS, MAX_VISUAL, MAX_VISUALS, PROOF_RESUME_TRIGGERS, SPACE_COLORS, TOLD_EVENTS, VISUAL_TYPES,
-                    WAIT_SETTLING, event_matches, now_iso, script_hash)
+from .store import (FILL_TRIGGERS, MAX_VISUAL, MAX_VISUALS, NOTICE_EXIT, PROOF_RESUME_TRIGGERS, SPACE_COLORS, TOLD_EVENTS,
+                    VISUAL_TYPES, WAIT_SETTLING, event_matches, now_iso, script_hash)
 from .webhooks import verify
 
 EXIT_TIMEOUT = 124
@@ -525,6 +526,28 @@ def _parse_due(raw: str) -> str:
         "+00:00", "Z")
 
 
+def _parse_every(raw: str) -> int:
+    """'1h', '1d', '2w' (or seconds) as seconds: how often a standard is checked."""
+    m = re.fullmatch(r"\s*(\d+(?:\.\d+)?)\s*([smhdw]?)\s*", raw)
+    if not m:
+        sys.exit(f"error: --every {raw!r}: give it like 1h, 6h, 1d or 1w")
+    return int(float(m.group(1)) * {"": 1, "s": 1, "m": 60, "h": 3600, "d": 86400, "w": 604800}[m.group(2)])
+
+
+def _start_target(args, old: dict | None) -> dict | None:
+    """Where a standard starts a fresh session when its condition changes: this session's agent, directory,
+    machine and permissions, but a new session each time. Kept as it was outside an agent session."""
+    if args.no_start:
+        return None
+    target = _resume_target(args)
+    if not target:
+        return old if not args.start_on else sys.exit(
+            "error: --start-on needs an agent session to take the agent from (or --agent)")
+    target.pop("session_id")
+    on = [c.strip() for c in args.start_on.split(",")] if args.start_on else (old or {}).get("on", ["breached"])
+    return target | {"on": on}
+
+
 def _importance(args, body: dict):
     """--priority, --due, --due-reason and --fallback, as `decide create` and `decide edit` send them."""
     if args.priority:
@@ -704,11 +727,13 @@ def cmd_list(args):
 def _goal_line(g: dict) -> str:
     n = g["decisions"]
     counts = f"{n['total']} decision{'' if n['total'] == 1 else 's'}" + (f", {n['open']} open" if n["open"] else "")
-    return f"{g['id']:>6}  {g['status']:<9} {g['title']}  ({counts})"
+    kind = f"standard, {g['condition']}; " if g.get("kind") == "standard" else ""
+    return f"{g['id']:>6}  {g['status']:<9} {g['title']}  ({kind}{counts})"
 
 
 def cmd_goal_list(args):
-    q = f"status={args.status}" + (f"&space={args.space}" if args.space else "") + (f"&tag={args.tag}" if args.tag else "")
+    q = f"status={args.status}" + (f"&space={args.space}" if args.space else "") + (
+        f"&tag={args.tag}" if args.tag else "") + (f"&kind={args.kind}" if args.kind else "")
     goals = Client().call("GET", f"/api/goals?{q}")["goals"]
     # Indented under the goals they serve; a goal serving several shows under each.
     ids = {g["id"] for g in goals}
@@ -725,7 +750,8 @@ def cmd_goal_list(args):
 
 
 def cmd_goal_create(args):
-    body = {"title": args.title, "serves": args.serves or [], "tags": args.tag or [], "issues": args.issue or []}
+    body = {"title": args.title, "serves": args.serves or [], "tags": args.tag or [], "issues": args.issue or [],
+            "kind": args.kind}
     if args.description:
         body["description"] = args.description
     if args.space or os.environ.get("DECISIONS_SPACE"):
@@ -744,6 +770,8 @@ def cmd_goal_get(args):
     print(f"{g['id']}  [{g['status']}]  {g['title']}\n  {g['url']}")
     if g["status_note"]:
         print(f"  {g['status']}: {g['status_note']}")
+    if g["standard"]:
+        print("  " + _standard_line(g))
     for i in g["issues"]:
         print(f"  acted on in {i['key']}: {i['url']}")
     for x in g["serves"]:
@@ -763,13 +791,42 @@ def cmd_goal_get(args):
         print("\n" + g["description"])
 
 
+def _standard_line(g: dict) -> str:
+    """A standard's condition, since when, its latest check, and whether a session was started for it."""
+    s, p = g["standard"], g["proof"] or {}
+    out = f"standard [{s['condition']}" + (f" since {s['since']}" if s["since"] else "") + "]"
+    if p.get("every"):
+        out += f", checked every {_every_words(p['every'])} on {p['machine']}"
+    if c := s["check"]:
+        out += f", last {c['at']}" + (f" ({c['checks']} check{'s' if c['checks'] != 1 else ''} in this condition)"
+                                      if c.get("checks") else "")
+    if s["overdue"]:
+        out += ", overdue: is the resumer on " + p.get("machine", "?") + " running?"
+    st = s["start"]
+    if st["status"] in ("started", "failed", "busy", "due"):
+        out += {"started": f"; session {st.get('session_id') or '(new)'} started for it {st.get('at', '')}",
+                "failed": f"; starting a session failed: {st.get('error', '')}",
+                "busy": f"; {st.get('outcome')} from the last incident is still active",
+                "due": f"; a session is to be started on {st['machine']}"}[st["status"]]
+    return out
+
+
+def _every_words(seconds: int) -> str:
+    for unit, n in (("w", 604800), ("d", 86400), ("h", 3600), ("m", 60)):
+        if seconds % n == 0:
+            return f"{seconds // n}{unit}"
+    return f"{seconds}s"
+
+
 def _proof_line(p: dict) -> str:
     """Where a goal's proof stands, and who has to do what next."""
     run = p["run"] if p["run"] and p["run"]["hash"] == p["hash"] else None
     failed = run and run["status"] == "failed"
     why = failed and (run["detail"].get("reason") or run["detail"].get("error")
                       or "exit %s" % run["detail"].get("exit_code"))
-    if p["busy"]:
+    if p.get("every"):
+        state = ("agreed: checked every " + _every_words(p["every"])) if p["agreed"] else "waiting for the user to agree"
+    elif p["busy"]:
         state = "running"
     elif run and run["status"] == "passed":
         state = f"passed {run['since']}"
@@ -814,7 +871,8 @@ def cmd_goal_proof(args):
     c = Client()
     if args.remove:
         return _print(c.call("DELETE", f"/api/goals/{args.id}/proof"))
-    old = c.call("GET", f"/api/goals/{args.id}")["proof"] or {}
+    goal = c.call("GET", f"/api/goals/{args.id}")
+    old = goal["proof"] or {}
     command, success = args.command if args.command is not None else old.get("command"), args.success or old.get("success")
     judged = args.judged if args.judged is not None else old.get("judged", False)
     if not success or not (command or judged):
@@ -833,6 +891,12 @@ def cmd_goal_proof(args):
             sys.exit(f"error: can't read script {path}: {exc}")
     body = {"command": command or "", "success": success, "scripts": scripts, "cwd": cwd, "machine": machine_name(),
             "timeout": args.timeout or old.get("timeout"), "visuals": shown, "judged": judged}
+    if goal["kind"] == "standard":
+        body["every"] = _parse_every(args.every) if args.every else old.get("every")
+        # The session that proposes it hears that it was agreed to; each change of condition starts a new one.
+        body["start"] = _start_target(args, old.get("start"))
+    elif args.every or args.start_on or args.no_start:
+        sys.exit(f"error: {args.id} is an outcome: --every, --start-on and --no-start are for a standard's check")
     # Inside an agent session: that session hears that the proof was agreed to, and how it went, through the resumer.
     if target := _resume_target(args):
         body["resume"] = _keep_dirs(target, old.get("resume"))
@@ -2160,25 +2224,29 @@ def _resume_dirs(resume: dict) -> list[str]:
     return keep[:20]
 
 
+def _unrunnable(g: dict, cwd: str) -> str | None:
+    """Why the goal's proof can't run here: its cwd is gone, or a script isn't what was agreed on."""
+    if not os.path.isdir(cwd):
+        return f"cwd does not exist: {cwd}"
+    for s in g["proof"]["scripts"]:
+        try:
+            with open(os.path.join(cwd, s["path"]), "rb") as fh:
+                actual = script_hash(fh.read())
+        except OSError as exc:
+            return f"can't read {s['path']}: {exc.strerror}"
+        if actual != s["sha256"]:
+            return (f"{s['path']} changed since it was agreed on (sha256 {actual[:12]}, agreed {s['sha256'][:12]}). "
+                    f"Record the change with `decide goal proof {g['id']}` and agree on it again.")
+    return None
+
+
 def _prove_one(client: Client, g: dict, seq: int, log_dir: str):
     """Run a goal's proof and report whether it passed. Scripts must still be what was agreed on."""
     p = g["proof"]
     report = lambda status, **detail: client.call(
         "POST", f"/api/goals/{g['id']}/proof/events", {"status": status, "request_seq": seq, **detail}, timeout=180)
     cwd = p["cwd"] or os.path.expanduser("~")
-    error = None if os.path.isdir(cwd) else f"cwd does not exist: {cwd}"
-    for s in [] if error else p["scripts"]:
-        try:
-            with open(os.path.join(cwd, s["path"]), "rb") as fh:
-                actual = script_hash(fh.read())
-        except OSError as exc:
-            error = f"can't read {s['path']}: {exc.strerror}"
-            break
-        if actual != s["sha256"]:
-            error = (f"{s['path']} changed since it was agreed on (sha256 {actual[:12]}, agreed {s['sha256'][:12]}). "
-                     f"Record the change with `decide goal proof {g['id']}` and agree on it again.")
-            break
-    if error:
+    if error := _unrunnable(g, cwd):
         report("failed", error=error)
         print(f"[resumer] {g['id']}: proof not run: {error}", flush=True)
         return
@@ -2238,6 +2306,191 @@ def _result_visuals(folder: str) -> tuple[list[dict], list[str]]:
             out.append({"path": name, "caption": os.path.splitext(name)[0].replace("-", " ").replace("_", " "),
                         "content_base64": base64.b64encode(fh.read()).decode()})
     return out, skipped
+
+
+class _Standards:
+    """The standards this machine checks: when each was last checked, what it found, and how many checks its
+    condition has lasted. Kept in the state dir, so a restart neither checks everything again at once nor loses
+    the count. Only a change of condition goes to the server's log; the rest goes in the heartbeat."""
+
+    def __init__(self, path: str):
+        self.path, self.mutex, self.running = path, threading.Lock(), set()
+        try:
+            with open(path) as fh:
+                self.state: dict[str, dict] = json.load(fh)
+        except (OSError, ValueError):
+            self.state = {}
+
+    def due(self, g: dict, me: str, now: float | None = None) -> bool:
+        """Whether a standard (as `GET /api/goals` lists it) is to be checked here now: an agreed check that lives
+        on this machine, never checked in this version, or not in the last `every`."""
+        p = g.get("proof") or {}
+        if g.get("kind") != "standard" or g["status"] != "active" or not p.get("agreed") or not p.get("every") \
+                or p.get("machine") != me or g["id"] in self.running:
+            return False
+        last = self.state.get(g["id"])
+        return not last or last["hash"] != p["hash"] or (now or time.time()) >= last["ts"] + p["every"]
+
+    def record(self, gid: str, entry: dict):
+        with self.mutex:
+            self.state[gid] = entry
+            tmp = self.path + ".tmp"
+            with open(tmp, "w") as fh:
+                json.dump(self.state, fh)
+            os.replace(tmp, self.path)
+
+    def reports(self) -> list[dict]:
+        """The latest check of each, for the heartbeat."""
+        with self.mutex:
+            return [{"goal": gid, **{k: e.get(k) for k in ("hash", "condition", "at", "checks", "exit_code", "error")},
+                     "output_tail": (e.get("output_tail") or "")[-2000:]} for gid, e in self.state.items()]
+
+
+def _check_condition(code: int | None, error: str | None) -> str:
+    """A check's exit code as a standard's condition. One that couldn't run (or whose command wasn't found) says
+    nothing about the standard."""
+    if error or code is None or code in (126, 127):
+        return "unchecked"
+    return "holding" if code == 0 else "notice" if code == NOTICE_EXIT else "breached"
+
+
+def _check_one(client: Client, gid: str, standards: _Standards, log_dir: str):
+    """Check a standard: run its agreed command (only while its scripts are what was agreed on), and tell the
+    server when its condition changed, with how many checks the condition before lasted."""
+    try:
+        g = client.call("GET", f"/api/goals/{gid}")
+        p = g["proof"]
+        cwd = p["cwd"] or os.path.expanduser("~")
+        code, tail, began = None, "", time.monotonic()
+        error = _unrunnable(g, cwd)
+        if not error:
+            log = os.path.join(log_dir, f"{gid}-check.log")
+            # What the command keeps here is there the next time it runs, on this machine only.
+            keep = os.path.join(STATE_DIR, "standards", gid)
+            os.makedirs(keep, exist_ok=True)
+            env = os.environ | {"GOAL_ID": gid, "GOAL_TITLE": g["title"], "GOAL_URL": g["url"],
+                                "PROOF_HASH": p["hash"], "PROOF_STATE": keep}
+            with open(log, "w") as fh:
+                proc = subprocess.Popen(p["command"], shell=True, cwd=cwd, env=env, stdout=fh,
+                                        stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, start_new_session=True)
+                try:
+                    code = proc.wait(timeout=p["timeout"])
+                except subprocess.TimeoutExpired:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                    proc.wait()
+                    error = f"timed out after {p['timeout']:g}s"
+            with open(log, errors="replace") as fh:
+                tail = fh.read()[-4000:]
+        cond, was = _check_condition(code, error), g["standard"]["condition"]
+        last = standards.state.get(gid)
+        last = last if last and last["hash"] == p["hash"] else None
+        at = now_iso()
+        if cond == was:
+            checks = (last["checks"] if last and last["condition"] == cond else 0) + 1
+        else:
+            lasted = last["checks"] if last and last["condition"] == was else 0
+            client.call("POST", f"/api/goals/{gid}/standard/condition", {
+                "hash": p["hash"], "condition": cond, "checks": lasted, "exit_code": code, "output_tail": tail,
+                "error": error, "checked_at": at, "duration_s": round(time.monotonic() - began, 1)})
+            print(f"[resumer] {gid}: {was} -> {cond} after {lasted} check(s) "
+                  f"({error or f'exit {code}'})", flush=True)
+            checks = 1
+        standards.record(gid, {"hash": p["hash"], "condition": cond, "at": at, "ts": time.time(), "checks": checks,
+                               "exit_code": code, "error": error, "output_tail": tail[-2000:]})
+    except SystemExit as exc:  # the server is down, or the proof changed under us: checked again next time
+        print(f"[resumer] {gid}: check not recorded: {exc}", flush=True)
+    finally:
+        standards.running.discard(gid)
+
+
+def _standard_prompt(g: dict) -> str:
+    """What a fresh session started for a standard's change of condition is told."""
+    s, p = g["standard"], g["proof"]
+    data = (s["changed"] or {}).get("data") or {}
+    what = {"breached": "is breached", "notice": "still holds, but its check says something should happen before "
+                                                  "it's breached"}[s["condition"]]
+    lines = [f"Decisions started this session because standard {g['id']}, \"{g['title']}\" ({g['url']}), {what} "
+             f"(since {s['since']}). Nobody is watching this session live: the user answers through Decisions.", ""]
+    if g["description"]:
+        lines += ["What the standard is:", g["description"].strip(), ""]
+    lines += [f"What holding means, as agreed with the user: {p['success'].strip()}",
+              f"Its check: `{p['command']}` in {p['cwd'] or '~'} on {p['machine']}, every {_every_words(p['every'])}. "
+              f"Exit 0: it holds; {NOTICE_EXIT}: a notice; anything else: breached."]
+    if data.get("output_tail") or data.get("error"):
+        lines += ["", f"The check that changed it ({data.get('error') or 'exit %s' % data.get('exit_code')}):",
+                  (data.get("output_tail") or "").rstrip()[-2000:]]
+    if g["subgoals"]:
+        lines += ["", "Outcomes toward it so far, the latest last (`decide goal get` shows what each did):",
+                  *(f"- {x['goal']} [{x['status']}] {x['title']}" for x in g["subgoals"][-5:])]
+    lines += ["", "What to do:",
+              f"1. Look at it: `decide goal get {g['id']}`.",
+              f"2. Create an outcome for this incident: `decide goal create \"<what restores it>\" --serves {g['id']}`, "
+              "and propose how it's proved with `decide goal proof` in this session, so you hear when the user "
+              "agrees and how the proof went.",
+              "3. Do the work. Whether you work in a git worktree is up to you: make one if the work shouldn't "
+              "touch the checkout you're in.",
+              f"4. If the standard itself is wrong (its check, or what it asks for), don't bend it: ask the user with "
+              f"a decision toward {g['id']} (`decide create … --goal {g['id']}`)."]
+    return "\n".join(lines)
+
+
+def _start_one(client: Client, g: dict, log_dir: str):
+    """Start a fresh agent session for a standard's change of condition, where its `start` target says. The server
+    is told first, so only one session is started for each change."""
+    target, st = g["proof"]["start"], g["standard"]["start"]
+    agent, cwd = target["agent"], target.get("cwd") or os.path.expanduser("~")
+    session = str(uuid.uuid4()) if agents.takes_session_id(agent) else None
+    dirs = _resume_dirs(target)
+    command = agents.start_command(agent, None, dirs, target.get("permissions"))
+    error = (None if command else f"no command starts a new {agent} session") or \
+        (None if os.path.isdir(cwd) else f"cwd does not exist: {cwd}")
+    log = os.path.join(log_dir, f"{g['id']}-start-{st['trigger_seq']}.log")
+    claim = {"trigger_seq": st["trigger_seq"], "agent": agent, "cwd": cwd}
+    try:
+        if error:
+            client.call("POST", f"/api/goals/{g['id']}/standard/start", claim | {"status": "failed", "error": error})
+            print(f"[resumer] {g['id']}: no session started: {error}", flush=True)
+            return
+        client.call("POST", f"/api/goals/{g['id']}/standard/start",
+                    claim | {"status": "started", "log": log} | ({"session_id": session} if session else {}))
+    except SystemExit as exc:  # another resumer got there first, or it's no longer due
+        print(f"[resumer] {g['id']}: no session started: {exc}", flush=True)
+        return
+    env = agents.RUN_ENV | os.environ | {turns.RUN_ENV: "1", "RESUME_SESSION_ID": session or "", "RESUME_CWD": cwd,
+                                         "RESUME_AGENT": agent, "RESUME_PROMPT": _standard_prompt(g),
+                                         "RESUME_ADD_DIRS": os.pathsep.join(dirs),
+                                         "RESUME_PERMISSIONS": target.get("permissions", "")}
+    print(f"[resumer] {g['id']}: {g['standard']['condition']}: starting a {agent} session"
+          f"{' ' + session if session else ''} in {cwd} (log {log})", flush=True)
+    with open(log, "w") as fh:
+        proc = subprocess.Popen(command, shell=True, cwd=cwd, env=env, stdout=fh, stderr=subprocess.STDOUT,
+                                stdin=subprocess.DEVNULL)
+        awake = agents.keep_awake(proc.pid)
+        try:
+            code = proc.wait()
+        finally:
+            _stop(awake)
+    print(f"[resumer] {g['id']}: the session started for it exited {code}", flush=True)
+
+
+def _tend_standards(client: Client, me: str, standards: _Standards, started: set, max_age: float, log_dir: str,
+                    start):
+    """Check the standards that are due here, and start the sessions due here for their changes of condition."""
+    for g in client.call("GET", "/api/goals?kind=standard&status=active")["goals"]:
+        if standards.due(g, me):
+            standards.running.add(g["id"])
+            start(_check_one, client, g["id"], standards, log_dir)
+        st = (g["standard"] or {}).get("start") or {}
+        key = (g["id"], st.get("trigger_seq"))
+        if st.get("status") != "due" or st.get("machine") != me or key in started:
+            continue
+        started.add(key)
+        age = time.time() - datetime.fromisoformat(st["since"].replace("Z", "+00:00")).timestamp()
+        if age > max_age:
+            print(f"[resumer] {g['id']}: not starting a session, it turned {st['condition']} "
+                  f"{age / 86400:.1f} days ago", flush=True)
+            continue
+        start(_start_one, client, client.call("GET", f"/api/goals/{g['id']}"), log_dir)
 
 
 def _ask_one(client: Client, s: dict, command: str, log_dir: str):
@@ -2399,6 +2652,7 @@ def cmd_resumer_run(args):
               f"there can take a turn while it's resumed here, and won't hear what the resume did", flush=True)
     log_dir = os.path.join(STATE_DIR, "resume-logs")
     os.makedirs(log_dir, exist_ok=True)
+    standards, started = _Standards(os.path.join(STATE_DIR, "standards.json")), set()
     cursor_file = os.path.join(STATE_DIR, "resumer.cursor")
     max_age = args.max_age_days * 86400
     cfg = client.call("GET", "/api/config")
@@ -2434,7 +2688,8 @@ def cmd_resumer_run(args):
             try:
                 beat = client.call("POST", "/api/resumer/heartbeat",
                                    {"pid": os.getpid(), "machine": me, "command": described, "build": update.running,
-                                    "commit": update.commit, "runs": _run_reports(runs)})
+                                    "commit": update.commit, "runs": _run_reports(runs),
+                                    "checks": standards.reports()})
                 last_beat = time.monotonic()
                 if (checked := _check_cursor(cursor, log, beat)) != (cursor, log):
                     cursor, log = checked
@@ -2456,6 +2711,8 @@ def cmd_resumer_run(args):
                               f"wasn't resumed", flush=True)
                     if _wake_state(found := client.call("GET", path)).get("status") in ("pending", "waiting"):
                         wake_up(_wakeup(found))
+                if not args.no_proofs:
+                    _tend_standards(client, me, standards, started, max_age, log_dir, start)
                 if args.feedback or beat.get("feedback"):
                     due = client.call("GET", f"/api/feedback/due?machine={urllib.parse.quote(me)}")["sessions"]
                     for s in due:
@@ -3153,7 +3410,8 @@ def _main(argv):
     s = sub.add_parser("goal", help="goals: why decisions are made, and the larger goals each one serves")
     gsub = s.add_subparsers(dest="goal_cmd", required=True)
     r = gsub.add_parser("list", help="goals as a tree, under the goals they serve")
-    r.add_argument("--status", default="active", help="active, achieved, abandoned or all")
+    r.add_argument("--status", default="active", help="active, achieved, abandoned, retired or all")
+    r.add_argument("--kind", choices=["outcome", "standard"], help="only outcomes, or only standards")
     r.add_argument("--space", help="only this space")
     r.add_argument("--tag", help="only goals with this tag")
     r.set_defaults(fn=cmd_goal_list)
@@ -3165,17 +3423,21 @@ def _main(argv):
     r.add_argument("--issue", action="append", metavar="URL",
                    help="an issue (Linear, Jira, GitHub, …) where it's being worked on (repeatable)")
     r.add_argument("--space", help="space to create it in (default: the token's space, or DECISIONS_SPACE)")
+    r.add_argument("--kind", choices=["outcome", "standard"], default="outcome",
+                   help="outcome (default): achieved once, then closed. standard: a condition to keep holding, "
+                        "checked on a schedule until it's retired")
     r.add_argument("--quiet", "-q", action="store_true", help="print only the goal id")
     r.set_defaults(fn=cmd_goal_create)
     r = gsub.add_parser("get", help="show a goal with what it serves, its subgoals and decisions")
     r.add_argument("id")
     r.add_argument("--json", action="store_true")
     r.set_defaults(fn=cmd_goal_get)
-    r = gsub.add_parser("set", help="edit a goal, or mark it achieved / abandoned / active")
+    r = gsub.add_parser("set", help="edit a goal, or mark it achieved / abandoned / retired / active")
     r.add_argument("id")
     r.add_argument("--title")
     r.add_argument("--description")
-    r.add_argument("--status", choices=["active", "achieved", "abandoned"])
+    r.add_argument("--status", choices=["active", "achieved", "abandoned", "retired"],
+                   help="an outcome is achieved or abandoned; a standard is retired")
     r.add_argument("--note", help="why its status changed")
     r.add_argument("--serves", nargs="*", metavar="G-N", help="replace the goals it serves (none: a top-level goal)")
     r.add_argument("--tags", nargs="*", help="replace its tags")
@@ -3204,6 +3466,14 @@ def _main(argv):
                    help="a file the command runs: shown to the user, and the proof only runs while it's unchanged "
                         "(repeatable)")
     r.add_argument("--timeout", type=float, help="seconds before the run counts as failed (default 3600)")
+    r.add_argument("--every", metavar="DURATION",
+                   help="a standard's: how often the resumer checks it, like 1h, 6h, 1d (default 1d, at least 1h). "
+                        "The command exits 0 while it holds, 3 for a notice (it holds, but something should happen), "
+                        "anything else when it's breached")
+    r.add_argument("--start-on", metavar="CONDITIONS",
+                   help="a standard's: the conditions that start a fresh session of this agent, in this directory, "
+                        "comma-separated: breached (default), notice")
+    r.add_argument("--no-start", action="store_true", help="a standard's: start no sessions; its changes only get logged")
     r.add_argument("--remove", action="store_true", help="remove the proof")
     r.add_argument("--json", action="store_true")
     _resume_flags(r, "with the proof's result")
@@ -3380,7 +3650,8 @@ def _main(argv):
     fill_help = ("don't resume sessions to fill in an option the user added or an attribute they asked for "
                  "(default: resume them unless they're waiting on it live)")
     proofs_help = ("don't run goals' proofs on this machine (default: run a goal's agreed command when the user "
-                   "asks for its proof)")
+                   "asks for its proof, check the standards whose check lives here every interval, and start the "
+                   "sessions their changes of condition call for)")
     update_help = ("don't update decide, the skill and this resumer when the server runs newer code (default: "
                    "follow the server, if decide was installed from it)")
     feedback_help = ("once everything a session waited on has happened, ask a fork of it about the decide "

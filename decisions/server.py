@@ -390,7 +390,8 @@ class Handler(BaseHTTPRequestHandler):
     @route("GET", "/api/goals")
     def list_goals(self):
         g = lambda k, d=None: self.qs.get(k, [d])[0]
-        return {"goals": self.store.list_goals(status=g("status"), space=g("space"), tag=g("tag"), scope=self.scope)}
+        return {"goals": self.store.list_goals(status=g("status"), space=g("space"), tag=g("tag"), kind=g("kind"),
+                                               scope=self.scope)}
 
     @route("POST", "/api/goals")
     def create_goal(self):
@@ -454,6 +455,14 @@ class Handler(BaseHTTPRequestHandler):
     @route("POST", "/api/goals/([^/]+)/proof/events")
     def proof_event(self, gid):
         return 201, self.store.proof_event(gid, self._body(), self.actor, self.scope)
+
+    @route("POST", "/api/goals/([^/]+)/standard/condition")
+    def report_condition(self, gid):
+        return 201, self.store.report_condition(gid, self._body(), self.actor, self.scope)
+
+    @route("POST", "/api/goals/([^/]+)/standard/start")
+    def record_start(self, gid):
+        return 201, self.store.record_start(gid, self._body(), self.actor, self.scope)
 
     @route("POST", "/api/goals/([^/]+)/resume-events")
     def goal_resume_event(self, gid):

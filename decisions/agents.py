@@ -35,20 +35,26 @@ class Agent:
     dirs_option: str = ""   # how to give a session directories besides its cwd, in place of {dirs} in the commands
     permissions: str = ""   # what a resumed session may do when the session's own permissions aren't known ({mode})
     mode_option: str = ""   # how to give a session its permissions, in place of {mode} in the commands
+    # headless, a new session for a standard's change of condition; gets $RESUME_PROMPT, $RESUME_CWD, and
+    # $RESUME_SESSION_ID when the agent takes the new session's id up front
+    start_command: str = ""
 
 
 AGENTS = {a.name: a for a in [
     Agent("claude-code", "claude", "CLAUDE_CODE_SESSION_ID",
           'claude --resume "$RESUME_SESSION_ID" -p "$RESUME_PROMPT"{mode} --allowedTools "Bash(decide:*)"{dirs}',
           'claude --resume "$RESUME_SESSION_ID" --fork-session -p "$RESUME_PROMPT" --allowedTools "Bash(decide:*)"',
-          "claude --resume {session}{mode}{dirs}", "~/.claude/skills", "claude", "acceptEdits", "claude"),
+          "claude --resume {session}{mode}{dirs}", "~/.claude/skills", "claude", "acceptEdits", "claude",
+          start_command='claude -p "$RESUME_PROMPT" --session-id "$RESUME_SESSION_ID"{mode} '
+                        '--allowedTools "Bash(decide:*)"{dirs}'),
     # The session's sandbox (workspace-write if unknown), plus network so `decide` can reach the server.
     Agent("codex", "codex", "CODEX_THREAD_ID",
           'codex exec resume{mode} -c sandbox_workspace_write.network_access=true{dirs} '
           '"$RESUME_SESSION_ID" "$RESUME_PROMPT"',
           'codex exec fork -c sandbox_mode=workspace-write -c sandbox_workspace_write.network_access=true '
           '"$RESUME_SESSION_ID" "$RESUME_PROMPT"',
-          "codex resume{mode}{dirs} {session}", "~/.agents/skills", "codex", "workspace-write", "codex"),
+          "codex resume{mode}{dirs} {session}", "~/.agents/skills", "codex", "workspace-write", "codex",
+          start_command='codex exec{mode} -c sandbox_workspace_write.network_access=true{dirs} "$RESUME_PROMPT"'),
 ]}
 
 # The cross-agent skills location, for agents not listed above.
@@ -461,6 +467,22 @@ def resume_command(agent: str, overrides: dict[str, str] | None = None, dirs: li
     a = AGENTS.get(agent)
     return a.resume_command.replace("{dirs}", dir_args(a, dirs or [])).replace("{mode}", mode_args(a, permissions)) \
         if a else None
+
+
+def start_command(agent: str, overrides: dict[str, str] | None = None, dirs: list[str] | None = None,
+                  permissions: str | None = None) -> str | None:
+    """The headless command that starts a new session, for a standard: like resume_command, without a session to
+    pick up."""
+    if overrides and agent in overrides:
+        return overrides[agent]
+    a = AGENTS.get(agent)
+    return a.start_command.replace("{dirs}", dir_args(a, dirs or [])).replace("{mode}", mode_args(a, permissions)) \
+        if a and a.start_command else None
+
+
+def takes_session_id(agent: str) -> bool:
+    """Whether the agent's start command is given the new session's id ($RESUME_SESSION_ID)."""
+    return "$RESUME_SESSION_ID" in (AGENTS[agent].start_command if agent in AGENTS else "")
 
 
 def feedback_command(agent: str, overrides: dict[str, str] | None = None) -> str | None:
