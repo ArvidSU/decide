@@ -847,9 +847,17 @@ table.plain { width: 100%; border-collapse: collapse; font-size: 13px; margin-to
 .map-legend span { display: inline-flex; align-items: center; gap: 6px; }
 .map-legend .lg { display: inline-block; width: 14px; height: 10px; border-radius: 3px; border: 1px solid var(--border-strong); background: var(--panel); }
 .map-legend .lg.goal { background: var(--accent-soft); border-color: color-mix(in srgb, var(--accent) 35%, transparent); }
-.map-scroll { overflow: auto; max-height: 74vh; margin-top: 12px; border: 1px solid var(--border); border-radius: var(--radius); box-shadow: var(--shadow-sm);
-  background: radial-gradient(var(--border) 1px, transparent 1px) 0 0 / 18px 18px, var(--bg); }
-.map { position: relative; margin: 0 auto; }
+/* A canvas: app.js pans and zooms .map inside it with a transform, and moves the dot grid along. */
+.map-view { position: relative; overflow: clip; min-height: 240px; margin-top: 12px; border: 1px solid var(--border); border-radius: var(--radius); box-shadow: var(--shadow-sm);
+  background: radial-gradient(var(--border) 1px, transparent 1px) 0 0 / 18px 18px, var(--bg); touch-action: none; user-select: none; -webkit-user-select: none; cursor: grab; }
+.map-view.panning { cursor: grabbing; }
+.map { position: absolute; left: 0; top: 0; transform-origin: 0 0; }
+.mnode.dragging { z-index: 2; cursor: grabbing; border-color: var(--accent); box-shadow: var(--shadow); transition: none; }
+.map-zoom { position: absolute; right: 10px; bottom: 10px; display: flex; align-items: center; gap: 2px; padding: 3px; border: 1px solid var(--border); border-radius: 9px;
+  background: var(--panel); box-shadow: var(--shadow-sm); cursor: default; }
+.map-zoom .btn[hidden] { display: none; }
+.map-pct { min-width: 48px; height: 30px; border: 0; border-radius: 7px; background: none; color: var(--muted); font: inherit; font-size: 12px; font-variant-numeric: tabular-nums; cursor: pointer; }
+.map-pct:hover { background: var(--hover); color: var(--text); }
 .medges { position: absolute; inset: 0; overflow: visible; pointer-events: none; }
 .medge { fill: none; stroke: var(--border-strong); stroke-width: 1.5; transition: opacity .12s; }
 .medge.toward { stroke: color-mix(in srgb, var(--accent) 45%, var(--border-strong)); }
@@ -950,7 +958,7 @@ table.plain { width: 100%; border-collapse: collapse; font-size: 13px; margin-to
 
 @media (max-width: 860px) {
   .map-head { flex-direction: column; gap: 12px; }
-  .map-scroll { max-height: none; }
+  .map-view { height: 60vh !important; }
   .gt-meta { display: none; }
   .chip-x { width: 32px; height: 32px; }
   .chip.add-tag, .tag-input { height: 32px; }

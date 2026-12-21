@@ -5276,12 +5276,39 @@ class MapTraysTest(unittest.TestCase):
         self.assertEqual(self.js("settledText([{status: 'resolved'}, {status: 'expired'}, {status: 'expired'}])"),
                          "3 settled · 1 decided · 2 expired")
 
-    def test_a_layer_is_as_tall_as_its_tallest_card(self):
+    def test_a_card_sits_just_below_the_lowest_card_it_hangs_from(self):
         at = self.js(f"(() => {{ const t = mapTrays({self.GRAPH}); const L = layoutMap(t, (n) => n.id === 'G-1' ? 300 : MAP.h);"
                      " return Object.fromEntries([...L.at].map(([id, p]) => [id, p.y])); })()")
         self.assertEqual(at["G-1"], 20)
         self.assertEqual(at["G-2"], 20 + 300 + 56)
         self.assertEqual(at["D-3"], at["G-2"] + 84 + 56)
+        self.assertEqual(at["D-4"], at["D-3"] + 84 + 56)  # below D-3, which it depends on, not just below G-2
+        self.assertEqual(at["D-5"], at["D-4"] + 84 + 56)  # hangs from nothing: in the rows below everything else
+
+    def test_each_goal_keeps_what_serves_it_together_under_it(self):
+        # G-1 <- G-2, G-3 <- (G-5, G-6); G-4 <- (G-7, G-8); G-9 alone; D-1..D-6 hang from nothing.
+        serves = {"G-2": "G-1", "G-3": "G-1", "G-5": "G-3", "G-6": "G-3", "G-7": "G-4", "G-8": "G-4"}
+        graph = json.dumps({"nodes": [{"id": f"G-{i}", "kind": "goal", "status": "active"} for i in range(1, 10)]
+                            + [{"id": f"D-{i}", "kind": "decision", "status": "open"} for i in range(1, 7)],
+                            "edges": [{"from": a, "to": b, "kind": "serves"} for a, b in serves.items()]})
+        at = self.js(f"(() => {{ const L = layoutMap({graph}); return Object.fromEntries([...L.at].map(([id, p]) => [id, [p.x, p.y]])); }})()")
+        x = {k: v[0] for k, v in at.items()}
+        mid = lambda *ids: sum(x[i] for i in ids) / len(ids)
+        # A goal is centred over what serves it.
+        self.assertEqual(x["G-3"], mid("G-5", "G-6"))
+        self.assertEqual(x["G-1"], mid("G-2", "G-3"))
+        self.assertEqual(x["G-4"], mid("G-7", "G-8"))
+        # One tree never reaches into another's columns, and a goal on its own comes after the trees.
+        tree1 = [x[i] for i in ("G-1", "G-2", "G-3", "G-5", "G-6")]
+        tree4 = [x[i] for i in ("G-4", "G-7", "G-8")]
+        self.assertLess(max(tree1) + 260, min(tree4))
+        self.assertLess(max(tree4) + 260, x["G-9"])
+        # Decisions that hang from nothing are laid out in rows below the trees, not in one long line.
+        lowest = max(at[i][1] for i in at if i.startswith("G-")) + 84 + 56
+        rows = sorted({at[f"D-{i}"][1] for i in range(1, 7)})
+        self.assertEqual(rows[0], lowest)
+        self.assertEqual(len(rows), 1)  # six fit in the width of the trees above them
+        self.assertEqual(sorted(x[f"D-{i}"] for i in range(1, 7)), [20 + i * 280 for i in range(6)])
 
 
 @unittest.skipUnless(__import__("shutil").which("node"), "needs node to run the GUI's markdown renderer")

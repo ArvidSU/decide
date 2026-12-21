@@ -91,6 +91,7 @@ const ICONS = {
   message: '<path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/>',
   plus: '<path d="M12 5v14M5 12h14"/>',
   minus: '<path d="M5 12h14"/>',
+  fit: '<path d="M4 9V4h5M15 4h5v5M20 15v5h-5M9 20H4v-5"/>',
   help: '<circle cx="12" cy="12" r="9"/><path d="M9.1 9a3 3 0 0 1 5.8 1c0 2-3 3-3 3M12 17h.01"/>',
   send: '<path d="m22 2-7 20-4-9-9-4z"/><path d="M22 2 11 13"/>',
   eye: '<path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12z"/><circle cx="12" cy="12" r="3"/>',
@@ -2306,52 +2307,80 @@ function settledText(ds) {
     .filter(([st]) => n(st)).map(([st, word]) => `${n(st)} ${word}`)].join(" · ");
 }
 
-// Layered layout: what something is for sits above it. A goal sits below the goals it serves; a decision
-// below its goals and the decisions it depends on. Decisions without either start below every goal.
-// A layer is as tall as its tallest card, since a goal's card grows with its tray.
-const MAP = { w: 260, h: 84, gx: 20, gy: 56, pad: 20 };
+// What something is for sits above it: a goal below the goals it serves, a decision below its goals and the decisions
+// it depends on, each just below the lowest card it hangs from (a card grows with its tray). Decisions without either
+// start below every goal. Across, each card is drawn under one of those (the lowest), as a tree: a goal's subgoals
+// and linked decisions sit together under it, and it's centred over them, so one tree never interleaves with another.
+// Cards that hang from nothing and have nothing under them are laid out in rows of their own below the trees.
+const MAP = { w: 260, h: 84, gx: 20, gy: 56, pad: 20, tree: 60 };
 
 function layoutMap(g, heightOf = () => MAP.h) {
   const nodes = new Map(g.nodes.map((n) => [n.id, { ...n, ups: [], downs: [] }]));
   const edges = g.edges.filter((e) => nodes.has(e.from) && nodes.has(e.to));
   for (const e of edges) { nodes.get(e.from).ups.push(e.to); nodes.get(e.to).downs.push(e.from); }
-  const rank = new Map();
-  let floor = 0;
-  const rankOf = (id) => {
-    if (!rank.has(id)) {
-      const n = nodes.get(id);
-      rank.set(id, 0);  // guards against a cycle, which the server refuses anyway
-      rank.set(id, n.ups.length ? 1 + Math.max(...n.ups.map(rankOf)) : n.kind === "goal" ? 0 : floor);
-    }
-    return rank.get(id);
-  };
   const all = [...nodes.values()].sort((a, b) => (a.kind === b.kind ? 0 : a.kind === "goal" ? -1 : 1) || num(a.id) - num(b.id));
-  all.filter((n) => n.kind === "goal").forEach((n) => rankOf(n.id));
-  floor = Math.max(-1, ...all.filter((n) => n.kind === "goal").map((n) => rank.get(n.id))) + 1;
-  all.forEach((n) => rankOf(n.id));
-  const layers = [];
-  for (const n of all) (layers[rank.get(n.id)] ||= []).push(n);
+  const h = new Map(all.map((n) => [n.id, heightOf(n)]));
+  const y = new Map(), parent = new Map();
+  let floor = MAP.pad;
+  const yOf = (id) => {
+    if (!y.has(id)) {
+      const n = nodes.get(id);
+      y.set(id, MAP.pad);  // guards against a cycle, which the server refuses anyway
+      let lowest = -Infinity;
+      for (const up of n.ups) {
+        const below = yOf(up) + h.get(up) + MAP.gy;
+        if (below > lowest) { lowest = below; parent.set(id, up); }
+      }
+      y.set(id, Math.max(n.kind === "goal" ? MAP.pad : floor, lowest));
+    }
+    return y.get(id);
+  };
+  const goals = all.filter((n) => n.kind === "goal");
+  goals.forEach((n) => yOf(n.id));
+  floor = Math.max(MAP.pad - MAP.gy, ...goals.map((n) => y.get(n.id) + h.get(n.id))) + MAP.gy;
+  all.forEach((n) => yOf(n.id));
+
+  const kids = new Map(all.map((n) => [n.id, []]));
+  for (const n of all) if (parent.has(n.id)) kids.get(parent.get(n.id)).push(n);
+  const roots = all.filter((n) => !parent.has(n.id));
+  const lone = roots.filter((n) => n.kind !== "goal" && !kids.get(n.id).length);
+  const trees = roots.filter((n) => !lone.includes(n));
+  // Trees first, then goals on their own.
+  trees.sort((a, b) => !kids.get(a.id).length - !kids.get(b.id).length);
+
   const step = MAP.w + MAP.gx;
+  const width = new Map();
+  const widthOf = (n) => {
+    const ks = kids.get(n.id);
+    const w = Math.max(MAP.w, ks.reduce((s, k) => s + widthOf(k), 0) + MAP.gx * (ks.length - 1));
+    width.set(n.id, w);
+    return w;
+  };
   const x = new Map();
-  layers.forEach((l) => l?.forEach((n, i) => x.set(n.id, i * step)));
-  const mean = (ids) => ids.reduce((s, id) => s + x.get(id), 0) / ids.length;
-  // Order each layer by where its neighbours are (fewer crossings), then pull nodes toward them without overlapping.
-  for (let pass = 0; pass < 6; pass++) {
-    const down = pass % 2 === 0;
-    for (const layer of down ? layers : [...layers].reverse()) {
-      if (!layer) continue;
-      const want = new Map(layer.map((n) => { const near = down ? n.ups : n.downs; return [n.id, near.length ? mean(near) : x.get(n.id)]; }));
-      layer.sort((a, b) => want.get(a.id) - want.get(b.id));
-      let at = -Infinity;
-      for (const n of layer) { at = Math.max(want.get(n.id), at + step); x.set(n.id, at); }
-      for (let i = layer.length - 2; i >= 0; i--) x.set(layer[i].id, Math.min(x.get(layer[i].id), x.get(layer[i + 1].id) - step));
+  const place = (n, left) => {
+    const ks = kids.get(n.id);
+    if (!ks.length) return x.set(n.id, left + (width.get(n.id) - MAP.w) / 2);
+    let at = left + (width.get(n.id) - (ks.reduce((s, k) => s + width.get(k.id), 0) + MAP.gx * (ks.length - 1))) / 2;
+    for (const k of ks) { place(k, at); at += width.get(k.id) + MAP.gx; }
+    x.set(n.id, (x.get(ks[0].id) + x.get(ks.at(-1).id)) / 2);
+  };
+  let left = MAP.pad;
+  trees.forEach((n, i) => {
+    if (i) left += kids.get(n.id).length || kids.get(trees[i - 1].id).length ? MAP.tree : MAP.gx;
+    widthOf(n);
+    place(n, left);
+    left += width.get(n.id);
+  });
+  if (lone.length) {
+    const cols = Math.max(4, Math.floor((left - MAP.pad + MAP.gx) / step), Math.ceil(Math.sqrt(lone.length)));
+    let top = Math.max(floor, ...all.filter((n) => !lone.includes(n)).map((n) => y.get(n.id) + h.get(n.id) + MAP.gy));
+    for (let i = 0; i < lone.length; i += cols) {
+      const row = lone.slice(i, i + cols);
+      row.forEach((n, j) => { x.set(n.id, MAP.pad + j * step); y.set(n.id, top); });
+      top += Math.max(...row.map((n) => h.get(n.id))) + MAP.gy;
     }
   }
-  const h = new Map(all.map((n) => [n.id, heightOf(n)]));
-  const top = [];
-  layers.forEach((l, i) => { top[i] = i ? top[i - 1] + Math.max(0, ...(layers[i - 1] || []).map((n) => h.get(n.id))) + MAP.gy : MAP.pad; });
-  const minX = Math.min(...x.values());
-  const at = new Map(all.map((n) => [n.id, { x: x.get(n.id) - minX + MAP.pad, y: top[rank.get(n.id)], h: h.get(n.id) }]));
+  const at = new Map(all.map((n) => [n.id, { x: x.get(n.id), y: y.get(n.id), h: h.get(n.id) }]));
   return {
     nodes: all, edges, at,
     width: Math.max(...[...at.values()].map((p) => p.x)) + MAP.w + MAP.pad,
@@ -2366,7 +2395,7 @@ function mapNodeHtml(n, p, focus, tray = []) {
     : n.status === "resolved" ? `→ ${n.outcome.join(", ")}`
     : isWaiting(n) ? `after ${n.waiting_on.join(", ")}` : n.status === "open" ? "Undecided" : n.status[0].toUpperCase() + n.status.slice(1);
   const cls = `${n.kind} ${esc(n.status)} ${n.id === focus ? "focus" : ""} ${n.context ? "context" : ""}`;
-  const attrs = `href="/${goal ? "g" : "d"}/${esc(n.id)}" data-nav title="${esc(`${n.id}: ${n.title}${n.context ? " (doesn't have the tag: shown because what does leads up to it)" : ""}`)}"`;
+  const attrs = `href="/${goal ? "g" : "d"}/${esc(n.id)}" data-nav draggable="false" title="${esc(`${n.id}: ${n.title}${n.context ? " (doesn't have the tag: shown because what does leads up to it)" : ""}`)}"`;
   const inner = `<span class="mn-top">${goal ? icon("target", 12) : statusIcon(n, 12)}<span>${goal ? "Goal " : ""}${esc(n.id)}</span>
       ${n.changed ? `<span class="mn-changed" title="Changed its mind ${n.changed} time${n.changed > 1 ? "s" : ""}">${icon("rotate", 11)}${n.changed}</span>` : ""}</span>
     <span class="mn-title">${esc(n.title)}</span>
@@ -2381,43 +2410,69 @@ function mapNodeHtml(n, p, focus, tray = []) {
 function trayRowHtml(d, focus) {
   const sub = d.status === "resolved" ? `→ ${d.outcome.join(", ")}` : isWaiting(d) ? `after ${d.waiting_on.join(", ")}`
     : d.status === "open" ? "Undecided" : d.status[0].toUpperCase() + d.status.slice(1);
-  return `<a href="/d/${esc(d.id)}" data-nav class="trow ${esc(d.status)} ${d.id === focus ? "focus" : ""} ${d.context ? "context" : ""}" data-node="${esc(d.id)}"
+  return `<a href="/d/${esc(d.id)}" data-nav draggable="false" class="trow ${esc(d.status)} ${d.id === focus ? "focus" : ""} ${d.context ? "context" : ""}" data-node="${esc(d.id)}"
       title="${esc(`${d.id}: ${d.title}\n${sub}${d.changed ? `\nChanged its mind ${d.changed} time${d.changed > 1 ? "s" : ""}` : ""}`)}">${statusIcon(d, 12)}<span class="tr-id">${esc(d.id)}</span><span class="tr-title">${esc(d.title)}</span>${d.changed ? `<span class="mn-changed">${icon("rotate", 11)}${d.changed}</span>` : ""}</a>`;
 }
 
 // The map last drawn, so folding a tray can draw it again without asking the server.
 let shownMap = null;
 
+// Which map this is: the whole one with its filters, or the part of it on a goal's page. Cards moved by hand and
+// where the canvas was panned and zoomed to are kept per map, since each is laid out differently.
+function mapKey(focus) {
+  if (location.pathname !== "/map") return location.pathname;
+  return ["map", S.space, mapTags().join(","), focus, new URLSearchParams(location.search).get("all") === "1"].join("|");
+}
+function movedCards(key) {
+  try { return JSON.parse(storage(`mapCards.${key}`) || "{}"); } catch { return {}; }
+}
+const mapViews = new Map();  // key -> {x, y, k}: the canvas's pan and zoom, for as long as the page is open
+
+const edgePath = (a, b) => {
+  const x1 = a.x + MAP.w / 2, y1 = a.y, x2 = b.x + MAP.w / 2, y2 = b.y + b.h, m = (y1 + y2) / 2;
+  return `M${x1} ${y1}C${x1} ${m} ${x2} ${m} ${x2} ${y2}`;
+};
+
 function mapHtml(g, { focus } = {}) {
   if (!g.nodes.length) return "";
-  shownMap = { g, focus };
   const { nodes, edges, trays } = mapTrays(g);
   const items = new Map([...trays].map(([id, list]) => [id, trayItems(id, list, focus)]));
   const L = layoutMap({ nodes, edges }, (n) => MAP.h + trayHeight(items.get(n.id) || []));
-  const { w } = MAP;
-  const paths = L.edges.map((e) => {
-    const a = L.at.get(e.from), b = L.at.get(e.to);
-    const x1 = a.x + w / 2, y1 = a.y, x2 = b.x + w / 2, y2 = b.y + b.h, m = (y1 + y2) / 2;
-    return `<path class="medge ${e.kind}" data-from="${esc(e.from)}" data-to="${esc(e.to)}" d="M${x1} ${y1}C${x1} ${m} ${x2} ${m} ${x2} ${y2}"/>`;
-  }).join("");
+  const key = mapKey(focus);
+  const moved = movedCards(key);
+  for (const [id, [x, y]] of Object.entries(moved)) if (L.at.has(id)) Object.assign(L.at.get(id), { x, y });
+  shownMap = { g, focus, L, key };
+  const paths = L.edges.map((e) =>
+    `<path class="medge ${e.kind}" data-from="${esc(e.from)}" data-to="${esc(e.to)}" d="${edgePath(L.at.get(e.from), L.at.get(e.to))}"/>`).join("");
   // Every link, rows' included, for tracing what led to what.
   const links = g.edges.map((e) => [e.from, e.to]);
-  return `<div class="map-scroll"><div class="map" style="width:${L.width}px;height:${L.height}px" data-links="${esc(JSON.stringify(links))}">
-    <svg class="medges" width="${L.width}" height="${L.height}" aria-hidden="true">${paths}</svg>
-    ${L.nodes.map((n) => mapNodeHtml(n, L.at.get(n.id), focus, items.get(n.id))).join("")}</div></div>`;
+  const tidy = Object.keys(moved).some((id) => L.at.has(id));
+  return `<div class="map-view" style="height:min(74vh, ${L.height + 60}px)">
+    <div class="map" style="width:${L.width}px;height:${L.height}px" data-links="${esc(JSON.stringify(links))}">
+      <svg class="medges" width="${L.width}" height="${L.height}" aria-hidden="true">${paths}</svg>
+      ${L.nodes.map((n) => mapNodeHtml(n, L.at.get(n.id), focus, items.get(n.id))).join("")}</div>
+    <div class="map-zoom" role="toolbar" aria-label="Map view">
+      <button class="icon-btn" data-zoom="out" title="Zoom out (⌘/Ctrl + scroll, or pinch)" aria-label="Zoom out">${icon("minus", 15)}</button>
+      <button class="map-pct" data-zoom="actual" title="Actual size">100%</button>
+      <button class="icon-btn" data-zoom="in" title="Zoom in (⌘/Ctrl + scroll, or pinch)" aria-label="Zoom in">${icon("plus", 15)}</button>
+      <button class="icon-btn" data-zoom="fit" title="Fit the whole map" aria-label="Fit the whole map">${icon("fit", 15)}</button>
+      <button class="btn small ghost" data-zoom="tidy" title="Put the cards you moved back where the map lays them out" ${tidy ? "" : "hidden"}>${icon("undo", 13)}Tidy up</button>
+    </div></div>`;
 }
 
-// Fold or unfold part of a tray, and draw the map again where it was scrolled to.
+// Draw the map again where the canvas was, after a tray folds or the cards are tidied up.
+function redrawMap() {
+  const view = $(".map-view");
+  if (!view || !shownMap) return;
+  const parent = view.parentElement;
+  view.outerHTML = mapHtml(shownMap.g, { focus: shownMap.focus });
+  bindMaps(parent);
+}
+
 function foldTray(key) {
   S.mapUnfolded.has(key) ? S.mapUnfolded.delete(key) : S.mapUnfolded.add(key);
-  const sc = $(".map-scroll");
-  if (!sc || !shownMap) return;
-  const { scrollLeft, scrollTop } = sc;
-  sc.outerHTML = mapHtml(shownMap.g, { focus: shownMap.focus });
-  const now = $(".map-scroll");
-  bindMaps(now.parentElement, false);
-  Object.assign(now, { scrollLeft, scrollTop });
-  now.querySelector(`[data-key="${CSS.escape(key)}"]`)?.focus();
+  redrawMap();
+  $(".map-view")?.querySelector(`[data-key="${CSS.escape(key)}"]`)?.focus({ preventScroll: true });
 }
 
 const mapLegend = () => `<div class="map-legend" aria-hidden="true">
@@ -2428,34 +2483,169 @@ const mapLegend = () => `<div class="map-legend" aria-hidden="true">
 
 // Hovering or focusing a node, or a decision in a goal's card, lights up everything that led to it and
 // everything it led to.
-function bindMaps(root = $("#main"), scroll = true) {
-  root.querySelectorAll(".map").forEach((map) => {
-    const ups = {}, downs = {};
-    for (const [from, to] of JSON.parse(map.dataset.links)) { (ups[from] ||= []).push(to); (downs[to] ||= []).push(from); }
-    const reach = (id, adj, seen) => { for (const n of adj[id] || []) if (!seen.has(n)) { seen.add(n); reach(n, adj, seen); } return seen; };
-    let current = null;
-    const trace = (id) => {
-      if (id === current) return;
-      current = id;
-      map.classList.toggle("tracing", !!id);
-      if (!id) return;
-      const keep = new Set([id, ...reach(id, ups, new Set()), ...reach(id, downs, new Set())]);
-      map.querySelectorAll("[data-node]").forEach((n) => n.classList.toggle("lit", keep.has(n.dataset.node)));
-      map.querySelectorAll(".medge").forEach((p) => p.classList.toggle("lit", keep.has(p.dataset.from) && keep.has(p.dataset.to)));
-    };
-    const at = (e) => e.target.closest(".trow, .mnode")?.dataset.node || null;
-    map.addEventListener("pointerover", (e) => trace(at(e)));
-    map.addEventListener("pointerleave", () => trace(null));
-    map.addEventListener("focusin", (e) => trace(at(e)));
-    map.addEventListener("focusout", () => trace(null));
-    if (!scroll) return;
-    // Start with the focused node in view.
-    const f = map.querySelector(".mnode.focus") || map.querySelector(".trow.focus")?.closest(".mnode");
-    const sc = map.parentElement;
-    sc.scrollLeft = f ? f.offsetLeft - sc.clientWidth / 2 + MAP.w / 2 : (sc.scrollWidth - sc.clientWidth) / 2;
-    const row = map.querySelector(".trow.focus");
-    if (row) sc.scrollTop = f.offsetTop + row.offsetTop - sc.clientHeight / 2;
+function bindTracing(map) {
+  const ups = {}, downs = {};
+  for (const [from, to] of JSON.parse(map.dataset.links)) { (ups[from] ||= []).push(to); (downs[to] ||= []).push(from); }
+  const reach = (id, adj, seen) => { for (const n of adj[id] || []) if (!seen.has(n)) { seen.add(n); reach(n, adj, seen); } return seen; };
+  let current = null;
+  const trace = (id) => {
+    if (id === current) return;
+    current = id;
+    map.classList.toggle("tracing", !!id);
+    if (!id) return;
+    const keep = new Set([id, ...reach(id, ups, new Set()), ...reach(id, downs, new Set())]);
+    map.querySelectorAll("[data-node]").forEach((n) => n.classList.toggle("lit", keep.has(n.dataset.node)));
+    map.querySelectorAll(".medge").forEach((p) => p.classList.toggle("lit", keep.has(p.dataset.from) && keep.has(p.dataset.to)));
+  };
+  const at = (e) => e.target.closest(".trow, .mnode")?.dataset.node || null;
+  map.addEventListener("pointerover", (e) => trace(at(e)));
+  map.addEventListener("pointerleave", () => trace(null));
+  map.addEventListener("focusin", (e) => trace(at(e)));
+  map.addEventListener("focusout", () => trace(null));
+}
+
+// The map is a canvas: drag the background to pan, ⌘/Ctrl + scroll or pinch to zoom, and drag a card
+// to move it. Where cards were moved to is kept in this browser, per map; "Tidy up" lays them out again.
+const ZOOM = { min: 0.1, max: 2, step: 1.25 };
+function bindMaps(root = $("#main")) {
+  const view = root.querySelector(".map-view");
+  if (!view || !shownMap) return;
+  const map = view.querySelector(".map"), pct = view.querySelector(".map-pct");
+  const { L, key } = shownMap;
+  bindTracing(map);
+  const clamp = (k) => Math.min(ZOOM.max, Math.max(ZOOM.min, k));
+  let v = mapViews.get(key);
+  const apply = () => {
+    map.style.transform = `translate(${v.x}px, ${v.y}px) scale(${v.k})`;
+    view.style.backgroundPosition = `${v.x}px ${v.y}px`;
+    view.style.backgroundSize = `${18 * v.k}px ${18 * v.k}px`;
+    pct.textContent = `${Math.round(v.k * 100)}%`;
+    mapViews.set(key, v);
+  };
+  const bounds = () => {
+    const ps = [...L.at.values()];
+    const x = Math.min(...ps.map((p) => p.x)), y = Math.min(...ps.map((p) => p.y));
+    return { x, y, w: Math.max(...ps.map((p) => p.x)) + MAP.w - x, h: Math.max(...ps.map((p) => p.y + p.h)) - y };
+  };
+  const fit = (least = ZOOM.min, top = false) => {
+    const b = bounds(), W = view.clientWidth, H = view.clientHeight, pad = MAP.pad;
+    const k = clamp(Math.max(least, Math.min((W - 2 * pad) / b.w, (H - 2 * pad) / b.h, 1)));
+    // What doesn't fit starts at the top left, where the first tree is.
+    v = { k, x: b.w * k <= W - 2 * pad ? (W - b.w * k) / 2 - b.x * k : pad - b.x * k,
+          y: b.h * k <= H - 2 * pad && !top ? (H - b.h * k) / 2 - b.y * k : pad - b.y * k };
+    apply();
+  };
+  const zoomAt = (k, cx = view.clientWidth / 2, cy = view.clientHeight / 2) => {
+    k = clamp(k);
+    v = { k, x: cx - (cx - v.x) * k / v.k, y: cy - (cy - v.y) * k / v.k };
+    apply();
+  };
+  // Bring a card into view if it's outside it.
+  const show = (el, row) => {
+    const p = L.at.get(el.dataset.node), W = view.clientWidth, H = view.clientHeight;
+    const top = p.y + (row ? row.offsetTop + el.querySelector(".mtray").offsetTop : 0), h = row ? TRAY.row : Math.min(p.h, H / v.k);
+    const sx = v.x + p.x * v.k, sy = v.y + top * v.k;
+    if (sx >= 0 && sx + MAP.w * v.k <= W && sy >= 0 && sy + h * v.k <= H) return;
+    v = { ...v, x: W / 2 - (p.x + MAP.w / 2) * v.k, y: H / 2 - (top + h / 2) * v.k };
+    apply();
+  };
+  if (v) apply();
+  else {
+    // Start with the focused card in view at full size, else with as much of the map as can still be read.
+    const row = map.querySelector(".trow.focus"), f = map.querySelector(".mnode.focus") || row?.closest(".mnode");
+    fit(0.5, true);
+    if (f) { zoomAt(1); show(f, row); }
+  }
+
+  view.addEventListener("click", (e) => {
+    const b = e.target.closest("[data-zoom]");
+    if (!b) return;
+    const z = b.dataset.zoom;
+    if (z === "in" || z === "out") zoomAt(v.k * (z === "in" ? ZOOM.step : 1 / ZOOM.step));
+    else if (z === "actual") zoomAt(1);
+    else if (z === "fit") fit();
+    else if (z === "tidy") { storage(`mapCards.${key}`, null); redrawMap(); }
   });
+  // Scrolling is left to the page, so the map is no trap; with ⌘/Ctrl (or a pinch, which comes as one) it zooms.
+  view.addEventListener("wheel", (e) => {
+    if (!e.ctrlKey && !e.metaKey) return;
+    e.preventDefault();
+    const r = view.getBoundingClientRect(), unit = e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? r.height : 1;
+    const d = Math.max(-50, Math.min(50, e.deltaY * unit));
+    zoomAt(v.k * Math.exp(-d * 0.008), e.clientX - r.left, e.clientY - r.top);
+  }, { passive: false });
+  // Tabbing to a card brings it into view; a click's focus doesn't, or the canvas would move under the pointer.
+  view.addEventListener("focusin", (e) => {
+    const card = e.target.closest(".mnode");
+    if (card && e.target.matches(":focus-visible")) show(card, e.target.closest(".trow"));
+  });
+
+  // Dragging: the background pans, a card moves. A press that hardly moves is still a click.
+  const pointers = new Map();
+  let drag = null, dragged = false;
+  const local = (e) => { const r = view.getBoundingClientRect(); return { x: e.clientX - r.left, y: e.clientY - r.top }; };
+  const pinch = () => {
+    const [a, b] = [...pointers.values()];
+    return { d: Math.hypot(a.x - b.x, a.y - b.y) || 1, x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 };
+  };
+  const moveEdges = (id) => map.querySelectorAll(`.medge[data-from="${CSS.escape(id)}"], .medge[data-to="${CSS.escape(id)}"]`)
+    .forEach((p) => p.setAttribute("d", edgePath(L.at.get(p.dataset.from), L.at.get(p.dataset.to))));
+  view.addEventListener("pointerdown", (e) => {
+    if (e.button !== 0 || e.target.closest(".map-zoom")) return;
+    pointers.set(e.pointerId, local(e));
+    dragged = false;
+    if (pointers.size === 2) {
+      drag?.card?.classList.remove("dragging");
+      const p = pinch();
+      drag = { pinch: p, v: v };
+      return;
+    }
+    const card = e.target.closest(".mnode");
+    drag = { start: local(e), v, card, from: card && { ...L.at.get(card.dataset.node) }, moved: false };
+  });
+  view.addEventListener("pointermove", (e) => {
+    if (!drag || !pointers.has(e.pointerId)) return;
+    pointers.set(e.pointerId, local(e));
+    if (drag.pinch) {
+      if (pointers.size < 2) return;
+      const p = pinch(), k = clamp(drag.v.k * p.d / drag.pinch.d);
+      const cx = (drag.pinch.x - drag.v.x) / drag.v.k, cy = (drag.pinch.y - drag.v.y) / drag.v.k;
+      v = { k, x: p.x - cx * k, y: p.y - cy * k };
+      return apply();
+    }
+    const now = local(e), dx = now.x - drag.start.x, dy = now.y - drag.start.y;
+    if (!drag.moved) {
+      if (Math.hypot(dx, dy) < 4) return;
+      drag.moved = true;
+      view.setPointerCapture(e.pointerId);
+      (drag.card || view).classList.add(drag.card ? "dragging" : "panning");
+    }
+    if (!drag.card) { v = { ...drag.v, x: drag.v.x + dx, y: drag.v.y + dy }; return apply(); }
+    const id = drag.card.dataset.node, p = L.at.get(id);
+    Object.assign(p, { x: Math.round(drag.from.x + dx / v.k), y: Math.round(drag.from.y + dy / v.k) });
+    drag.card.style.left = `${p.x}px`;
+    drag.card.style.top = `${p.y}px`;
+    moveEdges(id);
+  });
+  const end = (e) => {
+    if (!pointers.delete(e.pointerId) || !drag) return;
+    if (drag.pinch) { dragged = true; if (!pointers.size) drag = null; return; }
+    if (drag.moved) {
+      dragged = true;
+      view.classList.remove("panning");
+      if (drag.card) {
+        drag.card.classList.remove("dragging");
+        const id = drag.card.dataset.node, p = L.at.get(id);
+        storage(`mapCards.${key}`, JSON.stringify({ ...movedCards(key), [id]: [p.x, p.y] }));
+        view.querySelector('[data-zoom="tidy"]').hidden = false;
+      }
+    }
+    drag = null;
+  };
+  view.addEventListener("pointerup", end);
+  view.addEventListener("pointercancel", end);
+  // The click that ends a drag doesn't open what was dragged.
+  view.addEventListener("click", (e) => { if (dragged) { e.preventDefault(); e.stopPropagation(); dragged = false; } }, true);
 }
 
 // Goals as an outline: each under the goals it serves (one serving several shows under each).
@@ -2528,10 +2718,10 @@ async function renderMap() {
   // Every tag in this space; decisions count too, since agents tag them.
   const known = [...new Set([...tags, ...[...S.goals, ...S.list].filter(inSpace).flatMap((x) => x.tags || [])])].sort();
   const main = $("#main");
-  const scroll = main.scrollTop, mapScroll = $(".map-scroll")?.scrollLeft;
+  const scroll = main.scrollTop;
   main.innerHTML = `<div class="page wide">
     <div class="map-head"><div><h1 class="d-title">Map</h1>
-      <p>Goals are why decisions are made. Each goal serves larger ones, from the vision down to technical goals, and each decision is a step toward one, listed in its card with the settled ones folded. Hover anything to trace what led to it and what it led to.</p></div>
+      <p>Goals are why decisions are made. Each goal serves larger ones, from the vision down to technical goals, and each decision is a step toward one, listed in its card with the settled ones folded. Hover anything to trace what led to it and what it led to. Drag the background to move around, ⌘/Ctrl + scroll or pinch to zoom, and drag a card to move it.</p></div>
       <button class="btn primary" data-action="new-goal">${icon("plus", 15)}New goal</button></div>
     ${known.length ? `<div class="tag-filter" role="group" aria-label="Only show goals and decisions with these tags">
         <span class="tlabel">${icon("filter", 14)}Topics</span>
@@ -2551,7 +2741,6 @@ async function renderMap() {
     ${insightsHtml(ins)}
   </div>`;
   main.scrollTop = scroll;
-  if (mapScroll != null && $(".map-scroll")) $(".map-scroll").scrollLeft = mapScroll;
   $("#map-all")?.addEventListener("change", (e) => {
     const p = new URLSearchParams(location.search);
     if (e.target.checked) p.set("all", "1"); else p.delete("all");
