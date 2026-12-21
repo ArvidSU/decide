@@ -566,18 +566,35 @@ def _start_target(args, old: dict | None) -> dict | None:
     given = _permissions(args.start_permissions, args.start_allow)
     on = {"on": [c.strip() for c in args.start_on.split(",")]} if args.start_on else {}
     never = (args.start_again or "").strip() == "never"
-    again = lambda t: t and ({k: v for k, v in t.items() if k != "again"} | (
+    told = _start_instructions(args.start_instructions)
+    # How often they start and what they're told stay as they were unless given anew, whoever proposes it.
+    again = lambda t: t and ({k: v for k, v in t.items() if k not in ("again", "instructions")} | (
         {"again": _parse_every(args.start_again, "--start-again")} if args.start_again and not never
-        else {"again": old["again"]} if old and old.get("again") and not never else {}))
+        else {"again": old["again"]} if old and old.get("again") and not never else {}) | (
+        {"instructions": told} if told else
+        {"instructions": old["instructions"]} if old and old.get("instructions") and not args.no_start_instructions else {}))
     # --permissions and --allow are for the session that proposes the check, not for the ones it starts.
     target = _resume_target(argparse.Namespace(**vars(args) | {"permissions": None, "allow": None}))
     if not target:
-        if not old and (given or on or args.start_again):
-            sys.exit("error: --start-on, --start-again, --start-permissions and --start-allow need an agent session to "
-                     "take the agent from (or --agent and --session)")
+        if not old and (given or on or args.start_again or told):
+            sys.exit("error: --start-on, --start-again, --start-permissions, --start-allow and --start-instructions need "
+                     "an agent session to take the agent from (or --agent and --session)")
         return again(old and old | given | on)
     target.pop("session_id")
     return again(_keep_given(target | given, old) | (on or {"on": (old or {}).get("on", ["breached"])}))
+
+
+def _start_instructions(path: str | None) -> str | None:
+    """--start-instructions FILE (- for stdin): what a standard's sessions do in place of the usual steps."""
+    if path is None:
+        return None
+    try:
+        text = sys.stdin.read() if path == "-" else open(path, encoding="utf-8").read()
+    except (OSError, UnicodeDecodeError) as exc:
+        sys.exit(f"error: can't read the instructions in {path}: {exc}")
+    if not text.strip():
+        sys.exit(f"error: {path} is empty. --no-start-instructions goes back to the usual steps")
+    return text.strip()
 
 
 def _importance(args, body: dict):
@@ -836,7 +853,11 @@ def _goal_leash(g: dict) -> str:
         "  starts no sessions: its changes only get logged" if p.get("every") else "",
         (f"  and another {_every_words(start['again'])} after one ended, while it stays {' or '.join(start['on'])}"
          if start.get("again") else f"  once for each change: while it stays {' or '.join(start['on'])} after that "
-         "session ended, no other starts (--start-again 6h starts more)") if start else "") if line)
+         "session ended, no other starts (--start-again 6h starts more)") if start else "",
+        *(["  told what to do by the standard's own instructions, in place of an outcome for each incident and its "
+           "proof (--start-instructions FILE, agreed to by the user):",
+           *(f"    {line}".rstrip() for line in start["instructions"].splitlines())]
+          if start and start.get("instructions") else [])) if line)
 
 
 def _standard_line(g: dict) -> str:
@@ -962,7 +983,7 @@ def cmd_goal_proof(args):
         # with --start-again a condition that lasts starts more.
         body["start"] = _start_target(args, old.get("start"))
     elif (args.every or args.start_on or args.no_start or args.start_again or args.start_permissions
-          or args.start_allow is not None):
+          or args.start_allow is not None or args.start_instructions or args.no_start_instructions):
         sys.exit(f"error: {args.id} is an outcome: --every, --no-start and --start-… are for a standard's check. To make "
                  f"it a standard: `decide goal proof {args.id} --remove` if it has a proof, then "
                  f"`decide goal set {args.id} --kind standard`")
@@ -975,7 +996,8 @@ def cmd_goal_proof(args):
     print(f"{g['id']}  {_proof_line(g['proof'])}\n  {g['url']}")
     print(_goal_leash(g), end="")
     if wider := g["proof"].get("start_widened"):
-        print(f"  that is more than the user agreed to ({', '.join(wider)}), so it has to be agreed on again: until "
+        print(f"  that is {'more than' if wider != ['instructions'] else 'not what'} the user agreed to "
+              f"({', '.join(wider)}), so it has to be agreed on again: until "
               f"then {g['id']} isn't checked and starts no sessions. Tell the user why its sessions need it.")
 
 
@@ -2483,6 +2505,7 @@ def _check_one(client: Client, gid: str, standards: _Standards, log_dir: str):
 def _standard_prompt(g: dict) -> str:
     """What a fresh session started for a standard's change of condition is told."""
     s, p = g["standard"], g["proof"]
+    told = (p["start"] or {}).get("instructions")
     # The latest check, when the resumer reported one since the change: a check that was overdue has run by now.
     data, check = (s["changed"] or {}).get("data") or {}, s["check"]
     if check and check["condition"] == s["condition"] and parse_ts(check["at"]) >= parse_ts(s["since"]):
@@ -2502,13 +2525,16 @@ def _standard_prompt(g: dict) -> str:
                       f"the one before is over and the standard is still {s['condition']}. Carry on from what it left: "
                       "the outcomes below, the state of the directory, and what `decide goal get` shows. Don't redo "
                       f"what's done. After {START_AGAIN_LIMIT} sessions in a row with no outcome toward the standard "
-                      "achieved, no more are started, so achieve one for each part you finish.", ""]
+                      "achieved, no more are started" + (
+                          " for it." if told else ", so achieve one for each part you finish."), ""]
     if p["start"]:
         lines.append(f"This session runs with {agents.leash(p['start'])}. Nobody is there to allow it more. That is "
                      "what the user agreed to: if the next sessions need more, "
                      f"`decide goal proof {g['id']} --start-permissions … --start-allow …` asks for it, and the "
                      "standard isn't checked, and starts no session, until the user has agreed to that. Say why in a "
-                     "comment on the goal. Giving them less takes no agreement.")
+                     "comment on the goal. Giving them less takes no agreement." + (
+                         " Other instructions for them (--start-instructions FILE) have to be agreed on as well."
+                         if told else ""))
     if data.get("output_tail") or data.get("error"):
         lines += ["", f"What the check said ({data.get('error') or 'exit %s' % data.get('exit_code')}):",
                   (data.get("output_tail") or "").rstrip()[-2000:]]
@@ -2519,6 +2545,18 @@ def _standard_prompt(g: dict) -> str:
         lines += ["", "So whether the standard itself holds isn't known. Find out why the check couldn't run and get it "
                       "running again: fix what it depends on, or if the check has to change, propose it anew with "
                       f"`decide goal proof {g['id']}` for the user to agree to. Then see whether the standard holds."]
+    wrong = (f"If the standard itself is wrong (its check, or what it asks for), don't bend it: ask the user with "
+             f"a decision toward {g['id']} (`decide create … --goal {g['id']}`).")
+    if told:
+        # The standard's own steps, which the user agreed to with the check, in place of an outcome and its proof.
+        return "\n".join(lines + [
+            "", "What to do:",
+            f"1. Look at it: `decide goal get {g['id']}`.",
+            "2. Follow this standard's own instructions, below. The user agreed to them with the check. They are in "
+            "place of what Decisions otherwise asks of a session like this one: create no outcome for this incident "
+            "and propose no proof, unless they say to.",
+            f"3. {wrong}",
+            "", "The standard's instructions:", told])
     lines += ["", "What to do:",
               f"1. Look at it: `decide goal get {g['id']}`.",
               f"2. Create an outcome for this incident: `decide goal create \"<what restores it>\" --serves {g['id']}`, "
@@ -2526,8 +2564,7 @@ def _standard_prompt(g: dict) -> str:
               "agrees and how the proof went.",
               "3. Do the work. Whether you work in a git worktree is up to you: make one if the work shouldn't "
               "touch the checkout you're in.",
-              f"4. If the standard itself is wrong (its check, or what it asks for), don't bend it: ask the user with "
-              f"a decision toward {g['id']} (`decide create … --goal {g['id']}`)."]
+              f"4. {wrong}"]
     return "\n".join(lines)
 
 
@@ -3610,6 +3647,15 @@ def _main(argv):
                         f"waits for the user; at most {START_AGAIN_LIMIT} in a row that achieve no outcome. `never` "
                         "(the default): a condition that lasts gets one session")
     _permission_flags(r, "start-", "a session a standard starts", "what was set before, else this session's own now")
+    r.add_argument("--start-instructions", metavar="FILE",
+                   help="a standard's: what the sessions it starts are told to do (the text in FILE, - for stdin), in "
+                        "place of the usual steps: an outcome for the incident, and its proof. For a standard whose "
+                        "incidents aren't that, like many small items settled with a decision each. They are still "
+                        "told about the standard, what its check said and what they may do. The user reads the text "
+                        "and agrees to it with the check, and another text has to be agreed on again. Kept until "
+                        "given anew")
+    r.add_argument("--no-start-instructions", action="store_true",
+                   help="a standard's: go back to the usual steps (which has to be agreed on again too)")
     r.add_argument("--remove", action="store_true", help="remove the proof")
     r.add_argument("--json", action="store_true")
     _resume_flags(r, "with the proof's result")

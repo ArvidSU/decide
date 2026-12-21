@@ -2935,6 +2935,85 @@ class DecisionsTest(unittest.TestCase):
         p = self.call("PUT", f"/api/goals/{gid}/proof", body | {"start": start | {"allow": ["Bash"]}}, expect=200)
         self.assertEqual((p["proof"]["agreed"], p["proof"]["start_widened"]), (None, ["allow"]))
 
+    def test_a_standard_gives_its_sessions_its_own_instructions_in_place_of_an_outcome_and_proof(self):
+        from decisions import cli
+        told = "Go through `sh items.sh`. For each item, ask with a decision toward the standard.\nCreate no outcome."
+        start = {"agent": "claude-code", "machine": "mb", "cwd": self.tmp}
+        body = {"success": "The latest release is less than 14 days old", "command": "sh check.sh", "machine": "mb",
+                "every": 3600}
+        gid, h = self.standard()
+        put = lambda s, **kw: self.call("PUT", f"/api/goals/{gid}/proof", body | {"start": s}, **kw)
+        breach = lambda: self.call("POST", f"/api/goals/{gid}/standard/condition",
+                                   {"hash": h, "condition": "breached", "checks": 1, "output_tail": "3 items"}, expect=201)
+        # Without them, a started session is told to create an outcome and propose its proof.
+        prompt = cli._standard_prompt(breach())
+        self.assertIn("2. Create an outcome for this incident", prompt)
+        self.assertIn("4. If the standard itself is wrong", prompt)
+        self.assertNotIn("instructions", prompt)
+        # They're what its unwatched sessions do, so giving them takes the agreement back, like more permissions.
+        for bad in (7, "x" * 8001):
+            put(start | {"instructions": bad}, expect=400)
+        put(start | {"prompt": "do this"}, expect=400)
+        g = put(start | {"instructions": f"\n{told}\n"}, expect=200)
+        p = g["proof"]
+        self.assertEqual((p["hash"], p["agreed"], p["start_widened"], p["start"]["instructions"]),
+                         (h, None, ["instructions"], told))
+        self.assertEqual(g["standard"]["condition"], "unchecked")
+        diff = [x for x in p["changes"]["parts"] if x["what"] == "start"][0]["diff"]
+        self.assertIn("-told what to do by Decisions: an outcome for each incident, and its proof", diff)
+        self.assertIn("+  Create no outcome.", diff)
+        agree = lambda p: self.call("POST", f"/api/goals/{gid}/proof/agree", {"hash": p["hash"], "start": p["start"]},
+                                    actor="me", expect=200)["proof"]
+        self.assertEqual(agree(p)["start_agreed"]["instructions"], told)
+        # The brief keeps the standard, what the check said and the leash, and gives them for steps 2 and 3.
+        prompt = cli._standard_prompt(breach())
+        for kept in ("is breached", "What holding means, as agreed with the user", "This session runs with permissions",
+                     "3 items", f"1. Look at it: `decide goal get {gid}`", "3. If the standard itself is wrong"):
+            self.assertIn(kept, prompt)
+        self.assertIn("create no outcome for this incident and propose no proof", prompt)
+        self.assertTrue(prompt.endswith("The standard's instructions:\n" + told), prompt)
+        for gone in ("Create an outcome for this incident", "Do the work. Whether you work in a git worktree", "4. "):
+            self.assertNotIn(gone, prompt)
+        # The same text again, or another schedule, is no change. Another text, or none, is agreed on again.
+        self.assertTrue(put(start | {"instructions": told, "again": 3600}, expect=200)["proof"]["agreed"])
+        for other in (start | {"instructions": told + " And tidy up."}, start):
+            p = put(other, expect=200)["proof"]
+            self.assertEqual((p["agreed"], p["start_widened"]), (None, ["instructions"]), other)
+            p = put(start | {"instructions": told}, expect=200)["proof"]
+            self.assertEqual((p["agreed"], p["start_widened"]), (None, []))
+            agree(p)
+        self.assertTrue(self.call("GET", "/api/events/verify")["ok"])
+
+        # decide goal proof reads them from a file, keeps them when left out, and drops them when told to.
+        env = os.environ | {"DECISIONS_URL": self.base, "PYTHONPATH": ROOT, "DECISIONS_MACHINE": "mb",
+                            "DECISIONS_AGENT": "claude-code", "DECISIONS_SESSION_ID": "s1"}
+        decide = lambda *a, **kw: subprocess.run([sys.executable, "-m", "decisions", *a], env=env | kw, cwd=self.tmp,
+                                                 capture_output=True, text=True)
+        path = os.path.join(self.tmp, "incident.md")
+        with open(path, "w") as fh:
+            fh.write(told + "\n")
+        gid = decide("goal", "create", "Nothing waits unanswered", "--kind", "standard", "-q").stdout.strip()
+        out = decide("goal", "proof", gid, "--command", "true", "--success", "none wait", "--start-instructions", path)
+        self.assertIn("told what to do by the standard's own instructions", out.stdout, out.stderr)
+        self.assertIn("    Create no outcome.", out.stdout)
+        self.assertNotIn("agreed on again", out.stdout)
+        start = lambda: self.call("GET", f"/api/goals/{gid}")["proof"]["start"]
+        self.assertEqual(start()["instructions"], told)
+        decide("goal", "proof", gid, "--start-again", "6h", DECISIONS_SESSION_ID="s2")
+        self.assertEqual((start()["instructions"], start()["again"]), (told, 21600))
+        self.assertIn("    Create no outcome.", decide("goal", "get", gid).stdout)
+        p = self.call("GET", f"/api/goals/{gid}")["proof"]
+        self.call("POST", f"/api/goals/{gid}/proof/agree", {"hash": p["hash"], "start": p["start"]}, actor="me", expect=200)
+        out = decide("goal", "proof", gid, "--no-start-instructions")
+        self.assertIn("not what the user agreed to (instructions), so it has to be agreed on again", out.stdout, out.stderr)
+        self.assertNotIn("instructions", start())
+        open(path, "w").close()
+        self.assertIn("is empty", decide("goal", "proof", gid, "--start-instructions", path).stderr)
+        self.assertIn("can't read", decide("goal", "proof", gid, "--start-instructions", path + ".none").stderr)
+        outcome = decide("goal", "create", "Once", "-q").stdout.strip()
+        self.assertIn("is an outcome", decide("goal", "proof", outcome, "--command", "true", "--success", "ok",
+                                              "--start-instructions", path).stderr)
+
     def test_a_standard_is_kept_holding_and_logs_only_its_changes_of_condition(self):
         gid = self.call("POST", "/api/goals", {"title": "Keep it up", "kind": "standard"}, expect=201)["id"]
         g = self.call("GET", f"/api/goals/{gid}")

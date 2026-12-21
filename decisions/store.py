@@ -979,7 +979,9 @@ def _proof(body: dict, standard: bool = False) -> tuple[dict, dict]:
 def _start(value) -> dict | None:
     """Where a standard starts a fresh agent session when its condition turns to one of `on`: like a resume target
     without a session, since each start is a new one. With `again` (seconds), another is started that long after
-    the last one ended, while the condition lasts."""
+    the last one ended, while the condition lasts. `instructions` is what those sessions are told to do in place of
+    the usual steps (an outcome for the incident, and its proof): for a standard whose incidents aren't that.
+    `prompt` isn't taken: the rest of what a session is told is the standard itself."""
     if value is None:
         return None
     if not isinstance(value, dict) or not all(isinstance(value.get(k), str) and value[k].strip()
@@ -991,12 +993,21 @@ def _start(value) -> dict | None:
     out = _resume(value | {"session_id": "-"})
     del out["session_id"]
     if "prompt" in out:
-        raise ApiError(400, "start.prompt isn't taken: the session is told about the standard")
+        raise ApiError(400, "start.prompt isn't taken: the session is told about the standard. start.instructions "
+                            "replaces the steps it's given (create an outcome, propose its proof)")
+    told = value.get("instructions")
+    if told is not None and (not isinstance(told, str) or len(told) > MAX_START_INSTRUCTIONS):
+        raise ApiError(400, f"start.instructions must be text of up to {MAX_START_INSTRUCTIONS} characters")
+    if told and told.strip():
+        out["instructions"] = told.strip()
     again = value.get("again")
     if again is not None and (isinstance(again, bool) or not isinstance(again, (int, float)) or again < MIN_START_AGAIN):
         raise ApiError(400, f"start.again must be at least {MIN_START_AGAIN} seconds ({duration_words(MIN_START_AGAIN)}): "
                             "how long after a session ended another is started, while the condition lasts")
     return out | {"on": [c for c in ("notice", "breached") if c in on]} | ({"again": int(again)} if again else {})
+
+
+MAX_START_INSTRUCTIONS = 8000  # characters of a standard's own instructions to the sessions it starts
 
 
 # Permission modes (Claude Code's) and sandbox modes (Codex's), each from the one that lets a session do least.
@@ -1006,10 +1017,11 @@ MODE_ORDER = (("plan", "default", "acceptEdits", "auto", "bypassPermissions"),
 
 def start_widened(agreed: dict | None, now: dict | None) -> list[str]:
     """What a standard's `start` target `now` gives the sessions it starts beyond the one the user `agreed` to: any
-    of `sessions` (it started none), `agent`, `machine`, `cwd`, `add_dirs`, `permissions`, `allow`. Nobody watches
-    those sessions, so the user agrees to this as to the command. Less (a mode earlier in MODE_ORDER, fewer rules
-    or directories, no sessions) is not wider, and neither is when or how often they start (`on`, `again`). A mode
-    this doesn't know is wider than any other."""
+    of `sessions` (it started none), `agent`, `machine`, `cwd`, `add_dirs`, `permissions`, `allow`, `instructions`.
+    Nobody watches those sessions, so the user agrees to this as to the command. Less (a mode earlier in MODE_ORDER,
+    fewer rules or directories, no sessions) is not wider, and neither is when or how often they start (`on`,
+    `again`). A mode this doesn't know is wider than any other. What the sessions are told to do (`instructions`)
+    has no less or more: any other text than the one agreed to counts, and so does dropping it."""
     if not now:
         return []
     if not agreed:
@@ -1021,6 +1033,8 @@ def start_widened(agreed: dict | None, now: dict | None) -> list[str]:
     if "agent" not in wider and was != to and not any(was in order and to in order and order.index(to) < order.index(was)
                              for order in MODE_ORDER):
         wider.append("permissions")
+    if (agreed.get("instructions") or "") != (now.get("instructions") or ""):
+        wider.append("instructions")
     return wider
 
 
@@ -1030,7 +1044,11 @@ def start_words(start: dict | None) -> str:
         return "no sessions"
     return "\n".join([f"{start['agent']} sessions on {start['machine']}", f"in {start.get('cwd') or '~'}",
                       *(f"also reaching {d}" for d in start.get("add_dirs", [])), *leash(start).split(", also allowed: ", 1)[:1], *(
-                          f"also allowed: {x}" for x in leash(start).split(", also allowed: ", 1)[1:])])
+                          f"also allowed: {x}" for x in leash(start).split(", also allowed: ", 1)[1:]),
+                      *(["told what to do by Decisions: an outcome for each incident, and its proof"]
+                        if not start.get("instructions") else
+                        ["told what to do by the standard's own instructions:",
+                         *(f"  {line}" for line in start["instructions"].splitlines())])])
 
 
 def _resume(value) -> dict | None:

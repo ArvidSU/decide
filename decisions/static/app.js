@@ -2861,7 +2861,7 @@ function goalEventText(e) {
     case "proof.failed": return x.judged ? `looked at the result and failed it${x.wrong_proof ? ": the proof itself was wrong" : ""}${quote(x.reason)}`
       : `${x.exit_code == null ? "couldn't run the proof" : "ran the proof, and it failed"}${quote(x.error || `exit ${x.exit_code}`)}`;
     case "proof.removed": return "removed the proof";
-    case "proof.retargeted": return x.widened ? `gave the sessions it starts more than was agreed to (${esc(x.widened.join(", "))})${x.start ? `: ${esc(x.start.agent)} sessions in <code>${esc(x.start.cwd || "~")}</code> on ${esc(x.start.machine)}, with permissions ${leashHtml(x.start)}` : ""}. It has to be agreed on again`
+    case "proof.retargeted": return x.widened ? `gave the sessions it starts ${x.widened.join() === "instructions" ? "other instructions than were" : "more than was"} agreed to (${esc(x.widened.join(", "))})${x.start ? `: ${esc(x.start.agent)} sessions in <code>${esc(x.start.cwd || "~")}</code> on ${esc(x.start.machine)}, with permissions ${leashHtml(x.start)}${x.start.instructions ? ", told to follow the standard's own instructions" : ""}` : ""}. It has to be agreed on again`
       : "start" in x && !x.resume ? (x.start ? `made it start ${esc(x.start.agent)} sessions in <code>${esc(x.start.cwd || "~")}</code> when it's ${esc(x.start.on.join(" or "))}, with permissions ${leashHtml(x.start)}` : "made it start no sessions")
       : "start" in x ? `changed the sessions it wakes or starts${x.start ? `: a new ${esc(x.start.agent)} session when it's ${esc(x.start.on.join(" or "))}, with permissions ${leashHtml(x.start)}` : ": it starts none"}`
       : `made the ${esc(x.resume?.agent || "agent")} session <code>${esc(x.resume?.session_id || "")}</code> the one to tell how it goes`;
@@ -3100,7 +3100,14 @@ function proofHtml(g) {
 }
 
 // What a standard's sessions got beyond what was agreed to (`proof.start_widened`), in words.
-const START_PARTS = { sessions: "it started none", agent: "another agent", machine: "another machine", cwd: "another directory", add_dirs: "more directories", permissions: "wider permissions", allow: "more allowed tools" };
+const START_PARTS = { sessions: "it started none", agent: "another agent", machine: "another machine", cwd: "another directory", add_dirs: "more directories", permissions: "wider permissions", allow: "more allowed tools", instructions: "other instructions" };
+
+// What a session a standard starts is told to do: Decisions' usual steps, or the standard's own instructions.
+function startToldHtml(start) {
+  return start.instructions
+    ? `<details class="proof-script"><summary>to follow the standard's own instructions <span class="muted">· in place of an outcome for each incident and its proof · agreed to with the check</span></summary><pre>${esc(start.instructions)}</pre></details>`
+    : "to create an outcome for the incident, propose its proof and do the work";
+}
 
 // A standard's check: what holding means, the condition its latest check found, and what was started for it.
 // Nobody asks for it: the resumer on its machine runs it every interval, and only a change of condition is logged.
@@ -3114,7 +3121,7 @@ function standardHtml(g) {
   let cls, ic, title, text, action = "";
   if (!p.agreed) {
     cls = "waiting"; ic = "shield"; title = "Agree on what holding means";
-    text = p.start_widened.length ? `${esc(p.proposed_by)} gave the sessions it starts more than you agreed to (${esc(p.start_widened.map((k) => START_PARTS[k]).join(", "))}). Nobody watches those sessions. Read what changed: it isn't checked, and starts none, until you agree.`
+    text = p.start_widened.length ? `${esc(p.proposed_by)} gave the sessions it starts ${p.start_widened.join() === "instructions" ? "other instructions than" : "more than"} you agreed to (${esc(p.start_widened.map((k) => START_PARTS[k]).join(", "))}). Nobody watches those sessions. Read what changed: it isn't checked, and starts none, until you agree.`
       : last?.data.was_agreed ? `${esc(p.proposed_by)} changed it after you agreed (${esc(last.data.changed.join(", "))}). Read what changed: it isn't checked until you agree.`
       : `${esc(p.proposed_by)} proposed this ${ago(p.proposed_at)}. Read it, then agree: it isn't checked until you do.`;
     action = `<button class="btn small primary" data-action="proof-agree">${icon("check", 14)}Agree</button>`;
@@ -3159,7 +3166,8 @@ function standardHtml(g) {
       <dt>Runs</dt><dd>${everyWords(p.every)} on ${esc(p.machine)} · ${online}</dd>
       ${p.cwd ? `<dt>Directory</dt><dd><code>${esc(p.cwd.replace(/^\/(Users|home)\/[^/]+/, "~"))}</code></dd>` : ""}
       <dt>Starts</dt><dd>${p.start ? `a fresh ${esc(p.start.agent)} session on ${esc(p.start.machine)} when it's ${esc(p.start.on.join(" or "))}${p.start.again ? `, and another ${everyWords(p.start.again).replace("every ", "").replace(/^(\D)/, "a $1").replace(/^a hour/, "an hour")} after one ended while it stays so` : ", once for each change"}` : "no sessions: its changes are only logged"}</dd>
-      ${p.start ? `<dt>It may use</dt><dd>${leashHtml(p.start)}</dd>${p.start.cwd ? `<dt>It works in</dt><dd><code>${esc(p.start.cwd.replace(/^\/(Users|home)\/[^/]+/, "~"))}</code></dd>` : ""}` : ""}
+      ${p.start ? `<dt>It may use</dt><dd>${leashHtml(p.start)}</dd>${p.start.cwd ? `<dt>It works in</dt><dd><code>${esc(p.start.cwd.replace(/^\/(Users|home)\/[^/]+/, "~"))}</code></dd>` : ""}
+      <dt>It's told</dt><dd>${startToldHtml(p.start)}</dd>` : ""}
       <dt>Gives up after</dt><dd>${p.timeout >= 120 ? `${Math.round(p.timeout / 60)} minutes` : `${p.timeout} seconds`}</dd>
       ${p.resume ? `<dt>Wakes</dt><dd>the ${esc(p.resume.agent)} session on ${esc(p.resume.machine)} that proposed it or did the work · ${sessionLink(p.resume, "Session")}<br>Permissions: ${leashHtml(p.resume)}</dd>` : ""}
       <dt>Agreed</dt><dd>${p.agreed ? `by ${esc(p.agreed.by)} ${ago(p.agreed.at)}` : "not yet"}</dd></dl>
@@ -3739,7 +3747,7 @@ document.addEventListener("click", async (e) => {
       const how = p.judged ? `once ${p.command ? `<code>${esc(p.command)}</code> exits 0 on ${esc(p.machine)} and ` : ""}you've looked at the result and passed it`
         : `if <code>${esc(p.command)}</code> exits 0 on ${esc(p.machine)}`;
       const ok = await ask(g.kind === "standard"
-        ? { title: `Agree on how ${g.id} is checked?`, body: `<p>You're committing to this, its words${shown}, as what holding means: <code>${esc(p.command)}</code> runs on ${esc(p.machine)} ${everyWords(p.every)}, and exit 0 means it holds, 3 a notice, anything else a breach${p.start ? `. When it's ${esc(p.start.on.join(" or "))}, a fresh ${esc(p.start.agent)} session starts on ${esc(p.start.machine)}` : ""}. Any change to the check is logged and has to be agreed on again.</p>${p.start ? `<p>That session's permissions: ${leashHtml(p.start)}. You're agreeing to that too: nobody watches it. Giving it more (wider permissions, more allowed tools, another agent, directory or machine) has to be agreed on again; giving it less, or changing when it starts, is only logged.</p>` : ""}`, ok: "Agree" }
+        ? { title: `Agree on how ${g.id} is checked?`, body: `<p>You're committing to this, its words${shown}, as what holding means: <code>${esc(p.command)}</code> runs on ${esc(p.machine)} ${everyWords(p.every)}, and exit 0 means it holds, 3 a notice, anything else a breach${p.start ? `. When it's ${esc(p.start.on.join(" or "))}, a fresh ${esc(p.start.agent)} session starts on ${esc(p.start.machine)}` : ""}. Any change to the check is logged and has to be agreed on again.</p>${p.start ? `<p>That session's permissions: ${leashHtml(p.start)}. You're agreeing to that too: nobody watches it. Giving it more (wider permissions, more allowed tools, another agent, directory or machine) has to be agreed on again; giving it less, or changing when it starts, is only logged.</p>${p.start.instructions ? `<p>It isn't told to create an outcome for the incident and propose its proof, as a standard's sessions usually are, but to follow the standard's own instructions. You're agreeing to them as well, and other ones have to be agreed on again:</p><div class="proof-script"><pre>${esc(p.start.instructions)}</pre></div>` : ""}` : ""}`, ok: "Agree" }
         : { title: `Agree on how ${g.id} is proved?`, body: `<p>You're committing to this, its words${shown}, as what success looks like: ${how}, ${esc(g.id)} is achieved. Any change to it is logged and has to be agreed on again.</p>`, ok: "Agree" });
       if (ok === null) return;
       return goalAct(() => api("POST", `/api/goals/${g.id}/proof/agree`, { hash: p.hash, ...(g.kind === "standard" ? { start: p.start } : {}) }), "Agreed");
