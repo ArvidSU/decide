@@ -32,7 +32,8 @@ from .config import STATE_DIR, load_config
 from .markdown import FIELDS
 from .store import (FILL_TRIGGERS, MAX_VISUAL, MAX_VISUALS, NOTICE_EXIT, PROOF_RESUME_TRIGGERS, SPACE_COLORS,
                     START_AGAIN_LIMIT, TOLD_EVENTS,
-                    VISUAL_TYPES, WAIT_SETTLING, event_matches, now_iso, parse_ts, script_hash)
+                    VISUAL_TYPES, WAIT_SETTLING, clock_minutes, event_matches, iso, now_iso, parse_ts, script_hash,
+                    start_opens)
 from .webhooks import verify
 
 EXIT_TIMEOUT = 124
@@ -572,8 +573,12 @@ def _start_target(args, old: dict | None) -> dict | None:
     on = {"on": [c.strip() for c in args.start_on.split(",")]} if args.start_on else {}
     never = (args.start_again or "").strip() == "never"
     told = _start_instructions(args.start_instructions)
-    # How often they start and what they're told stay as they were unless given anew, whoever proposes it.
-    again = lambda t: t and ({k: v for k, v in t.items() if k not in ("again", "instructions")} | (
+    hours = _start_between(args.start_between)
+    # How often they start, in which hours and what they're told stay as they were unless given anew, whoever
+    # proposes it.
+    again = lambda t: t and ({k: v for k, v in t.items() if k not in ("again", "instructions", "between")} | (
+        {"between": hours} if hours else
+        {"between": old["between"]} if old and old.get("between") and hours is None else {}) | (
         {"again": _parse_every(args.start_again, "--start-again")} if args.start_again and not never
         else {"again": old["again"]} if old and old.get("again") and not never else {}) | (
         {"instructions": told} if told else
@@ -581,9 +586,9 @@ def _start_target(args, old: dict | None) -> dict | None:
     detected = _session(args)
     agent = detected[0] if detected else args.agent
     if not agent:
-        if not old and (given or on or args.start_again or told):
-            sys.exit("error: --start-on, --start-again, --start-permissions, --start-allow and --start-instructions need "
-                     "to know which agent to start, and this isn't inside an agent session: add --agent "
+        if not old and (given or on or args.start_again or told or hours):
+            sys.exit("error: --start-on, --start-again, --start-between, --start-permissions, --start-allow and "
+                     "--start-instructions need to know which agent to start, and this isn't inside an agent session: add --agent "
                      f"({' or '.join(agents.AGENTS)}). The sessions start in this directory, on this machine")
         return again(old and old | given | on)
     target = {"cwd": _resume_cwd(None), "agent": agent, "machine": machine_name()}
@@ -594,6 +599,17 @@ def _start_target(args, old: dict | None) -> dict | None:
     if dirs := _add_dirs(args.add_dir):
         target["add_dirs"] = dirs
     return again(_keep_given(target | given, old) | (on or {"on": (old or {}).get("on", ["breached"])}))
+
+
+def _start_between(raw: str | None) -> list[str] | None:
+    """--start-between 10:00-02:45 as the two times; [] for `any`, None when it isn't given."""
+    if raw is None or raw.strip() == "any":
+        return None if raw is None else []
+    ends = [t.strip() for t in raw.split("-")]
+    if len(ends) != 2 or None in (minutes := [clock_minutes(t) for t in ends]) or minutes[0] == minutes[1]:
+        sys.exit(f"error: --start-between {raw!r}: give the hours sessions start in like 10:00-02:45 (from the first "
+                 "time to the second, past midnight if need be, on this machine's clock), or `any`")
+    return ends
 
 
 def _start_instructions(path: str | None) -> str | None:
@@ -866,6 +882,9 @@ def _goal_leash(g: dict) -> str:
         (f"  and another {_every_words(start['again'])} after one ended, while it stays {' or '.join(start['on'])}"
          if start.get("again") else f"  once for each change: while it stays {' or '.join(start['on'])} after that "
          "session ended, no other starts (--start-again 6h starts more)") if start else "",
+        (f"  only between {' and '.join(start['between'])}, {start['machine']}'s time: one that's due outside those "
+         "hours waits for them, while the checks go on (--start-between any: at any hour)")
+        if start and start.get("between") else "",
         *(["  told what to do by the standard's own instructions, in place of an outcome for each incident and its "
            "proof (--start-instructions FILE, agreed to by the user):",
            *(f"    {line}".rstrip() for line in start["instructions"].splitlines())]
@@ -891,7 +910,9 @@ def _standard_line(g: dict) -> str:
                          f"{(st.get('ended') or {}).get('at', '')}{nth}".replace("  ", " "),
                 "failed": f"; starting a session failed: {st.get('error', '')}{nth}",
                 "busy": f"; {st.get('outcome')} from the last incident is still active",
-                "due": f"; a session is to be started on {st['machine']}{nth}"}[st["status"]]
+                "due": f"; a session is to be started on {st['machine']}{nth}" + (
+                    f", at {st['waits']['until']}: its sessions start only between "
+                    f"{' and '.join(st['waits']['between'])} there" if st.get("waits") else "")}[st["status"]]
         if st["status"] in ("ended", "failed"):
             out += ", " + _start_next(st, s["condition"])
     return out
@@ -994,7 +1015,7 @@ def cmd_goal_proof(args):
         # The session that proposes it hears that it was agreed to; each change of condition starts a new one, and
         # with --start-again a condition that lasts starts more.
         body["start"] = _start_target(args, old.get("start"))
-    elif (args.every or args.start_on or args.no_start or args.start_again or args.start_permissions
+    elif (args.every or args.start_on or args.no_start or args.start_again or args.start_between or args.start_permissions
           or args.start_allow is not None or args.start_instructions or args.no_start_instructions):
         sys.exit(f"error: {args.id} is an outcome: --every, --no-start and --start-… are for a standard's check. To make "
                  f"it a standard: `decide goal proof {args.id} --remove` if it has a proof, then "
@@ -2539,6 +2560,12 @@ def _standard_prompt(g: dict) -> str:
                       f"what's done. After {START_AGAIN_LIMIT} sessions in a row with no outcome toward the standard "
                       "achieved, no more are started" + (
                           " for it." if told else ", so achieve one for each part you finish."), ""]
+    if (p["start"] or {}).get("between"):
+        a, b = p["start"]["between"]
+        lines += [f"The standard's sessions start only between {a} and {b}, this machine's time (it's "
+                  f"{datetime.now().strftime('%H:%M')} now): the user keeps the other hours free of sessions nobody "
+                  f"watches. If you're still working at {b}, stop where the next session can carry on, and say on the "
+                  "goal (`decide goal comment`) or in its outcomes what's left.", ""]
     if p["start"]:
         lines.append(f"This session runs with {agents.leash(p['start'])}. Nobody is there to allow it more. That is "
                      "what the user agreed to: if the next sessions need more, "
@@ -2651,6 +2678,18 @@ def _tend_standards(client: Client, me: str, standards: _Standards, started: set
         if st.get("status") == "started" and not agents.live_session(st.get("session_id"), os.getpid()):
             _start_ended(client, g["id"], st["trigger_seq"], key[2], {"lost": True})
         if st.get("status") != "due":
+            continue
+        # Outside the hours its sessions start in: it waits for them, and the goal's page says until when.
+        if st.get("between") and (opens := start_opens(st, datetime.now())):
+            until = iso(opens.astimezone())
+            if (st.get("waits") or {}).get("until") != until:
+                try:
+                    client.call("POST", f"/api/goals/{g['id']}/standard/start",
+                                {"status": "waiting", "trigger_seq": st["trigger_seq"], "attempt": key[2], "until": until})
+                    print(f"[resumer] {g['id']}: the session for it starts {until}: its sessions start only between "
+                          f"{' and '.join(st['between'])}", flush=True)
+                except SystemExit as exc:  # no longer due, or the server is down: seen again at the next look
+                    print(f"[resumer] {g['id']}: that its session waits isn't recorded: {exc}", flush=True)
             continue
         started.add(key)
         start(_start_one, client, client.call("GET", f"/api/goals/{g['id']}"), log_dir)
@@ -3660,6 +3699,13 @@ def _main(argv):
                         "after the last one ended, like 6h (at least 10m), unless a decision or an outcome's proof "
                         f"waits for the user; at most {START_AGAIN_LIMIT} in a row that achieve no outcome. `never` "
                         "(the default): a condition that lasts gets one session")
+    r.add_argument("--start-between", metavar="HH:MM-HH:MM",
+                   help="a standard's: the hours its sessions start in, on this machine's clock, like 10:00-02:45 "
+                        "(past midnight when the second time is the earlier one). It's checked at every hour all the "
+                        "same, and a session that's due outside them starts when they open; the session is told the "
+                        "hours. For hours in which sessions nobody watches shouldn't run, at night say: don't make "
+                        "the check exit by the clock. Fewer hours take no agreement, more have to be agreed on "
+                        "again. `any` (the default): at any hour")
     _permission_flags(r, "start-", "a session a standard starts", "what was set before, else this session's own now")
     r.add_argument("--start-instructions", metavar="FILE",
                    help="a standard's: what the sessions it starts are told to do (the text in FILE, - for stdin), in "

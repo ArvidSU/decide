@@ -979,7 +979,8 @@ def _proof(body: dict, standard: bool = False) -> tuple[dict, dict]:
 def _start(value) -> dict | None:
     """Where a standard starts a fresh agent session when its condition turns to one of `on`: like a resume target
     without a session, since each start is a new one. With `again` (seconds), another is started that long after
-    the last one ended, while the condition lasts. `instructions` is what those sessions are told to do in place of
+    the last one ended, while the condition lasts. With `between` (["10:00", "02:45"], its machine's time), a session
+    starts only in those hours: one that's due outside them waits, while the checks go on. `instructions` is what those sessions are told to do in place of
     the usual steps (an outcome for the incident, and its proof): for a standard whose incidents aren't that.
     `prompt` isn't taken: the rest of what a session is told is the standard itself."""
     if value is None:
@@ -1004,7 +1005,39 @@ def _start(value) -> dict | None:
     if again is not None and (isinstance(again, bool) or not isinstance(again, (int, float)) or again < MIN_START_AGAIN):
         raise ApiError(400, f"start.again must be at least {MIN_START_AGAIN} seconds ({duration_words(MIN_START_AGAIN)}): "
                             "how long after a session ended another is started, while the condition lasts")
+    between = value.get("between")
+    if between is not None:
+        if not isinstance(between, list) or len(between) != 2 or None in (ends := [clock_minutes(t) for t in between]) \
+                or ends[0] == ends[1]:
+            raise ApiError(400, 'start.between must be the two times of day sessions start between, on its machine\'s '
+                                'clock, like ["10:00", "02:45"] (leave it out for any hour)')
+        out["between"] = [f"{m // 60:02d}:{m % 60:02d}" for m in ends]
     return out | {"on": [c for c in ("notice", "breached") if c in on]} | ({"again": int(again)} if again else {})
+
+
+def clock_minutes(value) -> int | None:
+    """"02:45" as minutes into the day, or None if it isn't a time of day."""
+    m = re.fullmatch(r"\s*([01]?\d|2[0-3]):([0-5]\d)\s*", value) if isinstance(value, str) else None
+    return m and int(m.group(1)) * 60 + int(m.group(2))
+
+
+def start_minutes(start: dict) -> set[int]:
+    """The minutes of the day in which a standard's `start` target lets a session start: all of them, or those
+    from `between`'s first time up to its second, past midnight when the second is the earlier one."""
+    if not start.get("between"):
+        return set(range(1440))
+    a, b = (clock_minutes(t) for t in start["between"])
+    return set(range(a, b)) if a < b else set(range(a, 1440)) | set(range(b))
+
+
+def start_opens(start: dict, now: datetime) -> datetime | None:
+    """When a session that's due at `now` (its machine's time) may start, if not now: the next time `between` opens."""
+    minute = now.hour * 60 + now.minute
+    if minute in start_minutes(start):
+        return None
+    opens = clock_minutes(start["between"][0])
+    day = now if opens > minute else now + timedelta(days=1)
+    return day.replace(hour=opens // 60, minute=opens % 60, second=0, microsecond=0)
 
 
 MAX_START_INSTRUCTIONS = 8000  # characters of a standard's own instructions to the sessions it starts
@@ -1017,10 +1050,11 @@ MODE_ORDER = (("plan", "default", "acceptEdits", "auto", "bypassPermissions"),
 
 def start_widened(agreed: dict | None, now: dict | None) -> list[str]:
     """What a standard's `start` target `now` gives the sessions it starts beyond the one the user `agreed` to: any
-    of `sessions` (it started none), `agent`, `machine`, `cwd`, `add_dirs`, `permissions`, `allow`, `instructions`.
+    of `sessions` (it started none), `agent`, `machine`, `cwd`, `add_dirs`, `permissions`, `allow`, `instructions`,
+    `between` (hours they didn't start in).
     Nobody watches those sessions, so the user agrees to this as to the command. Less (a mode earlier in MODE_ORDER,
-    fewer rules or directories, no sessions) is not wider, and neither is when or how often they start (`on`,
-    `again`). A mode this doesn't know is wider than any other. What the sessions are told to do (`instructions`)
+    fewer rules or directories, fewer hours, no sessions) is not wider, and neither is what starts them or how
+    often (`on`, `again`). A mode this doesn't know is wider than any other. What the sessions are told to do (`instructions`)
     has no less or more: any other text than the one agreed to counts, and so does dropping it."""
     if not now:
         return []
@@ -1035,6 +1069,8 @@ def start_widened(agreed: dict | None, now: dict | None) -> list[str]:
         wider.append("permissions")
     if (agreed.get("instructions") or "") != (now.get("instructions") or ""):
         wider.append("instructions")
+    if start_minutes(now) - start_minutes(agreed):
+        wider.append("between")
     return wider
 
 
@@ -1045,6 +1081,8 @@ def start_words(start: dict | None) -> str:
     return "\n".join([f"{start['agent']} sessions on {start['machine']}", f"in {start.get('cwd') or '~'}",
                       *(f"also reaching {d}" for d in start.get("add_dirs", [])), *leash(start).split(", also allowed: ", 1)[:1], *(
                           f"also allowed: {x}" for x in leash(start).split(", also allowed: ", 1)[1:]),
+                      *([f"starting only between {' and '.join(start['between'])}, {start['machine']}'s time"]
+                        if start.get("between") else []),
                       *(["told what to do by Decisions: an outcome for each incident, and its proof"]
                         if not start.get("instructions") else
                         ["told what to do by the standard's own instructions:",
@@ -2716,6 +2754,8 @@ class Store:
         turned to a condition its `start` target names and no session was started for that yet; `started` or
         `failed` once the resumer reported, and `ended` once it said the session is over; `busy` while the outcome
         a session started for an earlier change is still active (one incident, one session); `none` otherwise.
+        One that's `due` has the hours its target starts sessions in (`between`), if any, and outside them `waits`:
+        {until, between}, as the resumer on its machine reported it, whose clock those hours are on.
 
         A condition that lasts gets that one session, unless the target says `again`: then, that long after the
         session ended (or couldn't start), the next is `due` (`attempt` counts them), unless something explains
@@ -2740,7 +2780,7 @@ class Store:
                     "AND g.status='active' AND g.created_at >= ? ORDER BY g.num LIMIT 1", (gid, prev["ts"])).fetchone()
                 if busy:
                     return state | {"status": "busy", "outcome": busy["id"]}
-            return state | {"status": "due", "attempt": 1}
+            return self._start_due(gid, start, state | {"status": "due", "attempt": 1})
         ev, data = starts[-1]
         out = state | {"status": "started" if ev["type"] == "standard.started" else "failed", "at": ev["ts"],
                        "attempt": len(starts)} | {k: data[k] for k in ("session_id", "agent", "cwd", "error") if k in data}
@@ -2758,7 +2798,22 @@ class Store:
         next_at = parse_ts(over) + timedelta(seconds=start["again"])
         if datetime.now(timezone.utc) < next_at:
             return out | {"next_at": iso(next_at)}
-        return state | {"status": "due", "attempt": len(starts) + 1}
+        return self._start_due(gid, start, state | {"status": "due", "attempt": len(starts) + 1})
+
+    def _start_due(self, gid: str, start: dict, due: dict) -> dict:
+        """A start that's due, with what it `waits` for when its resumer said it's outside the hours sessions
+        start in, and that time hasn't come. `between` has those hours, for the resumer to go by."""
+        if not start.get("between"):
+            return due
+        due = due | {"between": start["between"]}
+        for ev in self.conn.execute("SELECT * FROM events WHERE goal_id=? AND seq>? AND type='standard.start_waits' "
+                                    "ORDER BY seq DESC", (gid, due["trigger_seq"])).fetchall():
+            data = json.loads(ev["data"])
+            if (data.get("trigger_seq"), data.get("attempt")) == (due["trigger_seq"], due["attempt"]):
+                if data.get("between") == start["between"] and parse_ts(data["until"]) > datetime.now(timezone.utc):
+                    return due | {"waits": {"until": data["until"], "between": data["between"]}}
+                break
+        return due
 
     def _start_held(self, gid: str, starts: list[int]) -> dict | None:
         """What explains that a standard stays in its condition with no session on it, so that no other is started:
@@ -2818,11 +2873,13 @@ class Store:
         {trigger_seq, attempt, session_id?, agent, cwd, log?}), or couldn't (`status: failed`, with an `error`).
         Only once per change and attempt, so two resumers can't both start one. `status: ended`, with the
         `exit_code` (or `lost`: the resumer that ran it is gone, and nothing has the session open), says that
-        session is over (`standard.session_ended`)."""
+        session is over (`standard.session_ended`). `status: waiting`, with `until`, says that the session that's
+        due starts then, when the hours its target starts sessions in (`between`) open on that machine's clock
+        (`standard.start_waits`, once for each wait)."""
         gid = norm_goal_id(raw_id)
         status = body.get("status", "started")
-        if status not in ("started", "failed", "ended"):
-            raise ApiError(400, "status must be started, failed or ended")
+        if status not in ("started", "failed", "ended", "waiting"):
+            raise ApiError(400, "status must be started, failed, ended or waiting")
         with self.tx():
             row = self._goal_row(gid, scope)
             proof = self._proof_view(gid, row)
@@ -2835,6 +2892,16 @@ class Store:
                                     f"{body.get('trigger_seq')} ({state['status'] if state else 'not a standard'})")
             data = {"trigger_seq": state["trigger_seq"], "condition": state["condition"], "machine": state["machine"],
                     "attempt": state["attempt"]}
+            if status == "waiting":
+                between, until = (proof.get("start") or {}).get("between"), parse_ts(body.get("until"))
+                if not between:
+                    raise ApiError(409, f"{gid}'s sessions start at any hour: there's nothing to wait for")
+                if not until or not until > datetime.now(timezone.utc):
+                    raise ApiError(400, "until must be the time, still to come, at which the session starts")
+                if (state.get("waits") or {}).get("until") != iso(until):
+                    self._event(None, "standard.start_waits", actor, data | {"until": iso(until), "between": between},
+                                goal_id=gid)
+                return self._goal_dict(gid)
             if status == "ended":
                 code = body.get("exit_code")
                 data |= ({"session_id": state["session_id"]} if state.get("session_id") else {}) | (

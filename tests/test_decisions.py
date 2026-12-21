@@ -3450,6 +3450,108 @@ class DecisionsTest(unittest.TestCase):
         self.assertEqual((state()["status"], state()["ended"]["lost"]), ("ended", True))
         self.assertIn("ended", cli._standard_line(self.call("GET", f"/api/goals/{gid}")))
 
+    def test_a_standards_sessions_start_only_in_their_hours_and_one_due_outside_them_waits(self):
+        from decisions import cli
+        from decisions.store import start_minutes, start_opens
+        # From the first time up to the second, past midnight when the second is the earlier one.
+        night = {"between": ["10:00", "02:45"]}
+        self.assertEqual(len(start_minutes(night)), 1440 - (10 * 60 - 165))
+        self.assertEqual(len(start_minutes({})), 1440)
+        at = lambda h, m: datetime(2026, 12, 21, h, m, 30)
+        self.assertIsNone(start_opens(night, at(23, 10)))
+        self.assertIsNone(start_opens(night, at(2, 44)))
+        self.assertIsNone(start_opens(night, at(10, 0)))
+        self.assertEqual(start_opens(night, at(2, 45)), datetime(2026, 12, 21, 10, 0))
+        self.assertEqual(start_opens(night, at(9, 59)), datetime(2026, 12, 21, 10, 0))
+        self.assertEqual(start_opens({"between": ["08:00", "17:00"]}, at(17, 0)), datetime(2026, 12, 22, 8, 0))
+
+        # Hours that open two hours from now, on this machine's clock.
+        now = datetime.now()
+        hhmm = lambda hours: (now + timedelta(hours=hours)).strftime("%H:%M")
+        target = {"agent": "claude-code", "machine": "mb", "cwd": self.tmp}
+        gid, h = self.standard(start=target | {"between": [hhmm(2), hhmm(4)]})
+        check = self.call("GET", f"/api/goals/{gid}")["proof"]
+        self.assertEqual(check["start"]["between"], [hhmm(2), hhmm(4)])
+        for bad in (["10:00"], ["10:00", "10:00"], ["25:00", "02:00"], "10:00-02:45", ["10", "11"]):
+            self.call("PUT", f"/api/goals/{gid}/proof", check | {"start": target | {"between": bad}}, expect=400)
+        st = self.call("POST", f"/api/goals/{gid}/standard/condition", {"hash": h, "condition": "breached", "checks": 1},
+                       actor="resumer", expect=201)["standard"]
+        # The check says what it found, whatever the hour, and the session for it is due.
+        self.assertEqual((st["condition"], st["start"]["status"]), ("breached", "due"))
+        self.assertEqual((st["start"]["between"], st["start"].get("waits")), ([hhmm(2), hhmm(4)], None))
+        client, logs = cli.Client(url=self.base, token="", actor="resumer"), tempfile.mkdtemp(dir=self.tmp)
+        standards = mock.Mock(running=set(), due=lambda g, me: False)
+        started = set()
+        tend = lambda: cli._tend_standards(client, "mb", standards, started, logs, lambda target, *a: target(*a))
+        state = lambda: self.call("GET", f"/api/goals/{gid}")["standard"]["start"]
+        events = lambda: [e for e in self.call("GET", f"/api/goals/{gid}/events")["events"] if e["type"].startswith("standard.")]
+        with mock.patch.object(cli.agents, "start_command", return_value="exit 7") as command:
+            tend()
+            tend()
+        command.assert_not_called()
+        st = state()
+        opens = datetime.fromisoformat(st["waits"]["until"].replace("Z", "+00:00"))
+        self.assertEqual((st["status"], st["waits"]["between"], started), ("due", [hhmm(2), hhmm(4)], set()))
+        self.assertTrue(timedelta(minutes=118) < opens - datetime.now(timezone.utc) <= timedelta(hours=2), opens)
+        # Logged once, however often the resumer looks.
+        self.assertEqual([e["type"] for e in events()][-2:], ["standard.breached", "standard.start_waits"])
+        self.assertEqual(events()[-1]["data"]["until"], st["waits"]["until"])
+        self.assertIn(f"at {st['waits']['until']}: its sessions start only between {hhmm(2)} and {hhmm(4)} there",
+                      cli._standard_line(self.call("GET", f"/api/goals/{gid}")))
+        # Nothing to wait for without hours, or with a time that has passed.
+        self.call("POST", f"/api/goals/{gid}/standard/start",
+                  {"status": "waiting", "trigger_seq": st["trigger_seq"], "until": "2020-01-01T00:00:00Z"}, expect=400)
+
+        # Fewer hours take no agreement. More hours than the user agreed to do, like anything else its sessions get.
+        put = lambda between: self.call("PUT", f"/api/goals/{gid}/proof", check | {
+            "start": target | ({"between": between} if between else {})}, expect=200)["proof"]
+        p = put([hhmm(2), hhmm(3)])
+        self.assertEqual((bool(p["agreed"]), p["start_widened"]), (True, []))
+        p = put([hhmm(-1), hhmm(3)])
+        self.assertEqual((p["agreed"], p["start_widened"]), (None, ["between"]))
+        self.assertIn(f"-starting only between {hhmm(2)} and {hhmm(4)}, mb's time",
+                      next(x["diff"] for x in p["changes"]["parts"] if x["what"] == "start"))
+        self.assertEqual(state(), {"status": "none"})
+        self.call("POST", f"/api/goals/{gid}/proof/agree", {"hash": p["hash"], "start": p["start"]}, actor="me", expect=200)
+        self.assertEqual(put(None)["start_widened"], ["between"])
+        p = put([hhmm(-1), hhmm(3)])
+        self.call("POST", f"/api/goals/{gid}/proof/agree", {"hash": p["hash"], "start": p["start"]}, actor="me", expect=200)
+
+        # Inside its hours the session starts, and is told them.
+        self.call("POST", f"/api/goals/{gid}/standard/condition", {"hash": h, "condition": "breached", "checks": 1},
+                  actor="resumer", expect=201)
+        self.assertNotIn("waits", state())
+        self.assertIn(f"start only between {hhmm(-1)} and {hhmm(3)}, this machine's time",
+                      cli._standard_prompt(self.call("GET", f"/api/goals/{gid}")))
+        with mock.patch.object(cli.agents, "start_command", return_value="exit 7"):
+            tend()
+        self.assertEqual((state()["status"], state()["ended"]["exit_code"]), ("ended", 7))
+        self.call("POST", f"/api/goals/{gid}/standard/start", {"status": "waiting", "trigger_seq": state()["trigger_seq"],
+                                                                "until": "2099-01-01T00:00:00Z"}, expect=409)
+        self.assertTrue(self.call("GET", "/api/events/verify")["ok"])
+
+    def test_decide_goal_proof_sets_the_hours_a_standards_sessions_start_in(self):
+        env = os.environ | {"DECISIONS_URL": self.base, "PYTHONPATH": ROOT, "DECISIONS_MACHINE": "mb",
+                            "DECISIONS_AGENT": "claude-code", "DECISIONS_SESSION_ID": "s1"}
+        decide = lambda *a: subprocess.run([sys.executable, "-m", "decisions", *a], env=env, cwd=self.tmp,
+                                           capture_output=True, text=True)
+        between = lambda: self.call("GET", f"/api/goals/{gid}")["proof"]["start"].get("between")
+        gid = decide("goal", "create", "Keep it up", "--kind", "standard", "-q").stdout.strip()
+        out = decide("goal", "proof", gid, "--command", "true", "--success", "up", "--start-between", "10:00-2:45")
+        self.assertIn("only between 10:00 and 02:45, mb's time: one that's due outside those hours waits", out.stdout, out.stderr)
+        self.assertEqual(between(), ["10:00", "02:45"])
+        decide("goal", "proof", gid, "--start-on", "notice")  # kept until given anew
+        self.assertEqual(between(), ["10:00", "02:45"])
+        self.assertIn("only between 10:00", decide("goal", "get", gid).stdout)
+        out = decide("goal", "proof", gid, "--start-between", "night")
+        self.assertNotEqual(out.returncode, 0)
+        self.assertIn("like 10:00-02:45", out.stderr)
+        decide("goal", "proof", gid, "--start-between", "any")
+        self.assertIsNone(between())
+        gid = decide("goal", "create", "Ship it", "-q").stdout.strip()
+        self.assertIn("--kind standard", decide("goal", "proof", gid, "--command", "true", "--success", "up",
+                                                "--start-between", "10:00-02:45").stderr)
+
     def visual(self, path, content: bytes, caption=""):
         import base64
         return {"path": path, "caption": caption, "content_base64": base64.b64encode(content).decode()}
