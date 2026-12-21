@@ -1798,7 +1798,7 @@ function progressHtml(st) {
 function waitingText(st, agent, why = "") {
   const x = st.detail || {};
   if (x.live?.busy) return { text: `The ${agent} session is in the middle of a turn in ${esc(x.live.client)} (pid ${esc(x.live.pid)}). It's resumed here as soon as that turn ends${why}, and the open session hears what it did with your next message there.` };
-  if (x.live) return { live: true, text: `The ${agent} session is open in ${esc(x.live.client)} (pid ${esc(x.live.pid)}), so it isn't started a second time${why}. Copy the message and paste it into that session, then mark it resumed. Or close the session there, and it's resumed here.` };
+  if (x.live) return { live: true, text: `The ${agent} session is open in ${esc(x.live.client)}${x.live.pid ? ` (pid ${esc(x.live.pid)})` : ""}, so it isn't started a second time${why}. Copy the message and paste it into that session, then mark it resumed. Or close the session there, and it's resumed here.` };
   if (x.behind) return { text: `${esc(x.behind.id)}'s resume of the same ${agent} session is still running (pid ${esc(x.behind.pid)}, since <span title="${esc(fullTime(x.behind.since))}">${ago(x.behind.since)}</span>). This one runs right after${why}, and tells it only what it hasn't heard.` };
   return { text: esc(x.reason || "Something else runs the session.") };
 }

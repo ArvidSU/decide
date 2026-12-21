@@ -8,6 +8,7 @@ DECISIONS_SESSION_ID (or pass --agent/--session), and give the resumer a command
 """
 from __future__ import annotations
 
+import fcntl
 import glob
 import json
 import os
@@ -320,6 +321,22 @@ def _last(files: list[str], pattern: re.Pattern) -> str | None:
 # Where a Claude Code session runs, from the `entrypoint` it records in its entry in ~/.claude/sessions.
 CLIENTS = {"claude-desktop": "the Claude desktop app", "cli": "a terminal", "claude-vscode": "VS Code",
            "sdk-ts": "an Agent SDK app", "sdk-py": "an Agent SDK app"}
+
+
+def codex_writer(session_id: str) -> bool:
+    """Codex desktop can hold a thread without naming it in argv. Lock files survive the writer."""
+    if not re.fullmatch(r"[a-zA-Z0-9_-]+", session_id):
+        return False
+    home = os.environ.get("CODEX_HOME") or os.path.expanduser("~/.codex")
+    try:
+        with open(os.path.join(home, "thread-writer-locks", session_id + ".lock"), "rb") as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return True
+    except OSError:
+        pass  # Older versions may have no lock. Codex still arbitrates at startup.
+    return False
 
 
 def live_session(session_id: str, besides: int | None = None) -> dict | None:

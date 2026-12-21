@@ -981,6 +981,47 @@ class DecisionsTest(unittest.TestCase):
             app.kill(); app.wait()
             resumer.terminate(); resumer.wait()
 
+    def test_resumer_waits_for_codex_writer_and_retries_a_startup_conflict(self):
+        import fcntl
+        sid = "01a28928-c649-7a02-aab2-9c5132d111a9"
+        locks = os.path.join(self.tmp, "thread-writer-locks")
+        os.mkdir(locks)
+        env = os.environ | {"DECISIONS_URL": self.base, "PYTHONPATH": ROOT, "DECISIONS_MACHINE": "mb",
+                            "DECISIONS_STATE_DIR": os.path.join(self.tmp, "state"), "CODEX_HOME": self.tmp,
+                            "DECISIONS_RESUME_WAIT_POLL": "0.2"}
+        cmd = ('if mkdir first; then echo "Error: thread/resume: thread/resume failed: thread '
+               '$RESUME_SESSION_ID already has an active writer (code -32600)"; exit 1; fi; echo resumed')
+        resumer = subprocess.Popen([sys.executable, "-m", "decisions", "resumer", "run", "--command", cmd],
+                                   env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        try:
+            resumer.stdout.readline()
+            did = subprocess.run([sys.executable, "-m", "decisions", "create", "--title", "Pick", "-o", "A",
+                                  "--agent", "codex", "--session", sid, "-q"], env=env, cwd=self.tmp,
+                                 capture_output=True, text=True, check=True).stdout.strip()
+            path = f"/api/decisions/{did}"
+            def until(status):
+                for _ in range(150):
+                    state = self.call("GET", path)["resume_state"]
+                    if state["status"] == status:
+                        return state["detail"]
+                    time.sleep(0.1)
+                self.fail(state)
+            with open(os.path.join(locks, sid + ".lock"), "w") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                self.call("POST", path + "/resolve", {"selected": ["1"]}, actor="me")
+                detail = until("waiting")
+                self.assertEqual(detail["live"]["client"], "Codex")
+                self.assertIn(did, detail["prompt"])
+                self.assertFalse(os.path.exists(os.path.join(self.tmp, "first")))
+            until("finished")
+            types = [e["type"] for e in self.call("GET", path + "/events")["events"]
+                     if e["type"].startswith("resume.")]
+            self.assertEqual(types, ["resume.waiting", "resume.started", "resume.waiting",
+                                     "resume.started", "resume.finished"])
+        finally:
+            resumer.terminate()
+            resumer.communicate(timeout=10)
+
     def test_an_agents_usage_limit_says_when_it_resets(self):
         from zoneinfo import ZoneInfo
         from decisions import agents
@@ -3502,7 +3543,8 @@ class DecisionsTest(unittest.TestCase):
         self.assertIsNone(agents.feedback_command("gemini"))
         work, state = os.path.join(self.tmp, "work"), os.path.join(self.tmp, "state")
         os.makedirs(work)
-        env = {k: v for k, v in os.environ.items() if k != "CLAUDE_CODE_SESSION_ID"} | {
+        env = {k: v for k, v in os.environ.items()
+               if k not in ("CLAUDE_CODE_SESSION_ID", "CODEX_THREAD_ID", "DECISIONS_SESSION_ID")} | {
             "DECISIONS_URL": self.base, "PYTHONPATH": ROOT, "DECISIONS_MACHINE": "mb", "DECISIONS_STATE_DIR": state}
         session = {"session_id": "sess/fb", "agent": "claude-code", "machine": "mb", "cwd": work}
         did = self.create(resume=session)["id"]

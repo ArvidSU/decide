@@ -1896,6 +1896,10 @@ class _Runs:
             return not self.restarting
 
 
+CODEX_OPEN = "the session is open in Codex and will resume when Codex releases the thread"
+CODEX_LIVE = {"client": "Codex", "busy": None}
+
+
 def _resume_when_free(client: Client, w: dict, command: str | None, log_dir: str, runs: _Runs):
     """Wake the session once nothing else is running a turn in it, if that's still the thing to tell it: by then it
     may have been resumed by hand, or have something newer to hear, which its own wake-up tells it along with this.
@@ -1949,20 +1953,23 @@ def _resume_when_free(client: Client, w: dict, command: str | None, log_dir: str
                     if not turns.claim(sid, w["id"], now_iso()):
                         held = turns.holding(sid)
                     else:
-                        live = agents.live_session(sid, os.getpid())
+                        live = (CODEX_LIVE if agent == "codex" and agents.codex_writer(sid)
+                                else agents.live_session(sid, os.getpid()))
                         if not live or live["busy"] is False:
                             if not runs.start_run():
                                 turns.release(sid)
                                 return
                             done = _resume_one(client, wake, command, log_dir, runs)
-                            if not (done and done.get("limited")):
+                            if not (done and done.get("waiting")):
                                 return
-                            # It stopped on the usage limit, and said so: wait it out, then run it again.
-                            said = done["limited"]["reason"]
+                            said = done["waiting"]
                             with runs.mutex:
                                 runs.idle.add(me)
-                            continue
-                        turns.release(sid)
+                            live = done.get("live")
+                            if not live:
+                                continue  # Recheck the agent's usage limit.
+                        else:
+                            turns.release(sid)
             finally:
                 lock.release()
             if limit:
@@ -1970,6 +1977,8 @@ def _resume_when_free(client: Client, w: dict, command: str | None, log_dir: str
             elif held:
                 wait(f"{held['id']}'s resume of the same session is still running (pid {held['pid']}, since "
                      f"{held['since']})", behind={k: held[k] for k in ("id", "pid", "since")})
+            elif live == CODEX_LIVE:
+                wait(CODEX_OPEN, live=live, prompt=wake["prompt"])
             elif live["busy"]:
                 wait(f"the session is in the middle of a turn in {live['client']} (pid {live['pid']})", live=live)
             else:
@@ -1986,14 +1995,14 @@ def _resume_when_free(client: Client, w: dict, command: str | None, log_dir: str
 def _resume_one(client: Client, w: dict, command: str | None, log_dir: str, runs: _Runs) -> dict | None:
     """Run the agent's resume command for one wake-up (a decision's outcome, or a goal's proof agreed to or run), logging
     `resume.started` and then `resume.finished` / `resume.failed` against the event that triggered it, or
-    `resume.waiting` when it stopped on the agent's usage limit. Holds the session's lock, which the caller took,
+    `resume.waiting` on a usage limit or a Codex writer conflict. Holds the session's lock, which the caller took,
     and lets go of it when done, leaving what the run did for the session if it's open somewhere, to hear with the
-    next prompt there (not a run the limit stopped: it did nothing)."""
+    next prompt there (unless the turn could not start)."""
     sid, done = w["resume"]["session_id"], None
     try:
         done = _run_resume(client, w, command, log_dir, runs)
     finally:
-        turns.release(sid, None if done and done.get("limited") else done)
+        turns.release(sid, None if done and done.get("waiting") else done)
     return done
 
 
@@ -2032,6 +2041,13 @@ def _run_resume(client: Client, w: dict, command: str | None, log_dir: str, runs
     with open(log, errors="replace") as fh:
         output = fh.read()
     tail = output[-1500:]
+    # Codex may acquire the writer lock between our probe and exec. Only retry a startup refusal.
+    conflict = f"thread {w['resume']['session_id']} already has an active writer"
+    if code and agent == "codex" and tail.rstrip().rpartition("\n")[2].startswith(
+            f"Error: thread/resume: thread/resume failed: {conflict}"):
+        report("waiting", reason=CODEX_OPEN, live=CODEX_LIVE, prompt=w["prompt"],
+               exit_code=code, log=log, output_tail=tail)
+        return {"waiting": CODEX_OPEN, "live": CODEX_LIVE}
     if code and (resets := agents.usage_limit(output)):
         until_ts = max(resets, time.time()) + LIMIT_GRACE
         until = datetime.fromtimestamp(until_ts, timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
@@ -2042,7 +2058,7 @@ def _run_resume(client: Client, w: dict, command: str | None, log_dir: str, runs
         report("waiting", reason=limited["reason"], limited_until=until, exit_code=code, log=log, output_tail=tail)
         print(f"[resumer] {w['id']}: exited {code} on the {agent} usage limit; runs again at {_clock(until_ts)}",
               flush=True)
-        return {"limited": limited}
+        return {"waiting": limited["reason"]}
     report("finished" if code == 0 else "failed", exit_code=code, log=log, output_tail=tail)
     print(f"[resumer] {w['id']}: exited {code}", flush=True)
     return {"id": w["id"], "prompt": w["prompt"], "log": log, "output": output[-3000:], "exit_code": code}
