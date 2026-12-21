@@ -1109,7 +1109,7 @@ function renderSession() {
     </div>
     <div class="callout ${s.state === "failed" ? "bad" : s.state === "idle" ? "ok" : ["to_wake", "asks_you"].includes(s.state) ? "warn" : ""}">${icon(st.ic, 18)}
       <div class="callout-main"><div><strong class="c-title">${st.label}</strong> <span class="muted">· ${headline}</span></div>
-        <div class="small">${rs ? `Resumer on ${esc(r.machine)}: ${resumerState(rs, "")}` : ""}${r.permissions ? ` · resumed with <code>${esc(r.permissions)}</code>` : ""}</div></div>
+        <div class="small">${rs ? `Resumer on ${esc(r.machine)}: ${resumerState(rs, "")}` : ""} · permissions: ${leashHtml(r)}</div></div>
       <div class="callout-actions"><button class="btn small" data-action="copy-session-resume">${icon("terminal", 14)}${r.resume_command ? "Copy resume command" : "Copy session ID"}</button></div></div>
     <div class="session-stats">
       <div><span>Decisions</span><strong>${s.decisions.length}</strong></div>
@@ -1845,6 +1845,15 @@ function heldParts(w, agent) {
   }
 }
 
+// What a session the resumer runs may do: the mode it's run with, and the tools allowed besides.
+function leashHtml(r) {
+  const claude = r.agent === "claude-code", allow = [...(claude ? ["Bash(decide:*)"] : []), ...(r.allow || [])];
+  const fallback = { "claude-code": "acceptEdits", codex: "workspace-write" }[r.agent];
+  const mode = r.permissions ? `<code>${esc(r.permissions)}</code>${r.permissions_set ? ", set by the agent" : ", as the session had them"}`
+    : fallback ? `<code>${fallback}</code>, the default` : "whatever the resumer's command gives it";
+  return `${mode}${allow.length ? ` · also allowed: ${allow.map((x) => `<code>${esc(x)}</code>`).join(", ")}` : ""}`;
+}
+
 // Is the requesting agent going to be picked back up? One status line, one recovery action, details folded away.
 function resumeHtml(d) {
   const r = d.resume, st = d.resume_state, rs = S.resumer || {};
@@ -1894,13 +1903,13 @@ function resumeHtml(d) {
   const online = resumerState(rs, "");
   return `<div class="callout resume ${cls}">${icon(ic, 18)}
     <div class="callout-main"><div><strong class="c-title">${title}</strong> <span class="muted">· ${text}</span> · ${sessionLink(r, "Session history")}</div>
+      <div class="small muted">Permissions: ${leashHtml(r)}</div>
       ${progressHtml(st?.status === "held" ? st.wait.resume_state : st)}
       <details><summary>Session details</summary><dl class="kv">
         <dt>Agent</dt><dd>${agent}</dd>
         <dt>Session</dt><dd><code>${esc(r.session_id)}</code></dd>
         ${r.cwd ? `<dt>Directory</dt><dd><code>${esc(r.cwd.replace(/^\/(Users|home)\/[^/]+/, "~"))}</code></dd>` : ""}
         ${r.add_dirs?.length ? `<dt>Also reaches</dt><dd>${r.add_dirs.map((x) => `<code>${esc(x.replace(/^\/(Users|home)\/[^/]+/, "~"))}</code>`).join(", ")}, and the directory's git worktrees</dd>` : ""}
-        ${r.permissions ? `<dt>Permissions</dt><dd><code>${esc(r.permissions)}</code>, as the session had them</dd>` : ""}
         <dt>Resumer</dt><dd>${r.machine ? esc(r.machine) + " · " : ""}${online}</dd></dl>
         ${st?.detail?.output_tail ? `<pre class="small">${esc(st.detail.output_tail)}</pre>` : ""}</details></div>
     ${actions ? `<div class="callout-actions">${actions}</div>` : ""}
@@ -2850,7 +2859,8 @@ function goalEventText(e) {
     case "proof.failed": return x.judged ? `looked at the result and failed it${x.wrong_proof ? ": the proof itself was wrong" : ""}${quote(x.reason)}`
       : `${x.exit_code == null ? "couldn't run the proof" : "ran the proof, and it failed"}${quote(x.error || `exit ${x.exit_code}`)}`;
     case "proof.removed": return "removed the proof";
-    case "proof.retargeted": return "start" in x && !x.resume ? (x.start ? `made it start ${esc(x.start.agent)} sessions in <code>${esc(x.start.cwd || "~")}</code> when it's ${esc(x.start.on.join(" or "))}` : "made it start no sessions")
+    case "proof.retargeted": return "start" in x && !x.resume ? (x.start ? `made it start ${esc(x.start.agent)} sessions in <code>${esc(x.start.cwd || "~")}</code> when it's ${esc(x.start.on.join(" or "))}, with permissions ${leashHtml(x.start)}` : "made it start no sessions")
+      : "start" in x ? `changed the sessions it wakes or starts${x.start ? `: a new ${esc(x.start.agent)} session when it's ${esc(x.start.on.join(" or "))}, with permissions ${leashHtml(x.start)}` : ": it starts none"}`
       : `made the ${esc(x.resume?.agent || "agent")} session <code>${esc(x.resume?.session_id || "")}</code> the one to tell how it goes`;
     case "resume.started": return "started resuming the agent session";
     case "resume.queued": return "queued the message in the open Codex thread";
@@ -3080,6 +3090,7 @@ function proofHtml(g) {
       <dt>Runs on</dt><dd>${esc(p.machine)} · ${online}</dd>
       ${p.cwd ? `<dt>Directory</dt><dd><code>${esc(p.cwd.replace(/^\/(Users|home)\/[^/]+/, "~"))}</code></dd>` : ""}
       <dt>Gives up after</dt><dd>${p.timeout >= 120 ? `${Math.round(p.timeout / 60)} minutes` : `${p.timeout} seconds`}</dd>
+      ${p.resume ? `<dt>Wakes</dt><dd>the ${esc(p.resume.agent)} session on ${esc(p.resume.machine)} that proposed it or did the work · ${sessionLink(p.resume, "Session")}<br>Permissions: ${leashHtml(p.resume)}</dd>` : ""}
       <dt>Agreed</dt><dd>${p.agreed ? `by ${esc(p.agreed.by)} ${ago(p.agreed.at)}` : "not yet"}</dd></dl>
     ${p.scripts.map((f) => `<details class="proof-script"><summary><code>${esc(f.path)}</code> <span class="muted">· sha256 ${esc(f.sha256.slice(0, 12))} · only runs while unchanged</span></summary><pre>${esc(f.content)}</pre></details>`).join("")}
   </section>`;
@@ -3107,9 +3118,10 @@ function standardHtml(g) {
     [title, ic, cls] = CONDITION[s.condition];
     const from = changed.from && changed.from !== "unchecked" && changed.checks ? `, after ${changed.checks} check${changed.checks === 1 ? "" : "s"} ${CONDITION[changed.from][0].toLowerCase()}` : "";
     text = (s.since ? `Since ${ago(s.since)}${from}.` : `Agreed ${ago(p.agreed.at)}; the first check runs soon.`)
-      + (s.condition === "unchecked" && (changed.error || changed.reason) ? ` ${esc(changed.error || changed.reason)}.` : "");
+      + (s.condition === "unchecked" && (changed.error || changed.reason) ? ` ${esc(changed.error || changed.reason)}.` : "")
+      + (s.condition === "breached" && changed.error ? ` The check couldn't run, so nothing says it holds: ${esc(changed.error)}.` : "");
     if (check) text += ` Last checked ${ago(check.at)}${check.checks > 1 ? `, ${check.checks} checks in a row` : ""}.`;
-    if (s.overdue) { cls = "warn"; text += ` No check for longer than ${everyWords(p.every).replace("every ", "a ")}: is the resumer on ${esc(p.machine)} running?`; }
+    if (s.overdue && !changed.overdue) { if (s.condition !== "breached") cls = "warn"; text += ` No check for longer than ${everyWords(p.every).replace("every ", "a ")}: is the resumer on ${esc(p.machine)} running?`; }
   }
   const startText = { started: () => `Started a ${esc(st.agent || "")} session for it ${ago(st.at)}${st.session_id ? ` (<code>${esc(st.session_id.slice(0, 8))}</code>)` : ""}.`,
     busy: () => `No new session: ${refChip(st.outcome)} from the last time is still active.`,
@@ -3132,7 +3144,9 @@ function standardHtml(g) {
       <dt>Runs</dt><dd>${everyWords(p.every)} on ${esc(p.machine)} · ${online}</dd>
       ${p.cwd ? `<dt>Directory</dt><dd><code>${esc(p.cwd.replace(/^\/(Users|home)\/[^/]+/, "~"))}</code></dd>` : ""}
       <dt>Starts</dt><dd>${p.start ? `a fresh ${esc(p.start.agent)} session on ${esc(p.start.machine)} when it's ${esc(p.start.on.join(" or "))}` : "no sessions: its changes are only logged"}</dd>
+      ${p.start ? `<dt>It may use</dt><dd>${leashHtml(p.start)}</dd>${p.start.cwd ? `<dt>It works in</dt><dd><code>${esc(p.start.cwd.replace(/^\/(Users|home)\/[^/]+/, "~"))}</code></dd>` : ""}` : ""}
       <dt>Gives up after</dt><dd>${p.timeout >= 120 ? `${Math.round(p.timeout / 60)} minutes` : `${p.timeout} seconds`}</dd>
+      ${p.resume ? `<dt>Wakes</dt><dd>the ${esc(p.resume.agent)} session on ${esc(p.resume.machine)} that proposed it or did the work · ${sessionLink(p.resume, "Session")}<br>Permissions: ${leashHtml(p.resume)}</dd>` : ""}
       <dt>Agreed</dt><dd>${p.agreed ? `by ${esc(p.agreed.by)} ${ago(p.agreed.at)}` : "not yet"}</dd></dl>
     ${p.scripts.map((f) => `<details class="proof-script"><summary><code>${esc(f.path)}</code> <span class="muted">· sha256 ${esc(f.sha256.slice(0, 12))} · only runs while unchanged</span></summary><pre>${esc(f.content)}</pre></details>`).join("")}
   </section>`;
@@ -3710,7 +3724,7 @@ document.addEventListener("click", async (e) => {
       const how = p.judged ? `once ${p.command ? `<code>${esc(p.command)}</code> exits 0 on ${esc(p.machine)} and ` : ""}you've looked at the result and passed it`
         : `if <code>${esc(p.command)}</code> exits 0 on ${esc(p.machine)}`;
       const ok = await ask(g.kind === "standard"
-        ? { title: `Agree on how ${g.id} is checked?`, body: `<p>You're committing to this, its words${shown}, as what holding means: <code>${esc(p.command)}</code> runs on ${esc(p.machine)} ${everyWords(p.every)}, and exit 0 means it holds, 3 a notice, anything else a breach${p.start ? `, which starts a fresh ${esc(p.start.agent)} session` : ""}. Any change to it is logged and has to be agreed on again.</p>`, ok: "Agree" }
+        ? { title: `Agree on how ${g.id} is checked?`, body: `<p>You're committing to this, its words${shown}, as what holding means: <code>${esc(p.command)}</code> runs on ${esc(p.machine)} ${everyWords(p.every)}, and exit 0 means it holds, 3 a notice, anything else a breach${p.start ? `. When it's ${esc(p.start.on.join(" or "))}, a fresh ${esc(p.start.agent)} session starts on ${esc(p.start.machine)}` : ""}. Any change to the check is logged and has to be agreed on again.</p>${p.start ? `<p>That session's permissions: ${leashHtml(p.start)}. Changing where it starts or what it may do is logged, but doesn't ask you to agree again.</p>` : ""}`, ok: "Agree" }
         : { title: `Agree on how ${g.id} is proved?`, body: `<p>You're committing to this, its words${shown}, as what success looks like: ${how}, ${esc(g.id)} is achieved. Any change to it is logged and has to be agreed on again.</p>`, ok: "Agree" });
       if (ok === null) return;
       return goalAct(() => api("POST", `/api/goals/${g.id}/proof/agree`, { hash: p.hash }), "Agreed");

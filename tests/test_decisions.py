@@ -10,7 +10,7 @@ import time
 import unittest
 import zipfile
 from unittest import mock
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 import urllib.error
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -2916,7 +2916,7 @@ class DecisionsTest(unittest.TestCase):
             {"goal": gid, "hash": h, "condition": "breached", "at": "2026-12-21T10:00:00Z", "checks": 4}]},
             actor="resumer", expect=200)
         g = self.call("GET", f"/api/goals/{gid}")
-        self.assertEqual((g["standard"]["check"]["checks"], g["standard"]["overdue"]), (4, True))
+        self.assertEqual((g["standard"]["check"]["checks"], g["standard"]["overdue"]), (4, False))  # agreed on just now
         g = self.call("PUT", f"/api/goals/{gid}/proof", g["proof"] | {"every": 7200}, expect=200)
         self.assertEqual((g["standard"]["condition"], g["standard"]["check"]), ("unchecked", None))
         self.assertEqual(g["standard"]["changed"]["data"]["reason"], "a new proof")
@@ -2933,6 +2933,93 @@ class DecisionsTest(unittest.TestCase):
         g = self.call("PATCH", f"/api/goals/{outcome}", {"kind": "standard"}, expect=200)
         self.assertEqual((g["kind"], g["standard"]["condition"]), ("standard", "unchecked"))
         self.assertTrue(self.call("GET", "/api/events/verify")["ok"])
+
+    def test_a_standard_whose_check_is_overdue_is_breached(self):
+        gid, h = self.standard()
+        store = self.store
+        def rewind(hours):
+            """Agreed and last checked `hours` ago."""
+            at = (datetime.now(timezone.utc) - timedelta(hours=hours)).isoformat(timespec="seconds").replace("+00:00", "Z")
+            with store.tx() as conn:
+                proof = json.loads(conn.execute("SELECT proof FROM goals WHERE id=?", (gid,)).fetchone()[0])
+                proof["agreed"]["at"] = at
+                conn.execute("UPDATE goals SET proof=?, checked_at=? WHERE id=?", (json.dumps(proof), at, gid))
+        self.call("POST", f"/api/goals/{gid}/standard/condition", {"hash": h, "condition": "unchecked"}, expect=400)
+        self.call("POST", f"/api/goals/{gid}/standard/condition", {"hash": h, "condition": "holding"}, expect=201)
+        rewind(24)
+        self.assertEqual(store.breach_overdue(), [])  # the server just started: the resumers may not have been heard
+        store.started -= 600
+        rewind(1)
+        self.assertEqual(store.breach_overdue(), [])
+        rewind(24)
+        # What the resumer reports lasts beyond this server process.
+        now = datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+        self.call("POST", "/api/resumer/heartbeat", {"machine": "mb", "checks": [
+            {"goal": gid, "hash": h, "condition": "holding", "at": now, "checks": 9}]}, actor="resumer", expect=200)
+        store.standard_checks.clear()
+        self.assertEqual(store.breach_overdue(), [])
+        rewind(24)
+        self.assertEqual(store.breach_overdue(), [gid])
+        self.assertEqual(store.breach_overdue(), [])  # logged once
+        s = self.call("GET", f"/api/goals/{gid}")["standard"]
+        self.assertEqual((s["condition"], s["changed"]["by"], s["changed"]["data"]["overdue"], s["start"]["status"]),
+                         ("breached", "deadline", True, "due"))
+        self.assertIn("no check since", s["changed"]["data"]["error"])
+        # The next check says what it is; making a retired one active again starts the count over.
+        self.call("POST", f"/api/goals/{gid}/standard/condition", {"hash": h, "condition": "holding"}, expect=201)
+        self.call("PATCH", f"/api/goals/{gid}", {"status": "retired"}, expect=200)
+        rewind(24)
+        self.assertEqual(store.breach_overdue(), [])
+        self.call("PATCH", f"/api/goals/{gid}", {"status": "active"}, expect=200)
+        self.assertEqual(store.breach_overdue(), [])
+        self.assertTrue(self.call("GET", "/api/events/verify")["ok"])
+
+    def test_the_agent_sets_what_its_sessions_may_do(self):
+        from decisions import agents
+        env = os.environ | {"DECISIONS_URL": self.base, "PYTHONPATH": ROOT, "DECISIONS_MACHINE": "mb",
+                            "DECISIONS_AGENT": "claude-code", "DECISIONS_SESSION_ID": "s1"}
+        decide = lambda *a, **kw: subprocess.run([sys.executable, "-m", "decisions", *a], env=env | kw, cwd=self.tmp,
+                                                 capture_output=True, text=True)
+        out = decide("create", "--title", "P", "-o", "A", "-q", "--permissions", "auto", "--allow", "Bash(gh:*)",
+                     "--allow", "mcp__linear__*")
+        did = out.stdout.strip()  # still only the id
+        self.assertIn("with permissions auto, also allowed: Bash(decide:*), Bash(gh:*), mcp__linear__*", out.stderr)
+        r = self.call("GET", f"/api/decisions/{did}")["resume"]
+        self.assertEqual((r["permissions"], r["permissions_set"], r["allow"]), ("auto", True, ["Bash(gh:*)", "mcp__linear__*"]))
+        cmd = agents.resume_command("claude-code", None, ["/a"], r["permissions"], r["allow"])
+        self.assertTrue(cmd.endswith("--permission-mode auto --allowedTools \"Bash(decide:*)\" 'Bash(gh:*)' "
+                                     "'mcp__linear__*' --add-dir /a"), cmd)
+        self.assertIn("also allowed", decide("get", did).stdout)
+        self.assertIn("permissions bypassPermissions", decide("edit", did, "--permissions", "bypassPermissions").stdout)
+        r = self.call("GET", f"/api/decisions/{did}")["resume"]
+        self.assertEqual((r["permissions"], r["allow"]), ("bypassPermissions", ["Bash(gh:*)", "mcp__linear__*"]))
+        decide("edit", did, "--allow", "")
+        self.assertNotIn("allow", self.call("GET", f"/api/decisions/{did}")["resume"])
+        for bad in (["--dangerously"], ["a\nb"], "Bash", [1]):
+            self.call("PATCH", f"/api/decisions/{did}", {"resume": r | {"allow": bad}}, expect=400)
+        self.call("PATCH", f"/api/decisions/{did}", {"resume": r | {"agent": "codex"}}, expect=400)
+
+        # An outcome becomes a standard once it has no proof, and its sessions get permissions of their own.
+        gid = decide("goal", "create", "Keep it up", "-q").stdout.strip()
+        proof = ("goal", "proof", gid, "--command", "true", "--success", "up")
+        out = decide(*proof, "--permissions", "auto")
+        self.assertIn("with permissions auto", out.stdout)
+        decide("goal", "ready", gid)  # the same session, recorded again, keeps what it was given
+        self.assertEqual(self.call("GET", f"/api/goals/{gid}")["proof"]["resume"]["permissions"], "auto")
+        self.assertIn("--kind standard", decide(*proof, "--start-permissions", "auto").stderr)
+        self.assertNotEqual(decide("goal", "set", gid, "--kind", "standard").returncode, 0)
+        decide("goal", "proof", gid, "--remove")
+        self.assertEqual(decide("goal", "set", gid, "--kind", "standard").returncode, 0)
+        out = decide(*proof, "--start-permissions", "bypassPermissions", "--start-allow", "WebFetch")
+        self.assertIn("starts a new claude-code session on mb", out.stdout, out.stderr)
+        p = self.call("GET", f"/api/goals/{gid}")["proof"]
+        self.assertEqual((p["start"]["permissions"], p["start"]["allow"]), ("bypassPermissions", ["WebFetch"]))
+        self.assertNotIn("allow", p["resume"])
+        # Another session that changes the check, or only where sessions start, keeps them.
+        decide("goal", "proof", gid, "--start-on", "notice", DECISIONS_SESSION_ID="s2")
+        q = self.call("GET", f"/api/goals/{gid}")["proof"]
+        self.assertEqual((q["start"]["permissions"], q["start"]["allow"], q["start"]["on"], q["hash"]),
+                         ("bypassPermissions", ["WebFetch"], ["notice"], p["hash"]))
 
     def test_resumer_checks_a_standard_and_starts_a_fresh_session_when_it_breaks(self):
         from unittest import mock
@@ -2987,7 +3074,7 @@ class DecisionsTest(unittest.TestCase):
         threads = []
         run = lambda target, *a: threads.append(threading.Thread(target=target, args=a)) or threads[-1].start()
         with mock.patch.object(cli.agents, "start_command", return_value=fake):
-            cli._tend_standards(client, "mb", standards, set(), 86400, state, run)
+            cli._tend_standards(client, "mb", standards, set(), state, run)
             for t in threads:
                 t.join(30)
         with open(started) as fh:
@@ -3001,14 +3088,32 @@ class DecisionsTest(unittest.TestCase):
         self.assertIn("git worktree is up to you", prompt)
         self.assertIn("release age: 3d", prompt)
 
-        # A check that can't run (its script changed) makes it unchecked, with why.
+        # It fails closed: a check that can't run (its script changed) is a breach, with why.
+        code(0)
+        check()
+        self.assertEqual(self.call("GET", f"/api/goals/{gid}")["standard"]["condition"], "holding")
         with open(os.path.join(work, "check.sh"), "a") as fh:
             fh.write("# edited\n")
         check()
         g = self.call("GET", f"/api/goals/{gid}")
-        self.assertEqual(g["standard"]["condition"], "unchecked")
+        self.assertEqual(g["standard"]["condition"], "breached")
         self.assertIn("changed since it was agreed on", g["standard"]["changed"]["data"]["error"])
-        self.assertIn("unchecked since", decide("goal", "get", gid).stdout)
+        self.assertIn("breached since", decide("goal", "get", gid).stdout)
+        prompt = cli._standard_prompt(g)
+        self.assertIn("its check couldn't run", prompt)
+        self.assertIn("get it running again", prompt)
+        self.assertEqual([cli._check_condition(c, e) for c, e in ((0, None), (3, None), (1, None), (127, "not found"),
+                                                                  (None, "timed out"))],
+                         ["holding", "notice", "breached", "breached", "breached"])
+        # While a check is due or running, no session starts on what the last one said.
+        standards.running.add(gid)
+        ran = []
+        cli._tend_standards(client, "mb", standards, set(), state, lambda *a: ran.append(a))
+        self.assertEqual(ran, [])
+        standards.running.discard(gid)
+        self.assertEqual(self.call("GET", f"/api/goals/{gid}")["standard"]["start"]["status"], "due")
+        cli._tend_standards(client, "mb", standards, set(), state, lambda *a: ran.append(a[0]))
+        self.assertEqual(ran, [cli._start_one])
         self.assertEqual([r["goal"] for r in standards.reports()], [gid])
 
     def visual(self, path, content: bytes, caption=""):
@@ -5376,8 +5481,14 @@ class SchemaTest(unittest.TestCase):
             conn.execute(f"ALTER TABLE decisions DROP COLUMN {column}")
 
     @staticmethod
+    def before_checked_at(conn):
+        """Take a database back to before version 11."""
+        conn.execute("ALTER TABLE goals DROP COLUMN checked_at")
+
+    @staticmethod
     def before_standards(conn):
         """Take a database back to before version 10."""
+        SchemaTest.before_checked_at(conn)
         for column in ("kind", "condition"):
             conn.execute(f"ALTER TABLE goals DROP COLUMN {column}")
 
@@ -5469,6 +5580,29 @@ class SchemaTest(unittest.TestCase):
         self.assertEqual(st.schema_differences(st.schema_structure(store.conn), st.schema_structure(fresh)), [])
         standard = store.create_goal({"title": "Hold it", "kind": "standard"}, "me")
         self.assertEqual(standard["standard"]["condition"], "unchecked")
+        self.assertTrue(store.verify_chain()["ok"])
+
+    def test_version_11_keeps_when_a_standard_was_last_checked(self):
+        from decisions import store as st
+        store = self.open()
+        outcome = store.create_goal({"title": "Ship it"}, "me")["id"]
+        gids = [store.create_goal({"title": t, "kind": "standard"}, "me")["id"] for t in ("Checked", "Never checked")]
+        for gid in gids:
+            p = store.set_proof(gid, {"success": "it holds", "command": "true", "machine": "mb"}, "agent")["proof"]
+            store.agree_proof(gid, {"hash": p["hash"]}, "me")
+        store.report_condition(gids[0], {"hash": p["hash"], "condition": "holding"}, "resumer")
+        before = [store.get_goal(g) for g in (outcome, *gids)]
+        self.before_checked_at(store.conn)
+        store.conn.execute("PRAGMA user_version=10")
+        store.conn.close()
+        store = self.open()
+        self.assertEqual((store.schema_was, self.version()), (10, st.SCHEMA_VERSION))
+        self.assertEqual([store.get_goal(g) for g in (outcome, *gids)], before)
+        checked = dict(store.conn.execute("SELECT id, checked_at FROM goals").fetchall())
+        self.assertEqual(checked, {outcome: None, gids[0]: before[1]["standard"]["since"], gids[1]: None})
+        fresh = sqlite3.connect(":memory:")
+        fresh.executescript(st.SCHEMA)
+        self.assertEqual(st.schema_differences(st.schema_structure(store.conn), st.schema_structure(fresh)), [])
         self.assertTrue(store.verify_chain()["ok"])
 
     def test_a_migration_that_misses_the_schema_changes_nothing(self):

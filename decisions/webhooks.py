@@ -48,6 +48,8 @@ class Dispatcher(threading.Thread):
                         print(f"[deadline] {did} expired: nobody decided before its due_at", flush=True)
                     for did in self.store.remind_due():
                         print(f"[deadline] {did} is high priority and still undecided: reminded", flush=True)
+                    for gid in self.store.breach_overdue():
+                        print(f"[deadline] {gid} is breached: its check is overdue", flush=True)
                 for delivery in self.store.due_deliveries():
                     with self.in_flight_lock:
                         if delivery["id"] in self.in_flight:

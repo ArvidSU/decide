@@ -35,6 +35,8 @@ class Agent:
     dirs_option: str = ""   # how to give a session directories besides its cwd, in place of {dirs} in the commands
     permissions: str = ""   # what a resumed session may do when the session's own permissions aren't known ({mode})
     mode_option: str = ""   # how to give a session its permissions, in place of {mode} in the commands
+    # how to let a session use tools its permissions alone don't, in place of {allow}; none if the agent has no such rules
+    allow_option: str = ""
     # headless, a new session for a standard's change of condition; gets $RESUME_PROMPT, $RESUME_CWD, and
     # $RESUME_SESSION_ID when the agent takes the new session's id up front
     start_command: str = ""
@@ -42,11 +44,11 @@ class Agent:
 
 AGENTS = {a.name: a for a in [
     Agent("claude-code", "claude", "CLAUDE_CODE_SESSION_ID",
-          'claude --resume "$RESUME_SESSION_ID" -p "$RESUME_PROMPT"{mode} --allowedTools "Bash(decide:*)"{dirs}',
+          'claude --resume "$RESUME_SESSION_ID" -p "$RESUME_PROMPT"{mode} --allowedTools "Bash(decide:*)"{allow}{dirs}',
           'claude --resume "$RESUME_SESSION_ID" --fork-session -p "$RESUME_PROMPT" --allowedTools "Bash(decide:*)"',
-          "claude --resume {session}{mode}{dirs}", "~/.claude/skills", "claude", "acceptEdits", "claude",
+          "claude --resume {session}{mode}{allow}{dirs}", "~/.claude/skills", "claude", "acceptEdits", "claude", "claude",
           start_command='claude -p "$RESUME_PROMPT" --session-id "$RESUME_SESSION_ID"{mode} '
-                        '--allowedTools "Bash(decide:*)"{dirs}'),
+                        '--allowedTools "Bash(decide:*)"{allow}{dirs}'),
     # The session's sandbox (workspace-write if unknown), plus network so `decide` can reach the server.
     Agent("codex", "codex", "CODEX_THREAD_ID",
           'codex exec resume{mode} -c sandbox_workspace_write.network_access=true{dirs} '
@@ -169,6 +171,24 @@ def mode_args(agent: Agent, mode: str | None) -> str:
     if agent.mode_option == "codex":
         return f" -c sandbox_mode={mode}"
     return ""
+
+
+def allow_args(allow: list[str] | None) -> str:
+    """Rules for what a session may do besides what its permission mode lets it, shell-quoted, with a leading space.
+    They follow the commands' own `--allowedTools "Bash(decide:*)"`."""
+    return "".join(" " + shlex.quote(r) for r in allow or [])
+
+
+def leash(target: dict) -> str:
+    """What a session of a resume or start target may do, in words: what the resumer runs it with. The agent's
+    own settings on that machine apply too."""
+    a = AGENTS.get(target["agent"])
+    mode = target.get("permissions")
+    out = f"permissions {mode}" if mode else (
+        f"permissions {a.permissions} (the default: none were set, and the session's own couldn't be read)" if a else
+        "whatever permissions the resumer's --agent-command gives it")
+    allow = [*(["Bash(decide:*)"] if a and a.allow_option else []), *target.get("allow", [])]
+    return out + (f", also allowed: {', '.join(allow)}" if allow else "")
 
 
 def detect_permissions(agent: str, session_id: str) -> str | None:
@@ -459,25 +479,29 @@ def _started(pid: int, when: str | None) -> bool:
 
 
 def resume_command(agent: str, overrides: dict[str, str] | None = None, dirs: list[str] | None = None,
-                   permissions: str | None = None) -> str | None:
-    """The headless resume command, with the session's own permissions. An --agent-command override gets the
-    directories in $RESUME_ADD_DIRS and the permissions in $RESUME_PERMISSIONS instead."""
+                   permissions: str | None = None, allow: list[str] | None = None) -> str | None:
+    """The headless resume command, with the permissions recorded for the session. An --agent-command override gets
+    the directories in $RESUME_ADD_DIRS, the permissions in $RESUME_PERMISSIONS and the rules in $RESUME_ALLOW (one
+    a line) instead."""
     if overrides and agent in overrides:
         return overrides[agent]
     a = AGENTS.get(agent)
-    return a.resume_command.replace("{dirs}", dir_args(a, dirs or [])).replace("{mode}", mode_args(a, permissions)) \
-        if a else None
+    return _fill(a, a.resume_command, dirs, permissions, allow) if a else None
+
+
+def _fill(a: Agent, command: str, dirs: list[str] | None, permissions: str | None, allow: list[str] | None) -> str:
+    return command.replace("{mode}", mode_args(a, permissions)).replace("{dirs}", dir_args(a, dirs or [])).replace(
+        "{allow}", allow_args(allow))
 
 
 def start_command(agent: str, overrides: dict[str, str] | None = None, dirs: list[str] | None = None,
-                  permissions: str | None = None) -> str | None:
+                  permissions: str | None = None, allow: list[str] | None = None) -> str | None:
     """The headless command that starts a new session, for a standard: like resume_command, without a session to
     pick up."""
     if overrides and agent in overrides:
         return overrides[agent]
     a = AGENTS.get(agent)
-    return a.start_command.replace("{dirs}", dir_args(a, dirs or [])).replace("{mode}", mode_args(a, permissions)) \
-        if a and a.start_command else None
+    return _fill(a, a.start_command, dirs, permissions, allow) if a and a.start_command else None
 
 
 def takes_session_id(agent: str) -> bool:
@@ -500,5 +524,7 @@ def manual_command(resume: dict | None) -> str | None:
         return None
     cmd = a.manual_command.format(session=shlex.quote(resume["session_id"]),
                                   mode=mode_args(a, resume.get("permissions")) if resume.get("permissions") else "",
+                                  allow=" --allowedTools" + allow_args(resume["allow"])
+                                  if a.allow_option and resume.get("allow") else "",
                                   dirs=dir_args(a, resume.get("add_dirs", [])))
     return f"cd {shlex.quote(resume['cwd'])} && {cmd}" if resume.get("cwd") else cmd

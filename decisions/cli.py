@@ -31,7 +31,7 @@ from . import agents, turns
 from .config import STATE_DIR, load_config
 from .markdown import FIELDS
 from .store import (FILL_TRIGGERS, MAX_VISUAL, MAX_VISUALS, NOTICE_EXIT, PROOF_RESUME_TRIGGERS, SPACE_COLORS, TOLD_EVENTS,
-                    VISUAL_TYPES, WAIT_SETTLING, event_matches, now_iso, script_hash)
+                    VISUAL_TYPES, WAIT_SETTLING, event_matches, now_iso, parse_ts, script_hash)
 from .webhooks import verify
 
 EXIT_TIMEOUT = 124
@@ -200,9 +200,7 @@ def _summary(d: dict) -> str:
                 "until it's decided")
         lines.append(f"  {lead}: {_fallback_text(d['fallback'])}")
     if d.get("resume") and d["status"] == "open":
-        r = d["resume"]
-        lines.append(f"  resumes {r['agent']} session {r['session_id']} on {r['machine']}"
-                     + (f" in {r['cwd']}" if r.get("cwd") else "") + " when decided")
+        lines.append(_leash_line(d["resume"], "when decided"))
     rs = d.get("resume_state") or {}
     if rs.get("status") == "waiting":
         lines.append(f"  resume waits: {rs['detail'].get('reason')}")
@@ -372,6 +370,8 @@ def cmd_create(args):
     if "resume" not in body and (target := _resume_target(args)):
         body["resume"] = target
     d = Client().call("POST", "/api/decisions", body)
+    if d["resume"]:  # not on stdout, which is the id or JSON
+        print(_leash_line(d["resume"], "when decided"), file=sys.stderr)
     if args.quiet:
         print(d["id"])
     else:
@@ -486,17 +486,40 @@ def _resume_target(args) -> dict | None:
         return None
     target = {"session_id": detected[1], "cwd": _resume_cwd(getattr(args, "cwd", None)), "agent": detected[0],
               "machine": machine_name()}
-    # Resumed with the permissions it has now, so a session the user let run freely isn't resumed on a shorter leash.
-    if mode := agents.detect_permissions(detected[0], detected[1]):
+    # Resumed with what it's given here, or the permissions it has now, so a session the user let run freely isn't
+    # resumed on a shorter leash.
+    target |= _permissions(getattr(args, "permissions", None), getattr(args, "allow", None))
+    if "permissions" not in target and (mode := agents.detect_permissions(detected[0], detected[1])):
         target["permissions"] = mode
     return target | ({"add_dirs": dirs} if (dirs := _add_dirs(getattr(args, "add_dir", None))) else {})
 
 
-def _keep_dirs(target: dict, old: dict | None) -> dict:
-    """The same session recorded again without --add-dir keeps the directories it was given before."""
-    if old and "add_dirs" not in target and old.get("add_dirs") and old.get("session_id") == target["session_id"]:
-        return target | {"add_dirs": old["add_dirs"]}
-    return target
+def _permissions(mode: str | None, allow: list[str] | None) -> dict:
+    """--permissions and --allow (or a standard's --start-…) as a target has them. An empty rule forgets the rules."""
+    if mode is not None and not agents.PERMISSIONS.fullmatch(mode):
+        sys.exit(f"error: {mode!r} isn't a permission mode (like bypassPermissions) or sandbox mode (like workspace-write)")
+    return ({"permissions": mode, "permissions_set": True} if mode else {}) | (
+        {"allow": [r for r in allow if r]} if allow is not None else {})
+
+
+def _keep_given(target: dict, old: dict | None) -> dict:
+    """The same session recorded again keeps what it was given before (--add-dir, --permissions, --allow) and isn't
+    given anew. For a standard's sessions, which are new each time, the same agent."""
+    if not old or old["agent"] != target["agent"] or old.get("session_id") != target.get("session_id"):
+        return target
+    kept = {k: old[k] for k in ("add_dirs", "allow") if k in old and k not in target}
+    if old.get("permissions_set") and not target.get("permissions_set"):
+        kept |= {k: old[k] for k in ("permissions", "permissions_set")}
+    return target | kept
+
+
+def _leash_line(target: dict | None, when: str, new: bool = False) -> str:
+    """Who the resumer wakes `when`, where, and exactly what that session may do."""
+    if not target:
+        return ""
+    who = f"starts a new {target['agent']} session" if new else f"resumes {target['agent']} session {target['session_id']}"
+    return (f"  {who} on {target['machine']}" + (f" in {target['cwd']}" if target.get("cwd") else "") + f" {when}\n"
+            f"    with {agents.leash(target)}. Nobody is there to allow it more")
 
 
 def _add_dirs(raw: list[str] | None) -> list[str]:
@@ -539,13 +562,17 @@ def _start_target(args, old: dict | None) -> dict | None:
     machine and permissions, but a new session each time. Kept as it was outside an agent session."""
     if args.no_start:
         return None
-    target = _resume_target(args)
+    given = _permissions(args.start_permissions, args.start_allow)
+    on = {"on": [c.strip() for c in args.start_on.split(",")]} if args.start_on else {}
+    # --permissions and --allow are for the session that proposes the check, not for the ones it starts.
+    target = _resume_target(argparse.Namespace(**vars(args) | {"permissions": None, "allow": None}))
     if not target:
-        return old if not args.start_on else sys.exit(
-            "error: --start-on needs an agent session to take the agent from (or --agent)")
+        if not old and (given or on):
+            sys.exit("error: --start-on, --start-permissions and --start-allow need an agent session to take the agent "
+                     "from (or --agent and --session)")
+        return old and old | given | on
     target.pop("session_id")
-    on = [c.strip() for c in args.start_on.split(",")] if args.start_on else (old or {}).get("on", ["breached"])
-    return target | {"on": on}
+    return _keep_given(target | given, old) | (on or {"on": (old or {}).get("on", ["breached"])})
 
 
 def _importance(args, body: dict):
@@ -613,13 +640,14 @@ def cmd_edit(args):
         body["resume"] = None
     elif args.session:
         body["resume"] = _resume_target(args)
-    elif args.cwd or args.add_dir or args.no_add_dirs:
-        # Only the directories change: the session that asked is still the one to resume, on its own machine.
+    elif args.cwd or args.add_dir or args.no_add_dirs or args.permissions or args.allow is not None:
+        # Only its directories or permissions change: the session that asked is still the one to resume, on its own machine.
         target = c.call("GET", path).get("resume") or _resume_target(args)
         if not target:
             sys.exit(f"error: {args.id} has no session to resume; name one with --session (and --agent)")
-        if target["machine"] != machine_name():
+        if target["machine"] != machine_name() and (args.cwd or args.add_dir):
             sys.exit(f"error: {args.id} resumes a session on {target['machine']}; run this there")
+        target = target | _permissions(args.permissions, args.allow)
         if args.cwd:
             target = target | {"cwd": _resume_cwd(args.cwd)}
         if args.add_dir or args.no_add_dirs:
@@ -629,7 +657,7 @@ def cmd_edit(args):
     if not body:
         sys.exit("error: nothing to change; give --title, --context, --option, --drop-option, --depends-on, "
                  "--drop-depends-on, --priority, --due, --due-reason, --fallback, --fallback-note, --visual, "
-                 "--drop-visual, --cwd, --add-dir, --no-add-dirs, --session or --no-resume. To change an option that's there, use `decide fill`")
+                 "--drop-visual, --cwd, --add-dir, --no-add-dirs, --permissions, --allow, --session or --no-resume. To change an option that's there, use `decide fill`")
     print(_summary(c.call("PATCH", path, body)))
 
 
@@ -783,12 +811,24 @@ def cmd_goal_get(args):
         print(f"  decision {x['decision']} [{x['status']}] {x['title']}{picked}")
     if g["proof"]:
         print("  " + _proof_line(g["proof"]))
+        if g["status"] == "active":
+            print(_goal_leash(g), end="")
         if (g["proof"].get("resume_state") or {}).get("status") == "queued":
             print("  message queued in the open Codex thread")
         for v in g["proof"]["visuals"]:
             print(f"    shows {v['path']}" + (f": {v['caption']}" if v["caption"] else ""))
     if g["description"]:
         print("\n" + g["description"])
+
+
+def _goal_leash(g: dict) -> str:
+    """The sessions a goal's proof wakes and, for a standard, starts, a line each with what they may do."""
+    p = g["proof"] or {}
+    start = p.get("start")
+    return "".join(line + "\n" for line in (
+        _leash_line(p.get("resume"), "when it's agreed on" if p.get("every") else "when it's agreed on, and with the result"),
+        _leash_line(start, f"when it's {' or '.join(start['on'])}", new=True) if start else
+        "  starts no sessions: its changes only get logged" if p.get("every") else "") if line)
 
 
 def _standard_line(g: dict) -> str:
@@ -895,15 +935,18 @@ def cmd_goal_proof(args):
         body["every"] = _parse_every(args.every) if args.every else old.get("every")
         # The session that proposes it hears that it was agreed to; each change of condition starts a new one.
         body["start"] = _start_target(args, old.get("start"))
-    elif args.every or args.start_on or args.no_start:
-        sys.exit(f"error: {args.id} is an outcome: --every, --start-on and --no-start are for a standard's check")
+    elif args.every or args.start_on or args.no_start or args.start_permissions or args.start_allow is not None:
+        sys.exit(f"error: {args.id} is an outcome: --every, --no-start and --start-… are for a standard's check. To make "
+                 f"it a standard: `decide goal proof {args.id} --remove` if it has a proof, then "
+                 f"`decide goal set {args.id} --kind standard`")
     # Inside an agent session: that session hears that the proof was agreed to, and how it went, through the resumer.
     if target := _resume_target(args):
-        body["resume"] = _keep_dirs(target, old.get("resume"))
+        body["resume"] = _keep_given(target, old.get("resume"))
     g = c.call("PUT", f"/api/goals/{args.id}/proof", {k: v for k, v in body.items() if v is not None}, timeout=180)
     if args.json:
         return _print(g)
     print(f"{g['id']}  {_proof_line(g['proof'])}\n  {g['url']}")
+    print(_goal_leash(g), end="")
 
 
 def cmd_goal_ready(args):
@@ -913,10 +956,11 @@ def cmd_goal_ready(args):
     # The session that claims the work done is the one to wake with the result.
     c = Client()
     if not args.no and (target := _resume_target(args)):
-        old = None if "add_dirs" in target else (c.call("GET", f"/api/goals/{args.id}")["proof"] or {}).get("resume")
-        body["resume"] = _keep_dirs(target, old)
+        old = (c.call("GET", f"/api/goals/{args.id}")["proof"] or {}).get("resume")
+        body["resume"] = _keep_given(target, old)
     g = c.call("POST", f"/api/goals/{args.id}/proof/ready", body, timeout=180)
     print(f"{g['id']}  {_proof_line(g['proof'])}\n  {g['url']}")
+    print(_goal_leash(g), end="")
 
 
 def cmd_goal_comment(args):
@@ -974,6 +1018,7 @@ def cmd_goal_wait(args):
 
 def cmd_goal_set(args):
     body = {k: v for k, v in (("title", args.title), ("description", args.description), ("status", args.status),
+                              ("kind", args.kind),
                               ("note", args.note)) if v is not None}
     if args.serves is not None:
         body["serves"] = [x for x in args.serves if x]
@@ -1054,8 +1099,7 @@ def _wait_summary(w: dict) -> str:
     n = len(w["subjects"])
     lines = [f"{w['id']}  [{w['status']}]  {w['settled']} of {n} settled"]
     if w["status"] == "waiting":
-        lines.append(f"  resumes {r['agent']} session {r['session_id']} on {r['machine']}"
-                     + (f" in {r['cwd']}" if r.get("cwd") else "") + " once, when all of these are settled")
+        lines.append(_leash_line(r, "once, when all of these are settled"))
     elif w["status"] == "done":
         lines.append(f"  all settled {w['closed_at']}; resuming {r['agent']} session {r['session_id']}: {st['status']}"
                      + (f" ({st['detail']['reason']})" if st["status"] == "waiting" else ""))
@@ -2140,7 +2184,8 @@ def _run_resume(client: Client, w: dict, command: str | None, log_dir: str, runs
     env = agents.RUN_ENV | os.environ | w["env"] | {turns.RUN_ENV: "1",
         "RESUME_SESSION_ID": w["resume"]["session_id"], "RESUME_CWD": cwd, "RESUME_AGENT": agent,
         "RESUME_PROMPT": w["prompt"], "RESUME_ADD_DIRS": os.pathsep.join(w.get("dirs", [])),
-        "RESUME_PERMISSIONS": w["resume"].get("permissions", "")}
+        "RESUME_PERMISSIONS": w["resume"].get("permissions", ""),
+        "RESUME_ALLOW": "\n".join(w["resume"].get("allow", []))}
     with open(log, "w") as fh:
         proc = subprocess.Popen(command, shell=True, cwd=cwd, env=env, stdout=fh, stderr=subprocess.STDOUT,
                                 stdin=subprocess.DEVNULL)
@@ -2347,10 +2392,10 @@ class _Standards:
 
 
 def _check_condition(code: int | None, error: str | None) -> str:
-    """A check's exit code as a standard's condition. One that couldn't run (or whose command wasn't found) says
-    nothing about the standard."""
-    if error or code is None or code in (126, 127):
-        return "unchecked"
+    """A check's exit code as a standard's condition. One that couldn't run is a breach: only a check that ran says
+    the standard holds."""
+    if error:
+        return "breached"
     return "holding" if code == 0 else "notice" if code == NOTICE_EXIT else "breached"
 
 
@@ -2381,6 +2426,8 @@ def _check_one(client: Client, gid: str, standards: _Standards, log_dir: str):
                     error = f"timed out after {p['timeout']:g}s"
             with open(log, errors="replace") as fh:
                 tail = fh.read()[-4000:]
+            if code in (126, 127):
+                error = f"exit {code}: a command wasn't found or can't be run, with PATH={env.get('PATH', '')}"
         cond, was = _check_condition(code, error), g["standard"]["condition"]
         last = standards.state.get(gid)
         last = last if last and last["hash"] == p["hash"] else None
@@ -2406,8 +2453,12 @@ def _check_one(client: Client, gid: str, standards: _Standards, log_dir: str):
 def _standard_prompt(g: dict) -> str:
     """What a fresh session started for a standard's change of condition is told."""
     s, p = g["standard"], g["proof"]
-    data = (s["changed"] or {}).get("data") or {}
-    what = {"breached": "is breached", "notice": "still holds, but its check says something should happen before "
+    # The latest check, when the resumer reported one since the change: a check that was overdue has run by now.
+    data, check = (s["changed"] or {}).get("data") or {}, s["check"]
+    if check and check["condition"] == s["condition"] and parse_ts(check["at"]) >= parse_ts(s["since"]):
+        data = check
+    broken = data.get("error")
+    what = {"breached": "counts as breached because its check couldn't run" if broken else "is breached", "notice": "still holds, but its check says something should happen before "
                                                   "it's breached"}[s["condition"]]
     lines = [f"Decisions started this session because standard {g['id']}, \"{g['title']}\" ({g['url']}), {what} "
              f"(since {s['since']}). Nobody is watching this session live: the user answers through Decisions.", ""]
@@ -2416,12 +2467,19 @@ def _standard_prompt(g: dict) -> str:
     lines += [f"What holding means, as agreed with the user: {p['success'].strip()}",
               f"Its check: `{p['command']}` in {p['cwd'] or '~'} on {p['machine']}, every {_every_words(p['every'])}. "
               f"Exit 0: it holds; {NOTICE_EXIT}: a notice; anything else: breached."]
+    if p["start"]:
+        lines.append(f"This session runs with {agents.leash(p['start'])}. Nobody is there to allow it more; "
+                     f"`decide goal proof {g['id']} --start-permissions … --start-allow …` changes it for the next one.")
     if data.get("output_tail") or data.get("error"):
-        lines += ["", f"The check that changed it ({data.get('error') or 'exit %s' % data.get('exit_code')}):",
+        lines += ["", f"What the check said ({data.get('error') or 'exit %s' % data.get('exit_code')}):",
                   (data.get("output_tail") or "").rstrip()[-2000:]]
     if g["subgoals"]:
         lines += ["", "Outcomes toward it so far, the latest last (`decide goal get` shows what each did):",
                   *(f"- {x['goal']} [{x['status']}] {x['title']}" for x in g["subgoals"][-5:])]
+    if broken:
+        lines += ["", "So whether the standard itself holds isn't known. Find out why the check couldn't run and get it "
+                      "running again: fix what it depends on, or if the check has to change, propose it anew with "
+                      f"`decide goal proof {g['id']}` for the user to agree to. Then see whether the standard holds."]
     lines += ["", "What to do:",
               f"1. Look at it: `decide goal get {g['id']}`.",
               f"2. Create an outcome for this incident: `decide goal create \"<what restores it>\" --serves {g['id']}`, "
@@ -2441,7 +2499,7 @@ def _start_one(client: Client, g: dict, log_dir: str):
     agent, cwd = target["agent"], target.get("cwd") or os.path.expanduser("~")
     session = str(uuid.uuid4()) if agents.takes_session_id(agent) else None
     dirs = _resume_dirs(target)
-    command = agents.start_command(agent, None, dirs, target.get("permissions"))
+    command = agents.start_command(agent, None, dirs, target.get("permissions"), target.get("allow"))
     error = (None if command else f"no command starts a new {agent} session") or \
         (None if os.path.isdir(cwd) else f"cwd does not exist: {cwd}")
     log = os.path.join(log_dir, f"{g['id']}-start-{st['trigger_seq']}.log")
@@ -2459,7 +2517,8 @@ def _start_one(client: Client, g: dict, log_dir: str):
     env = agents.RUN_ENV | os.environ | {turns.RUN_ENV: "1", "RESUME_SESSION_ID": session or "", "RESUME_CWD": cwd,
                                          "RESUME_AGENT": agent, "RESUME_PROMPT": _standard_prompt(g),
                                          "RESUME_ADD_DIRS": os.pathsep.join(dirs),
-                                         "RESUME_PERMISSIONS": target.get("permissions", "")}
+                                         "RESUME_PERMISSIONS": target.get("permissions", ""),
+                                         "RESUME_ALLOW": "\n".join(target.get("allow", []))}
     print(f"[resumer] {g['id']}: {g['standard']['condition']}: starting a {agent} session"
           f"{' ' + session if session else ''} in {cwd} (log {log})", flush=True)
     with open(log, "w") as fh:
@@ -2473,23 +2532,20 @@ def _start_one(client: Client, g: dict, log_dir: str):
     print(f"[resumer] {g['id']}: the session started for it exited {code}", flush=True)
 
 
-def _tend_standards(client: Client, me: str, standards: _Standards, started: set, max_age: float, log_dir: str,
-                    start):
-    """Check the standards that are due here, and start the sessions due here for their changes of condition."""
+def _tend_standards(client: Client, me: str, standards: _Standards, started: set, log_dir: str, start):
+    """Check the standards that are due here, and start the sessions due here for their changes of condition. However
+    long ago that was: it's still in that condition. A check that's due or running goes first, as it may say otherwise."""
     for g in client.call("GET", "/api/goals?kind=standard&status=active")["goals"]:
         if standards.due(g, me):
             standards.running.add(g["id"])
             start(_check_one, client, g["id"], standards, log_dir)
+        if g["id"] in standards.running:
+            continue
         st = (g["standard"] or {}).get("start") or {}
         key = (g["id"], st.get("trigger_seq"))
         if st.get("status") != "due" or st.get("machine") != me or key in started:
             continue
         started.add(key)
-        age = time.time() - datetime.fromisoformat(st["since"].replace("Z", "+00:00")).timestamp()
-        if age > max_age:
-            print(f"[resumer] {g['id']}: not starting a session, it turned {st['condition']} "
-                  f"{age / 86400:.1f} days ago", flush=True)
-            continue
         start(_start_one, client, client.call("GET", f"/api/goals/{g['id']}"), log_dir)
 
 
@@ -2674,7 +2730,7 @@ def cmd_resumer_run(args):
     def wake_up(wake: dict):
         dirs = _resume_dirs(wake["resume"])
         command = args.command or agents.resume_command(wake["resume"]["agent"], overrides, dirs,
-                                                          wake["resume"].get("permissions"))
+                                                          wake["resume"].get("permissions"), wake["resume"].get("allow"))
         native = wake["resume"]["agent"] == "codex" and not args.command and "codex" not in overrides
         start(_resume_when_free, client, wake | {"dirs": dirs, "codex_queue": native}, command, log_dir, runs)
 
@@ -2712,7 +2768,7 @@ def cmd_resumer_run(args):
                     if _wake_state(found := client.call("GET", path)).get("status") in ("pending", "waiting"):
                         wake_up(_wakeup(found))
                 if not args.no_proofs:
-                    _tend_standards(client, me, standards, started, max_age, log_dir, start)
+                    _tend_standards(client, me, standards, started, log_dir, start)
                 if args.feedback or beat.get("feedback"):
                     due = client.call("GET", f"/api/feedback/due?machine={urllib.parse.quote(me)}")["sessions"]
                     for s in due:
@@ -3209,6 +3265,18 @@ def _resume_flags(parser, when: str):
     parser.add_argument("--add-dir", action="append", metavar="DIR",
                         help="a directory besides the cwd that the resumed session may reach (repeatable). The cwd's "
                              "git worktrees are added by themselves")
+    _permission_flags(parser, "", "the resumed session", "this session's own now")
+
+
+def _permission_flags(parser, prefix: str, who: str, default: str):
+    parser.add_argument(f"--{prefix}permissions", metavar="MODE",
+                        help=f"what {who} may do: a permission mode (Claude Code: acceptEdits, auto, bypassPermissions, "
+                             f"…) or sandbox mode (Codex: workspace-write, danger-full-access, …). It runs headless, so "
+                             f"what this doesn't allow is refused. Default: {default}")
+    parser.add_argument(f"--{prefix}allow", action="append", metavar="RULE",
+                        help=f"a tool {who} may use besides, as Claude Code's --allowedTools takes it, like "
+                             f"'Bash(gh:*)' or 'mcp__linear__*' (repeatable; replaces the rules recorded, '' forgets "
+                             f"them). `decide` is always allowed")
 
 
 class _Parser(argparse.ArgumentParser):
@@ -3371,6 +3439,7 @@ def _main(argv):
                    help="directories besides the cwd that the resumed session may reach (repeatable): replaces the "
                         "ones recorded. The cwd's git worktrees are added by themselves")
     s.add_argument("--no-add-dirs", action="store_true", help="forget the directories recorded with --add-dir")
+    _permission_flags(s, "", "the resumed session", "what's recorded")
     s.add_argument("--no-resume", action="store_true", help="resume no session when it's decided")
     s.add_argument("--session", help="agent session to resume when decided, instead of the one recorded")
     s.add_argument("--agent", help=f"which agent --session belongs to ({', '.join(agents.AGENTS)}, or any name "
@@ -3439,6 +3508,9 @@ def _main(argv):
     r.add_argument("--status", choices=["active", "achieved", "abandoned", "retired"],
                    help="an outcome is achieved or abandoned; a standard is retired")
     r.add_argument("--note", help="why its status changed")
+    r.add_argument("--kind", choices=["outcome", "standard"],
+                   help="make it an outcome (achieved once) or a standard (kept holding). Only while it's active and has "
+                        "no proof: a proof belongs to its kind (`decide goal proof G-N --remove`)")
     r.add_argument("--serves", nargs="*", metavar="G-N", help="replace the goals it serves (none: a top-level goal)")
     r.add_argument("--tags", nargs="*", help="replace its tags")
     r.set_defaults(fn=cmd_goal_set)
@@ -3474,6 +3546,7 @@ def _main(argv):
                    help="a standard's: the conditions that start a fresh session of this agent, in this directory, "
                         "comma-separated: breached (default), notice")
     r.add_argument("--no-start", action="store_true", help="a standard's: start no sessions; its changes only get logged")
+    _permission_flags(r, "start-", "a session a standard starts", "what was set before, else this session's own now")
     r.add_argument("--remove", action="store_true", help="remove the proof")
     r.add_argument("--json", action="store_true")
     _resume_flags(r, "with the proof's result")

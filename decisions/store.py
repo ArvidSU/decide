@@ -22,7 +22,7 @@ from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 
-from .agents import PERMISSIONS, manual_command
+from .agents import AGENTS, PERMISSIONS, manual_command
 from .config import Config
 
 SCHEMA = """
@@ -135,7 +135,9 @@ CREATE TABLE IF NOT EXISTS goals (
   -- outcome: achieved once, then closed. standard: a condition kept holding, checked on a schedule.
   kind TEXT NOT NULL DEFAULT 'outcome',
   -- A standard's: unchecked, holding, notice or breached. NULL for an outcome.
-  condition TEXT
+  condition TEXT,
+  -- When a standard was last checked, as its resumer reported it: how the server knows a check is overdue.
+  checked_at TEXT
 );
 CREATE INDEX IF NOT EXISTS goals_by_space ON goals(space, status);
 
@@ -297,7 +299,7 @@ CREATE INDEX IF NOT EXISTS waits_by_status ON waits(status);
 
 # The version of SCHEMA. Each database records the version it's at in `PRAGMA user_version`.
 # Changing SCHEMA means adding one to this and a migration below.
-SCHEMA_VERSION = 10
+SCHEMA_VERSION = 11
 
 # The accents a space can have. The GUI has the shades of each (app.css, `[data-accent]`).
 SPACE_COLORS = ("indigo", "teal", "orange", "pink", "green", "purple", "blue", "slate")
@@ -412,6 +414,17 @@ def _standards(conn):
 
 MIGRATIONS[10] = _standards
 
+
+def _checked_at(conn):
+    """11: when a standard was last checked outlives a restart of the server. For the standards there are, that's when
+    a check last changed their condition; a later one comes with the resumer's next heartbeat."""
+    conn.execute("ALTER TABLE goals ADD COLUMN checked_at TEXT")
+    conn.execute("UPDATE goals SET checked_at = (SELECT MAX(ts) FROM events WHERE goal_id = goals.id AND type IN "
+                 "('standard.holding', 'standard.notice', 'standard.breached')) WHERE kind = 'standard'")
+
+
+MIGRATIONS[11] = _checked_at
+
 DEFAULT_WEBHOOK_EVENTS = [
     "decision.resolved",
     "decision.reopened",
@@ -460,11 +473,14 @@ KIND_STATUSES = {"outcome": ("active", "achieved", "abandoned"), "standard": ("a
 # The event a goal's status change is logged as.
 GOAL_EVENTS = {"active": "goal.reactivated", "achieved": "goal.achieved", "abandoned": "goal.abandoned",
                "retired": "goal.retired"}
-# Where a standard stands, from its latest check: `unchecked` until one ran on the version agreed on (or when it
-# couldn't run), then `holding` (exit 0), `notice` (exit NOTICE_EXIT: it holds, but something should happen) or
-# `breached` (any other exit). Only a change of condition is logged, as `standard.<condition>`, with how many checks
+# Where a standard stands, from its latest check: `unchecked` until one ran on the version agreed on, then `holding`
+# (exit 0), `notice` (exit NOTICE_EXIT: it holds, but something should happen) or `breached` (any other exit, a check
+# that couldn't run, or one that's overdue: only a check that ran says it holds). Older `standard.unchecked` events
+# with an `error` are checks that couldn't run, from when those weren't a breach. Only a change of condition is logged, as `standard.<condition>`, with how many checks
 # the condition before it lasted. The checks in between are counted by the resumer that runs them.
 CONDITIONS = ("unchecked", "holding", "notice", "breached")
+# What a check can find. `unchecked` is only where no check was agreed on yet, or none has run.
+CHECKED = CONDITIONS[1:]
 CONDITION_EVENTS = tuple(f"standard.{c}" for c in CONDITIONS)
 NOTICE_EXIT = 3
 # A standard's check runs at most this often (seconds), and once a day unless it says otherwise.
@@ -986,12 +1002,26 @@ def _resume(value) -> dict | None:
     if dirs is not None and (not isinstance(dirs, list) or len(dirs) > 20
                              or not all(isinstance(d, str) and d.strip() for d in dirs)):
         raise ApiError(400, "resume.add_dirs must be a list of up to 20 directories")
-    # permissions: what the session may do (its permission or sandbox mode), so it's resumed with the same.
+    # permissions: what the session may do (its permission or sandbox mode): the one it had when it was recorded, or
+    # with permissions_set, the one the agent asked for. allow: what it may do besides, as the agent's own rules.
     if "permissions" in value and not (isinstance(value["permissions"], str)
                                        and PERMISSIONS.fullmatch(value["permissions"])):
         raise ApiError(400, "resume.permissions must be a permission mode, like acceptEdits or workspace-write")
+    allow = value.get("allow")
+    if allow is not None and (not isinstance(allow, list) or len(allow) > 40 or not all(
+            isinstance(r, str) and r.strip() and r.isprintable() and len(r) <= 300 and not r.startswith("-")
+            for r in allow)):
+        raise ApiError(400, "resume.allow must be a list of up to 40 rules, like \"Bash(gh:*)\" or \"mcp__linear__*\"")
+    if allow and value["agent"] in AGENTS and not AGENTS[value["agent"]].allow_option:
+        raise ApiError(400, f"{value['agent']} has no rules for single tools: set its permissions instead")
+    if not isinstance(value.get("permissions_set", False), bool):
+        raise ApiError(400, "resume.permissions_set must be true or false")
     # add_dirs: directories besides cwd that the resumed session may reach (e.g. a git worktree of the project).
     out = {k: value[k] for k in ("session_id", "cwd", "agent", "prompt", "machine", "permissions") if k in value}
+    if value.get("permissions_set") and "permissions" in out:
+        out["permissions_set"] = True
+    if allow:
+        out["allow"] = list(dict.fromkeys(allow))
     return out | ({"add_dirs": list(dict.fromkeys(dirs))} if dirs else {})
 
 
@@ -2558,8 +2588,9 @@ class Store:
         every = proof and proof.get("every")
         overdue = False
         if row["status"] == "active" and proof and proof["agreed"] and every:
-            grace = every * 0.5 + 600
-            since = check and parse_ts(check["at"]) or parse_ts(proof["agreed"]["at"])
+            # Half an interval late, and as long as the check itself may take.
+            grace = every * 0.5 + 600 + proof["timeout"]
+            since = self._watched_since(gid, row, proof)
             # Right after the server starts it hasn't heard from the resumers yet.
             heard = check or time.time() - self.started > 300
             overdue = bool(heard and (datetime.now(timezone.utc) - since).total_seconds() > every + grace)
@@ -2567,6 +2598,33 @@ class Store:
                 "changed": last and {"seq": last["seq"], "at": last["ts"], "by": last["actor"],
                                      "data": json.loads(last["data"])},
                 "check": check, "overdue": overdue, "start": self._start_state(gid, row, proof, last)}
+
+    def _watched_since(self, gid: str, row, proof: dict) -> datetime:
+        """When a standard's next check is counted from: the latest one, or when it was agreed on or made active
+        again, if that's later."""
+        back = self._latest(gid, ("goal.reactivated",))
+        return max(parse_ts(t) for t in (proof["agreed"]["at"], row["checked_at"], back and back["ts"]) if t)
+
+    def breach_overdue(self) -> list[str]:
+        """Log each standard whose check is overdue as breached: that nothing says it holds isn't a reason to believe
+        it does. The next check, once there is one, says what it is."""
+        if time.time() - self.started <= 300:  # the resumers haven't all been heard since the server started
+            return []
+        breached = []
+        with self.tx():
+            for row in self.conn.execute("SELECT * FROM goals WHERE kind='standard' AND status='active' AND "
+                                         "condition!='breached' AND proof IS NOT NULL ORDER BY num").fetchall():
+                gid, proof = row["id"], self._proof_view(row["id"], row)
+                view = self._standard_view(gid, row, proof)
+                if not view["overdue"]:
+                    continue
+                since = self._watched_since(gid, row, proof).isoformat(timespec="seconds").replace("+00:00", "Z")
+                self._set_condition(gid, row, "breached", DEADLINE_ACTOR, {
+                    "hash": proof["hash"], "checks": (view["check"] or {}).get("checks") or 0, "overdue": True,
+                    "error": f"no check since {since}, though it's to be checked every {duration_words(proof['every'])}: "
+                             f"the resumer on {proof['machine']} isn't running it"})
+                breached.append(gid)
+        return breached
 
     def _start_state(self, gid: str, row, proof: dict | None, last) -> dict:
         """Whether a fresh session is to be started for the standard's latest change of condition: `due` when it
@@ -2597,11 +2655,12 @@ class Store:
     def report_condition(self, raw_id: str, body: dict, actor: str, scope: Scope = ALL) -> dict:
         """The resumer's report of a check that changed a standard's condition: `{hash, condition, checks,
         exit_code?, output_tail?, error?, checked_at?, duration_s?}`, `checks` being how many checks the condition
-        before it lasted. A report of the condition it's in already changes nothing."""
+        before it lasted. A report of the condition it's in already changes nothing. A check that couldn't run is a
+        breach too, with the `error`: nothing but a check says that the standard holds."""
         gid = norm_goal_id(raw_id)
         cond = body.get("condition")
-        if cond not in CONDITIONS:
-            raise ApiError(400, f"condition must be one of {', '.join(CONDITIONS)}")
+        if cond not in CHECKED:
+            raise ApiError(400, f"condition must be one of {', '.join(CHECKED)}")
         checks = body.get("checks", 0)
         if not isinstance(checks, int) or isinstance(checks, bool) or checks < 0:
             raise ApiError(400, "checks must be a count")
@@ -2617,6 +2676,7 @@ class Store:
             data = {"hash": proof["hash"], "checks": checks} | {
                 k: (body[k][-clip[k]:] if k in clip and isinstance(body[k], str) else body[k])
                 for k in ("exit_code", "output_tail", "error", "checked_at", "duration_s") if body.get(k) is not None}
+            self.conn.execute("UPDATE goals SET checked_at=? WHERE id=?", (now_iso(), gid))
             self._set_condition(gid, row, cond, actor, data)
             return self._goal_dict(gid)
 
@@ -3318,7 +3378,7 @@ class Store:
         # The latest check of each standard it runs: when, what it found, how long its condition has lasted.
         checks = {}
         for c in body.get("checks") or [] if isinstance(body.get("checks"), list) else []:
-            if isinstance(c, dict) and isinstance(c.get("goal"), str) and c.get("condition") in CONDITIONS \
+            if isinstance(c, dict) and isinstance(c.get("goal"), str) and c.get("condition") in CHECKED \
                     and isinstance(c.get("at"), str):
                 checks[c["goal"]] = {"machine": machine, "hash": clip(c.get("hash"), 64), "at": clip(c["at"], 40),
                                      "condition": c["condition"], "checks": c.get("checks") if isinstance(
@@ -3327,6 +3387,7 @@ class Store:
                                      "output_tail": clip(c.get("output_tail"), 2000), "error": clip(c.get("error"), 500)}
         with self.lock:
             self.run_progress = {k: v for k, v in self.run_progress.items() if k[0] != machine} | runs
+            news = {gid: c for gid, c in checks.items() if (self.standard_checks.get(gid) or {}).get("at") != c["at"]}
             self.standard_checks |= checks
             self.resumers[machine] = {"name": actor, "pid": body.get("pid"), "machine": machine,
                                       "command": body.get("command"), "build": body.get("build"),
@@ -3335,6 +3396,18 @@ class Store:
                                       "token": scope.token}
             asks = bool(scope.token and self.conn.execute(
                 "SELECT feedback FROM tokens WHERE id=?", (scope.token,)).fetchone()["feedback"])
+        if news:
+            with self.tx():
+                for gid, c in news.items():
+                    try:
+                        row = self._goal_row(gid, scope)
+                    except ApiError:  # another space's, or not a goal of this server
+                        continue
+                    at, proof = parse_ts(c["at"]), self._proof_view(gid, row)
+                    if at and row["kind"] == "standard" and proof and proof["hash"] == c["hash"]:
+                        at = min(at, datetime.now(timezone.utc)).astimezone(timezone.utc)
+                        self.conn.execute("UPDATE goals SET checked_at=? WHERE id=?",
+                                          (at.isoformat(timespec="seconds").replace("+00:00", "Z"), gid))
         # `feedback`: whether this machine is opted in to its sessions being asked for feedback.
         return self.resumer_status(machine) | {"feedback": asks}
 
