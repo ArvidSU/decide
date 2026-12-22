@@ -1356,7 +1356,10 @@ class DecisionsTest(unittest.TestCase):
             with mock.patch.object(config, "STATE_DIR", state):
                 self.assertIsNone(turns.holding("sess-w"))
                 with mock.patch.object(turns, "_window", return_value=(app.pid, 1.0)):
-                    told = turns.prompt_hook({"session_id": "sess-w", "prompt": "hi"})
+                    for _ in range(50):  # the resumer writes it down just after it reports the run finished
+                        if told := turns.prompt_hook({"session_id": "sess-w", "prompt": "hi"}):
+                            break
+                        time.sleep(0.1)
             context = told["hookSpecificOutput"]["additionalContext"]
             self.assertIn(f'[decisions] {d1} "Pick one" was resolved', context)
             self.assertIn("did the thing", context)
@@ -3020,9 +3023,9 @@ class DecisionsTest(unittest.TestCase):
 
     # ---------------------------------------------------------------- dependencies
 
-    def caching(self):
+    def caching(self, **extra):
         return self.create(title="Which cache?", options=[{"id": "redis", "label": "Redis"},
-                                                          {"id": "http", "label": "HTTP cache"}])
+                                                          {"id": "http", "label": "HTTP cache"}], **extra)
 
     def types(self, did):
         return [(e["type"], e["actor"]) for e in self.call("GET", f"/api/decisions/{did}/events")["events"]]
@@ -3080,6 +3083,170 @@ class DecisionsTest(unittest.TestCase):
         # Change the upstream, and it can.
         self.call("POST", f"/api/decisions/{up['id']}/resolve", {"selected": ["redis"]}, actor="me", expect=200)
         self.assertEqual(self.call("POST", f"/api/decisions/{client['id']}/reopen", {}, expect=200)["waiting_on"], [])
+
+    def test_a_decision_another_sessions_decision_cancelled_wakes_the_one_that_asked_it(self):
+        from decisions import cli
+        session = lambda sid: {"session_id": sid, "agent": "claude-code", "machine": "mb", "cwd": "/tmp"}
+        on = lambda up, when: [{"decision": up["id"], "when": when}]
+        get = lambda d: self.call("GET", f"/api/decisions/{d['id']}")
+        hears = lambda d: self.call("GET", f"/api/decisions/{d['id']}/listeners")["listeners"][0]["events"]
+        up = self.caching(resume=session("a"))
+        theirs = self.create(title="Which client?", depends_on=on(up, "redis"), resume=session("b"))
+        mine = self.create(title="Which region?", depends_on=on(up, "redis"), resume=session("a"))
+        after = self.create(title="Pool size?", depends_on=on(theirs, "1"), resume=session("b"))
+        by_hand = self.create(title="Which logo?", resume=session("b"))
+        held = self.create(title="Which port?", depends_on=on(up, "redis"), resume=session("c"))
+        wait = self.call("POST", "/api/waits", {"on": [held["id"], by_hand["id"]], "resume": session("c")}, expect=201)["id"]
+        self.assertEqual([("decision.cancelled" in hears(d)) for d in (up, theirs, mine, by_hand)], [False, True, False, False])
+        self.call("POST", f"/api/decisions/{up['id']}/resolve", {"selected": ["http"]}, actor="me", expect=200)
+        # Another session's is told, once: with it goes what it cancelled in turn.
+        st = get(theirs)["resume_state"]
+        self.assertEqual((st["status"], st["trigger"]), ("pending", "decision.cancelled"))
+        self.assertEqual(get(after)["resume_state"]["status"], "armed")
+        prompt = cli._decision_wakeup(get(theirs))["prompt"]
+        for part in (f'{theirs["id"]} "Which client?" was cancelled for you', f"{up['id']} was resolved with http",
+                     f'That cancelled {after["id"]} "Pool size?", which no longer applies', "Stop that part"):
+            self.assertIn(part, prompt)
+        self.assertEqual([x["id"] for x in self.call("GET", "/api/resumer/due?machine=mb")["due"]], [up["id"], theirs["id"]])
+        # The session that asked both hears it with the answer to the first.
+        self.assertEqual(get(mine)["resume_state"]["status"], "armed")
+        self.assertIn(f'{mine["id"]} "Which region?"', cli._decision_wakeup(get(up))["prompt"])
+        # One whose wait covers it hears it with the rest.
+        st = get(held)["resume_state"]
+        self.assertEqual((st["status"], st["wait"]["id"]), ("held", wait))
+        # What somebody cancels on purpose wakes nobody.
+        self.call("POST", f"/api/decisions/{by_hand['id']}/cancel", {"note": "No logo"}, actor="me", expect=200)
+        self.assertEqual(get(by_hand)["resume_state"]["status"], "armed")
+        # Once it could apply again, it isn't said to be cancelled by it.
+        self.call("POST", f"/api/decisions/{up['id']}/resolve", {"selected": ["redis"]}, actor="me", expect=200)
+        self.assertEqual(get(up)["cancelled_with"], [])
+
+    def test_resumer_tells_of_a_cancelled_branch_and_asks_for_a_description(self):
+        out = os.path.join(self.tmp, "resumed.txt")
+        env = os.environ | {"DECISIONS_URL": self.base, "PYTHONPATH": ROOT, "DECISIONS_MACHINE": "mb",
+                            "DECISIONS_STATE_DIR": os.path.join(self.tmp, "state")}
+        session = lambda sid: {"session_id": sid, "agent": "claude-code", "machine": "mb", "cwd": self.tmp}
+        up = self.caching()
+        gone = self.create(title="Which client?", depends_on=[{"decision": up["id"], "when": "redis"}], resume=session("b"))["id"]
+        bare, told = (self.call("POST", "/api/decisions", {"title": t, "options": [{"label": "A"}], "resume": session(t)},
+                                expect=201)["id"] for t in ("bare", "told"))
+        state = lambda d: self.call("GET", f"/api/decisions/{d}")["resume_state"]["status"]
+        resumer = subprocess.Popen([sys.executable, "-m", "decisions", "resumer", "run", "--command",
+                                    f'echo "$DECISION_EVENT|$RESUME_SESSION_ID|$RESUME_PROMPT" >> {out}'],
+                                   env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        try:
+            resumer.stdout.readline()
+            self.call("POST", f"/api/decisions/{up['id']}/resolve", {"selected": ["http"]}, actor="me", expect=200)
+            option = lambda d, **x: self.call("POST", f"/api/decisions/{d}/options", {"label": "Mine", "suggested": True} | x,
+                                              actor="me", expect=201)
+            option(bare)
+            option(told, description="The one we had before")
+            for _ in range(150):
+                if [state(d) for d in (gone, bare, told)] == ["finished", "finished", "skipped"]:
+                    break
+                time.sleep(0.1)
+            self.assertEqual([state(d) for d in (gone, bare, told)], ["finished", "finished", "skipped"])
+        finally:
+            resumer.terminate()
+            resumer.communicate(timeout=10)
+        with open(out) as fh:
+            runs = sorted(x for x in fh if "|" in x)
+        self.assertEqual(len(runs), 2, runs)
+        self.assertTrue(runs[0].startswith(f'decision.cancelled|b|[decisions] {gone} "Which client?" was cancelled for you'), runs)
+        self.assertIn('asked you to fill in a description of their own option "Mine"', runs[1])
+
+    def test_your_own_option_without_a_description_asks_for_one(self):
+        from decisions import cli
+        did = self.call("POST", "/api/decisions", {"title": "Which?", "options": [{"label": "A"}]}, expect=201)["id"]
+        get = lambda: self.call("GET", f"/api/decisions/{did}")
+        self.assertEqual(get()["pending_descriptions"], [])  # the agent's own options are its business
+        self.call("POST", f"/api/decisions/{did}/options", {"label": "Mine", "suggested": True}, actor="me", expect=201)
+        d = get()
+        self.assertEqual((d["pending_descriptions"], d["pending_attribute_requests"]), (["2"], {}))
+        self.assertIn(f"decide fill {did} -o 2 --describe", cli._summary(d))
+        self.call("PATCH", f"/api/decisions/{did}/options/2", {"description": "What it is"}, expect=200)
+        self.assertEqual(get()["pending_descriptions"], [])
+
+    def test_an_event_name_there_is_none_of_is_refused(self):
+        did, gid = self.create()["id"], self.goal("g")["id"]
+        hook = self.call("POST", "/api/webhooks", {"url": "http://127.0.0.1:9/", "events": ["decision.*", "*", "proof.passed"]},
+                         expect=201)["id"]
+        typo = "decision.resolve"
+        for method, path, body in (
+                ("POST", "/api/webhooks", {"url": "http://127.0.0.1:9/", "events": [typo]}),
+                ("PATCH", f"/api/webhooks/{hook}", {"events": ["decision.resolved", typo]}),
+                ("POST", f"/api/decisions/{did}/webhooks", {"url": "http://127.0.0.1:9/", "events": [typo]}),
+                ("POST", "/api/decisions", {"title": "x", "webhooks": [{"url": "http://127.0.0.1:9/", "events": [typo]}]}),
+                ("GET", f"/api/decisions/{did}/wait?types={typo}&timeout=5", None),
+                ("GET", f"/api/watch?on={did},{gid}&types={typo}&timeout=5", None),
+                ("GET", f"/api/events?types={typo}&wait=5", None)):
+            with self.subTest(path):
+                self.assertIn("did you mean decision.resolved", self.call(method, path, body, expect=400)["error"])
+        self.assertIn("There are decision.*, ", self.call("GET", "/api/events?types=xyzzy.*", expect=400)["error"])
+        self.assertEqual(self.call("GET", f"/api/webhooks")["webhooks"][0]["events"], ["decision.*", "*", "proof.passed"])
+        env = os.environ | {"DECISIONS_URL": self.base, "PYTHONPATH": ROOT}
+        for args in (["wait", did, "--on", typo], ["goal", "wait", gid, "--on", typo], ["watch", did, "--on", typo],
+                     ["wait", did, gid, "--on", typo], ["listen", "--port", "0", "--events", typo]):
+            with self.subTest(args=args):
+                res = subprocess.run([sys.executable, "-m", "decisions", *args], env=env, capture_output=True, text=True, timeout=20)
+                self.assertEqual(res.returncode, 1)
+                self.assertIn("did you mean decision.resolved", res.stderr)
+
+    def test_a_goal_made_active_again_runs_its_proof_unless_it_was_achieved(self):
+        gid = self.goal("Ship it")["id"]
+        spec = {"success": "ok", "command": "true", "machine": "mac", "cwd": "/tmp"}
+        p = self.call("PUT", f"/api/goals/{gid}/proof", spec, expect=200)["proof"]
+        self.call("POST", f"/api/goals/{gid}/proof/agree", {"hash": p["hash"]}, actor="me", expect=200)
+        status = lambda to: self.call("PATCH", f"/api/goals/{gid}", {"status": to}, actor="me", expect=200)["proof"]["run"]
+        # Not flagged ready: nobody says it's done.
+        status("abandoned")
+        self.assertIsNone(status("active"))
+        run = self.call("POST", f"/api/goals/{gid}/proof/ready", {}, expect=200)["proof"]["run"]
+        self.assertIsNone(status("abandoned"))
+        again = status("active")
+        self.assertEqual((again["status"], again["requested_by"]), ("requested", "me"))
+        self.assertGreater(again["seq"], run["seq"])
+        for kind in ("started", "passed"):
+            self.call("POST", f"/api/goals/{gid}/proof/events", {"status": kind, "request_seq": again["seq"]}, actor="resumer",
+                      expect=201)
+        self.assertEqual(self.call("GET", f"/api/goals/{gid}")["status"], "achieved")
+        # Whoever reopens an achieved goal says it wasn't: running the same proof would only achieve it again.
+        self.assertEqual(status("active")["status"], "passed")
+        status("abandoned")
+        self.assertEqual(status("active")["status"], "passed")
+
+    def test_cli_goal_wait_hears_that_the_goal_was_closed_by_hand(self):
+        env = os.environ | {"DECISIONS_URL": self.base, "PYTHONPATH": ROOT}
+        gid = self.goal("Ship it")["id"]
+        cmd = [sys.executable, "-m", "decisions", "goal", "wait", gid, "--timeout", "20"]
+        waiter = subprocess.Popen(cmd, env=env, stdout=subprocess.PIPE, text=True)
+        for _ in range(100):
+            if self.call("GET", f"/api/goals/{gid}/listeners")["listeners"]:
+                break
+            time.sleep(0.1)
+        self.call("PATCH", f"/api/goals/{gid}", {"status": "abandoned", "note": "Not worth it"}, actor="me", expect=200)
+        heard = waiter.communicate(timeout=20)[0]
+        self.assertEqual(heard.splitlines()[:3], ["event: goal.abandoned by me", f"{gid}  [abandoned]  Ship it", "  Not worth it"])
+        self.assertNotIn("to keep waiting", heard)
+        # Closed before anybody waited, it says so at once.
+        late = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=15)
+        self.assertEqual((late.returncode, late.stdout.splitlines()[0]), (0, "event: goal.abandoned"))
+
+    def test_cli_a_check_that_starts_no_sessions_stays_that_way_until_asked(self):
+        env = os.environ | {"DECISIONS_URL": self.base, "PYTHONPATH": ROOT, "DECISIONS_MACHINE": "mb",
+                            "CLAUDE_CODE_SESSION_ID": "s1"}
+        gid = self.goal("Backups restore", kind="standard")["id"]
+        def propose(*args):
+            res = subprocess.run([sys.executable, "-m", "decisions", "goal", "proof", gid, *args], env=env, cwd=self.tmp,
+                                 capture_output=True, text=True)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            return self.call("GET", f"/api/goals/{gid}")["proof"].get("start"), res.stdout
+        self.assertIsNone(propose("--command", "true", "--success", "ok", "--no-start")[0])
+        start, said = propose("--success", "restores in an hour")
+        self.assertIsNone(start)
+        self.assertIn("starts no sessions", said)
+        self.assertEqual(propose("--start-on", "breached")[0]["on"], ["breached"])
+        self.assertEqual(propose("--success", "restores in a minute")[0]["on"], ["breached"])
 
     def test_changing_an_upstream_flags_what_was_decided_on_it(self):
         up = self.caching()
@@ -3497,13 +3664,12 @@ class DecisionsTest(unittest.TestCase):
         p = put(spec)
         self.assertEqual((p["agreed"], p["run"], p["busy"], due()), (None, None, False, []))
         self.assertEqual(agree()["run"]["status"], "requested")
-        # By closing the goal; and opening it again doesn't run it by itself, but the user can.
+        # By closing the goal; opening it again asks for it anew, since it's still agreed to and flagged ready.
         self.call("PATCH", f"/api/goals/{gid}", {"status": "abandoned"}, actor="me", expect=200)
         self.assertEqual((proof()["run"], due()), (None, []))
         self.call("POST", f"/api/goals/{gid}/proof/run", actor="me", expect=409)
         self.call("PATCH", f"/api/goals/{gid}", {"status": "active"}, actor="me", expect=200)
-        self.assertEqual(due(), [])
-        p = self.call("POST", f"/api/goals/{gid}/proof/run", actor="me", expect=201)["proof"]
+        self.assertEqual(due(), [{"id": gid, "request_seq": proof()["run"]["seq"]}])
         # By removing the proof.
         self.call("DELETE", f"/api/goals/{gid}/proof", expect=200)
         self.assertEqual((put(spec)["run"], due()), (None, []))
@@ -5082,6 +5248,67 @@ class DecisionsTest(unittest.TestCase):
         self.call("PATCH", f"/api/goals/{gid}", {"status": "abandoned"}, actor="me", expect=200)
         appoint(where, expect=409)
         self.assertTrue(self.call("GET", "/api/events/verify")["ok"])
+
+    def test_what_the_user_gave_a_session_holds_wherever_it_is_recorded(self):
+        gid, other = self.goal("Close the tickets")["id"], self.goal("Something else")["id"]
+        where = {"agent": "claude-code", "machine": "mb", "cwd": "/tickets", "permissions": "acceptEdits"}
+        appoint = lambda **x: self.call("POST", f"/api/goals/{gid}/steward/appoint", where | x, actor="me", expect=201)["steward"]
+        given = appoint()
+        # As `decide` records it: where it runs, with the permissions it has now.
+        me = {"session_id": given["session_id"], "agent": "claude-code", "machine": "mb", "cwd": "/tickets/sub", "permissions": "auto"}
+        more = me | {"permissions": "bypassPermissions", "permissions_set": True}
+        d = self.create()["id"]
+        places = {"its goal": ("POST", f"/api/goals/{gid}/steward", "steward", {}),
+                  "another goal": ("POST", f"/api/goals/{other}/steward", "steward", {}),
+                  "a new goal": ("POST", "/api/goals", "steward", {"title": "Mine"}),
+                  "a new decision": ("POST", "/api/decisions", "resume", {"title": "Which?", "options": [{"label": "A"}]}),
+                  "a decision": ("PATCH", f"/api/decisions/{d}", "resume", {}),
+                  "a wait": ("POST", "/api/waits", "resume", {"on": [d, other]})}
+        def check():
+            for name, (method, path, key, body) in places.items():
+                with self.subTest(name):
+                    for wider in (more, me | {"allow": ["Bash(gh:*)"]}, me | {"add_dirs": ["/"]}):
+                        res = self.call(method, path, body | {key: wider}, expect=403)
+                        self.assertIn("can't give itself more", res["error"])
+                    kept = self.call(method, path, body | {key: me | ({"prompt": "Go on"} if key == "resume" else {})})[key]
+                    self.assertEqual({k: kept[k] for k in where}, where)
+                    self.assertEqual((kept.get("appointed"), kept.get("prompt")),
+                                     (True if name == "its goal" else None, "Go on" if key == "resume" else None))
+        check()
+        # Stepping down doesn't undo it, and neither does another session having had the goal since.
+        self.call("DELETE", f"/api/goals/{gid}/steward", expect=200)
+        check()
+        self.call("POST", f"/api/goals/{gid}/steward", {"steward": me | {"session_id": "other"}}, expect=200)
+        check()
+        # The user gives more by appointing a new session, which says nothing about the old one.
+        wide = appoint(permissions="bypassPermissions")
+        self.assertEqual(self.call("POST", f"/api/goals/{gid}/steward", {"steward": more | {"session_id": wide["session_id"]}},
+                                   expect=200)["steward"]["permissions"], "bypassPermissions")
+        check()
+        # Sessions the user didn't appoint have what they have, or ask for.
+        free = self.call("POST", "/api/goals", {"title": "Free", "steward": more | {"session_id": "free"}}, expect=201)
+        self.assertEqual(free["steward"]["permissions"], "bypassPermissions")
+        self.assertTrue(self.call("GET", "/api/events/verify")["ok"])
+
+    def test_cli_a_codex_session_the_user_appointed_is_held_to_it_before_it_said_which_it_is(self):
+        gid = self.goal("Close the tickets")["id"]
+        given = self.call("POST", f"/api/goals/{gid}/steward/appoint", {
+            "agent": "codex", "machine": "mb", "cwd": self.tmp, "permissions": "read-only"}, actor="me", expect=201)["steward"]
+        env = {k: v for k, v in os.environ.items() if k != "CLAUDE_CODE_SESSION_ID"} | {
+            "DECISIONS_URL": self.base, "PYTHONPATH": ROOT, "DECISIONS_MACHINE": "mb", "CODEX_THREAD_ID": "thread",
+            "RESUME_SESSION_ID": given["session_id"], "RESUME_AGENT": "codex"}
+        decide = lambda *a: subprocess.run([sys.executable, "-m", "decisions", *a], cwd=self.tmp, capture_output=True, text=True, env=env)
+        res = decide("create", "--title", "Which?", "-o", "A", "--permissions", "danger-full-access")
+        self.assertIn("can't give itself more", res.stderr)
+        did = decide("create", "--title", "Which?", "-o", "A", "-q").stdout.strip()
+        kept = self.call("GET", f"/api/decisions/{did}")["resume"]
+        self.assertEqual((kept["session_id"], kept["permissions"], "started_as" in kept), ("thread", "read-only", False))
+        self.assertEqual(decide("goal", "steward", gid, "--none").returncode, 0)
+        self.assertEqual(decide("goal", "steward", gid).returncode, 0)
+        self.assertEqual(self.call("GET", f"/api/goals/{gid}")["steward"], given | {"session_id": "thread"})
+        # From then on it's known by its own id.
+        del env["RESUME_SESSION_ID"]
+        self.assertIn("can't give itself more", decide("goal", "create", "Mine", "--permissions", "workspace-write").stderr)
 
     def test_a_steward_is_told_only_what_it_will_hear_of_a_standard_or_a_closed_goal(self):
         from decisions.cli import _steward_line, _steward_prompt
@@ -6866,11 +7093,35 @@ class SpacesTest(unittest.TestCase):
             self.call("POST", "/api/resumer/heartbeat", {"machine": machine}, token=token, expect=200)
         seen = lambda token: sorted(r["machine"] for r in self.call("GET", "/api/resumer", token=token)["resumers"])
         self.assertEqual(seen("tok-work"), ["mac", "server"])
-        self.assertEqual(seen("tok-private"), ["home-mac", "server"])
-        self.assertEqual(seen("admin"), ["home-mac", "mac", "server"])
+        # Each space has a machine called mac: neither stands in for the other.
+        self.assertEqual(seen("tok-private"), ["home-mac", "mac", "server"])
+        self.assertEqual(seen("admin"), ["home-mac", "mac", "mac", "server"])
         self.assertIsNone(self.call("GET", "/api/resumer?machine=home-mac", token="tok-work")["last_seen"])
         beat = self.call("POST", "/api/resumer/heartbeat", {"machine": "mac"}, token="tok-work", expect=200)
         self.assertNotIn("home-mac", json.dumps(beat))
+
+    def test_machines_of_the_same_name_in_two_spaces_are_told_apart(self):
+        session = {"session_id": "s1", "agent": "claude-code", "machine": "mac", "cwd": "/tmp"}
+        d = self.create("tok-private", resume=session)
+        beat = lambda token, **x: self.call("POST", "/api/resumer/heartbeat", {"machine": "mac"} | x, token=token, expect=200)
+        beat("tok-private", pid=1)
+        beat("tok-work", pid=2)
+        pid = lambda token, q="": self.call("GET", f"/api/resumer?machine=mac{q}", token=token).get("pid")
+        self.assertEqual((pid("tok-private"), pid("tok-work")), (1, 2))
+        self.assertEqual((pid("admin", "&space=private"), pid("admin", "&space=work")), (1, 2))
+        self.assertIsNone(pid("tok-work", "&space=private"))
+        online = lambda: self.call("GET", f"/api/decisions/{d['id']}/listeners", token="tok-private")["listeners"][0]["online"]
+        self.assertTrue(online())
+        # The other space's resumer doesn't wake this one's sessions, so it doesn't make them look reachable.
+        self.store.resumers["private", "mac"]["last_seen"] -= 1000
+        beat("tok-work", pid=2)
+        self.assertFalse(online())
+        # The admin's serves every space.
+        beat("admin", pid=3)
+        self.assertTrue(online())
+        self.assertEqual(sorted(t["resumer"]["pid"] for t in self.call("GET", "/api/tokens")["tokens"] if t["resumer"]), [1, 2])
+        self.call("DELETE", "/api/resumer?machine=mac", expect=200)
+        self.assertEqual(self.call("GET", "/api/resumer")["resumers"], [])
 
     def test_a_sessions_history_leaves_out_other_spaces(self):
         session = {"session_id": "shared", "agent": "claude-code", "machine": "m", "cwd": "/tmp"}
@@ -7779,6 +8030,12 @@ class EventHistoryTextTest(unittest.TestCase):
         types = set(re.findall(r'"([a-z]+\.[a-z_]+)"', src))
         types |= {f"{family}.{value}" for family, values in built.items() for value in values}
         return sorted(t for t in types if not t.startswith(self.UNSHOWN))
+
+    def test_the_list_of_event_types_has_every_one(self):
+        from decisions.store import EVENT_TYPES
+        self.UNSHOWN = ()
+        # Written in full in the code, or built from values; the list itself is made of neither.
+        self.assertEqual(sorted(EVENT_TYPES), self.event_types())
 
     def test_every_event_type_has_text_and_an_icon(self):
         decision, goal = (self.block(rf"^function {n}\(.*?^\}}$") for n in ("eventText", "goalEventText"))

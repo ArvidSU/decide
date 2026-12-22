@@ -476,7 +476,8 @@ REMIND_EVERY = 86400
 REMIND_LAST = 3600
 # Events that wake the requesting agent's session (via the resumer): the outcome, and while it's open,
 # the user asking it to fill values in.
-RESUME_TRIGGERS = {"resolved": "decision.resolved", "expired": "decision.expired"}
+# A decision cancelled on purpose wakes nobody; one that a decision it depended on cancelled does (`_told_cancelled`).
+RESUME_TRIGGERS = {"resolved": "decision.resolved", "expired": "decision.expired", "cancelled": "decision.cancelled"}
 FILL_TRIGGERS = ("options.suggested", "attributes.requested")
 # A comment on a decision or goal as a whole. `told`: sent to the agent, which hears it like any outcome: the
 # resumer wakes its session, and waits and webhooks hear it. `commented`: kept on the page, and nobody is told:
@@ -557,9 +558,9 @@ WAKE_DUE = ("pending", "waiting")
 # The events that settle what a wait (`decide after`) waits for: a decision closing, a goal achieved or abandoned.
 WAIT_SETTLING = ("decision.resolved", "decision.cancelled", "decision.expired", "goal.achieved", "goal.abandoned",
                  "goal.retired")
-# The news a wait of the same session holds back, to tell it with the rest: a decision's outcome, a proof that
+# The news a wait of the same session holds back, to tell it with the rest: how a decision closed, a proof that
 # passed. What asks the agent to act meanwhile (fill values in, a comment, a failed proof) still wakes it.
-WAIT_HELD = ("decision.resolved", "decision.expired", "proof.passed")
+WAIT_HELD = ("decision.resolved", "decision.expired", "decision.cancelled", "proof.passed")
 WAIT_ACTOR = "wait"
 # What wakes the session that asked a decision, while it's open and once it's closed (`_resume_state`), and a goal's
 # steward (`_steward_state`): what `listeners` says they hear. A standard's proof is a check, which never passes or
@@ -570,6 +571,26 @@ STEWARD_HEARS = {"outcome": (*PROOF_RESUME_TRIGGERS, "goal.told"), "standard": (
 # The events of a decision and of a goal, by how their types start: which of a webhook's are about which.
 SUBJECT_EVENTS = {"D": ("decision.", "option", "attributes.", "dependency.", "resume."),
                   "G": ("goal.", "proof.", "standard.", "steward.", "resume.")}
+# Every type of event there is, by what it's about: what a wait, a webhook or the feed can be asked for. A type is
+# never taken out: the log keeps the events of old ones, and they can still be asked for.
+EVENT_TYPES = tuple(f"{family}.{name}" for family, names in {
+    "decision": "created updated resolved expired cancelled reopened unblocked reminded told commented",
+    "option": "removed",
+    "options": "added suggested updated excluded included",
+    "attributes": "requested request_cancelled",
+    "dependency": "changed edited",
+    "goal": "created updated achieved abandoned retired reactivated told commented",
+    "proof": "proposed changed retargeted removed agreed ready not_ready requested started ran passed failed",
+    "standard": "unchecked holding notice breached started start_failed start_waits session_ended pause_asked paused "
+                "pause_declined unpaused",
+    "steward": "set updated appointed removed",
+    "wait": "created done cancelled",
+    "resume": "requested started queued waiting skipped finished failed manual",
+    "webhook": "created updated deleted acked redelivered",
+    "feedback": "sent updated asked ask_finished ask_failed",
+    "space": "created updated deleted",
+    "token": "created updated rolled revoked",
+}.items() for name in names.split())
 WAIT_STATUSES = ("waiting", "done", "cancelled")
 PROOF_TIMEOUT = 3600
 # A run that hasn't reported back this long (seconds) after its timeout is given up on, so it can be asked for again.
@@ -804,6 +825,20 @@ def _goal_ids(value, key: str) -> list[str]:
 def _label_key(label: str) -> str:
     """Options from different decisions count as the same option when their labels match like this."""
     return " ".join(label.lower().split())
+
+
+def event_types(types: list) -> list[str]:
+    """The event types somebody asks to hear, checked: each is one there is, or a pattern (`decision.*`, `*`) that
+    matches some. Any other never happens, so whoever waited for it would wait forever."""
+    known = lambda t: t == "*" or t in EVENT_TYPES or (t.endswith(".*") and any(k.startswith(t[:-1]) for k in EVENT_TYPES))
+    for t in types:
+        if not isinstance(t, str) or not known(t):
+            near = difflib.get_close_matches(str(t), EVENT_TYPES, 3, 0.5) or [
+                k for k in EVENT_TYPES if k.split(".")[0] == str(t).split(".")[0]]
+            raise ApiError(400, f"no event is called {t!r}, so it would never be heard" + (
+                f": did you mean {' or '.join(near)}?" if near else
+                f". There are {', '.join(dict.fromkeys(k.split('.')[0] + '.*' for k in EVENT_TYPES))}"))
+    return types
 
 
 def event_matches(patterns: list[str], event_type: str) -> bool:
@@ -1063,6 +1098,7 @@ def _start(value) -> dict | None:
         raise ApiError(400, "start.on must be a list of the conditions that start a session: notice, breached")
     out = _resume(value | {"session_id": "-"})
     del out["session_id"]
+    out.pop("started_as", None)
     if "prompt" in out:
         raise ApiError(400, "start.prompt isn't taken: the session is told about the standard. start.instructions "
                             "replaces the steps it's given (create an outcome, propose its proof)")
@@ -1179,16 +1215,17 @@ def _proved(proof: dict) -> bool:
     return bool(run and run["status"] == "passed" and run["hash"] == proof["hash"])
 
 
-def _as_appointed(gid: str, old: dict, steward: dict) -> dict:
-    """What's recorded when the session the user appointed records itself: where it works and what it may do stay as
-    the user set them, since nobody watches it. It can give itself less; more is a new appointment."""
-    given = [k for k in ("add_dirs", "allow") if k in steward] + (
-        ["permissions", "permissions_set"] if steward.get("permissions_set") else [])
-    if wider := [k for k in start_widened(old, steward) if k in given]:
+def _as_appointed(gid: str, old: dict, target: dict) -> dict:
+    """What's recorded when the session the user appointed {gid}'s steward records itself, there or anywhere else it's
+    to be resumed for: where it works and what it may do stay as the user set them, since nobody watches it. It can
+    give itself less; more is a new appointment."""
+    given = [k for k in ("add_dirs", "allow") if k in target] + (
+        ["permissions", "permissions_set"] if target.get("permissions_set") else [])
+    if wider := [k for k in start_widened(old, target) if k in given]:
         raise ApiError(403, f"the user appointed this session {gid}'s steward with {leash(old)}, and nobody watches it, so "
                             f"it can't give itself more ({', '.join(wider)}). Leave that out. If the work needs it, say so "
                             f"with `decide goal comment {gid}`: the user can appoint a steward that may do more")
-    return old | {"session_id": steward["session_id"]} | {k: steward[k] for k in given}
+    return old | {k: target[k] for k in ("session_id", "prompt") if k in target} | {k: target[k] for k in given}
 
 
 def _resume(value) -> dict | None:
@@ -1198,7 +1235,7 @@ def _resume(value) -> dict | None:
     required = ("session_id", "agent", "machine")
     if not isinstance(value, dict) or not all(isinstance(value.get(k), str) and value[k].strip() for k in required):
         raise ApiError(400, "resume must be an object with 'session_id', 'agent' and 'machine' (and usually 'cwd')")
-    for k in ("cwd", "prompt"):
+    for k in ("cwd", "prompt", "started_as"):
         if k in value and not isinstance(value[k], str):
             raise ApiError(400, f"resume.{k} must be a string")
     dirs = value.get("add_dirs")
@@ -1220,7 +1257,7 @@ def _resume(value) -> dict | None:
     if not isinstance(value.get("permissions_set", False), bool):
         raise ApiError(400, "resume.permissions_set must be true or false")
     # add_dirs: directories besides cwd that the resumed session may reach (e.g. a git worktree of the project).
-    out = {k: value[k] for k in ("session_id", "cwd", "agent", "prompt", "machine", "permissions") if k in value}
+    out = {k: value[k] for k in ("session_id", "cwd", "agent", "prompt", "machine", "permissions", "started_as") if k in value}
     if value.get("permissions_set") and "permissions" in out:
         out["permissions_set"] = True
     if allow:
@@ -1320,7 +1357,9 @@ class Store:
             self.conn.execute("INSERT INTO spaces (name, created_at) VALUES (?, ?)", (FIRST_SPACE, now_iso()))
         # Last heartbeat per machine from resumer daemons (`decide resumer run`). In memory only, so they're
         # all unseen for a moment after the server starts, until each one's next heartbeat.
-        self.resumers: dict[str, dict] = {}
+        # By the space of its token (None: the admin's, which serves every space) and its machine: the machine's name is
+        # what a session's address has, and two spaces can each have a machine of the same name.
+        self.resumers: dict[tuple[str | None, str], dict] = {}
         # What each run the resumers have going says it's doing, by the subject it was woken for, as their last
         # heartbeats told. In memory only: it's news, not history.
         self.run_progress: dict[tuple[str, str], dict] = {}  # (machine, subject) -> what its run says
@@ -1552,6 +1591,8 @@ class Store:
                        and o["attributes"].get(key) is None and not o["attribute_meta"].get(key, {}).get("unknown")]
             if missing:
                 pending[key] = {"description": defs.get(key, {}).get("description", ""), "missing": missing}
+        # And what one is, when the user left that out.
+        undescribed = [o["id"] for o in options if o["suggested_by"] and not o["excluded"] and not o["description"].strip()]
         subs = self.conn.execute(
             "SELECT * FROM subscriptions WHERE decision_id=? ORDER BY created_at", (did,)).fetchall()
         out = {
@@ -1585,6 +1626,7 @@ class Store:
             "resume_state": self._resume_state(did, row),
             "selected_options": [o for o in options if resolution and o["id"] in resolution["selected"]],
             "pending_attribute_requests": pending,
+            "pending_descriptions": undescribed,
             "options": options,
             "webhooks": [self._sub_dict(s) for s in subs],
             "goals": [self._goal_ref(g) for g in self._decision_goal_ids(did)],
@@ -1668,6 +1710,7 @@ class Store:
                        "SELECT x.*, d.title, d.status FROM dependencies x JOIN decisions d ON d.id = x.decision_id "
                        "WHERE x.depends_on=? ORDER BY d.num", (did,))]
         return {"depends_on": depends_on, "affects": affects, "outdated_by": outdated,
+                "cancelled_with": self._cancelled_with(did) if row["status"] != "open" else [],
                 "waiting_on": [x["decision"] for x in depends_on if x["state"] == "waiting"]
                 if row["status"] == "open" else []}
 
@@ -1776,7 +1819,9 @@ class Store:
             closed = self.conn.execute("SELECT MAX(seq) FROM events WHERE decision_id=? AND type=?",
                                        (did, TERMINAL_EVENTS.get(row["status"]))).fetchone()[0]
             start = closed or 0
-            trigger = RESUME_TRIGGERS.get(row["status"])
+            trigger = RESUME_TRIGGERS[row["status"]]
+            if row["status"] == "cancelled" and not self._told_cancelled(did, row):
+                trigger = None
             # A resolution that silenced the resumer doesn't count: the state is that of the one before.
             res = trigger and next((ev for ev in self.conn.execute(
                 "SELECT * FROM events WHERE decision_id=? AND type=? ORDER BY seq DESC", (did, trigger))
@@ -1787,6 +1832,34 @@ class Store:
             state = self._held_state(state, w)
         return self._with_comments("decision_id", did, state, start,
                                    resume["session_id"] if row["status"] == "open" else None)
+
+    def _told_cancelled(self, did: str, row) -> bool:
+        """Whether a cancelled decision wakes the session that asked it: when a decision it depended on cancelled it,
+        and another session asked that one. If it asked both, how that one went tells it this too (`cancelled_with`)."""
+        ev = self._cancelled_by(did)
+        return bool(ev) and self._others(ev["decision"], row)
+
+    def _cancelled_by(self, did: str) -> dict | None:
+        """What a dependency did to cancel a decision, {decision, status, selected}, if that's what did it last."""
+        ev = self.conn.execute("SELECT actor, data FROM events WHERE decision_id=? AND type='decision.cancelled' "
+                               "ORDER BY seq DESC LIMIT 1", (did,)).fetchone()
+        return json.loads(ev["data"]).get("dependency") if ev and ev["actor"] == DEPENDENCY_ACTOR else None
+
+    def _others(self, upstream: str, row) -> bool:
+        """Whether another session than the one that asked `row` asked the decision it depends on, or none did."""
+        session = lambda r: (json.loads(r["resume"] or "null") or {}).get("session_id")
+        return session(self._decision_row(upstream)) != session(row)
+
+    def _cancelled_with(self, did: str) -> list[dict]:
+        """The decisions that depended on this one and that how it went cancelled, and those they cancelled in turn."""
+        out, up = [], self._decision_row(did)
+        for r in self.conn.execute("SELECT d.id, d.title, x.when_selected FROM dependencies x JOIN decisions d ON d.id = "
+                                   "x.decision_id WHERE x.depends_on=? AND d.status='cancelled' AND x.when_selected IS NOT "
+                                   "NULL ORDER BY d.num", (did,)).fetchall():
+            if self._dep_state(up, json.loads(r["when_selected"])) == "unmet" and \
+                    (self._cancelled_by(r["id"]) or {}).get("decision") == did:
+                out += [{"decision": r["id"], "title": r["title"]}, *self._cancelled_with(r["id"])]
+        return list({x["decision"]: x for x in out}.values())
 
     def _resumed(self, col: str, subject: str, trigger_seq: int):
         """The latest report on waking the session for event `trigger_seq`: a `resume.*` after it that names it
@@ -1926,7 +1999,7 @@ class Store:
                  canonical(_links(body.get("links"))), canonical(_issues(body.get("issues") or [])),
                  canonical(_opt_type(body, "tags", list, [])),
                  canonical(_opt_type(body, "metadata", dict, {})), due_at,
-                 key, ts, ts, canonical(r) if (r := _resume(body.get("resume"))) else None, canonical(shown),
+                 key, ts, ts, canonical(r) if (r := self._leashed(_resume(body.get("resume")))) else None, canonical(shown),
                  priority, due_reason, canonical(fallback) if fallback else None,
                  None if waiting else next_reminder(priority, due_at)),
             )
@@ -2062,7 +2135,7 @@ class Store:
                         changes[field] = [old, val]
                         sets[field] = canonical(val)
             if "resume" in body:
-                val = _resume(body["resume"])
+                val = self._leashed(_resume(body["resume"]))
                 old = json.loads(row["resume"]) if row["resume"] else None
                 if val != old:
                     changes["resume"] = [old, val]
@@ -2426,6 +2499,7 @@ class Store:
             raise ApiError(400, f"{'an' if kind == 'outcome' else 'a'} {kind}'s status is one of {', '.join(KIND_STATUSES[kind])}")
         steward = _resume(body.get("steward"))
         with self.tx():
+            steward = self._leashed(steward)
             num = self.conn.execute("SELECT COALESCE(MAX(num), 0) + 1 FROM goals").fetchone()[0]
             gid, ts = f"G-{num}", now_iso()
             serves = self._check_serves(gid, space, _goal_ids(body.get("serves", []), "serves"))
@@ -2550,6 +2624,11 @@ class Store:
             if status != row["status"]:
                 self._event(None, GOAL_EVENTS[status], actor, {"note": note, "previous_status": row["status"]},
                             goal_id=gid)
+                # Abandoning it took back the run that was asked for. One that was achieved isn't proved again
+                # by itself: that would achieve it again at once, and whoever reopened it says it wasn't.
+                if status == "active" and row["status"] == "abandoned" and row["proof"] and kind == "outcome":
+                    if not _proved(self._proof_view(gid, self._goal_row(gid))):
+                        self._run_when_due(gid, actor)
             return self._goal_dict(gid)
 
     # ------------------------------------------------------------------ proof: showing a goal was achieved
@@ -2614,13 +2693,32 @@ class Store:
         (`steward.updated`). Nothing when it's all as it was."""
         old = json.loads(row["steward"]) if row["steward"] else None
         same = old and steward and old["session_id"] == steward["session_id"]
-        if old and steward and old.get("appointed") and (same or self._is_appointed(gid, old, steward)):
-            steward = _as_appointed(gid, old, steward)
+        if old and steward and old.get("appointed") and not same and self._is_appointed(gid, old, steward):
+            steward = steward | {"started_as": old["session_id"]}
+        steward = self._leashed(steward, gid)
         if steward == old or not steward:
             return
         self.conn.execute("UPDATE goals SET steward=?, updated_at=? WHERE id=?", (canonical(steward), now_iso(), gid))
         self._event(None, "steward.updated" if same else "steward.set", actor, {"steward": steward} | (
             {"previous": old["session_id"]} if old and not same else {}), goal_id=gid)
+
+    def _leashed(self, target: dict | None, gid: str | None = None) -> dict | None:
+        """`target`, the session to resume, with no more than the user gave it if they appointed it: that holds
+        whatever it's recorded for (another goal, a decision, a wait), and after it stepped down. The log says what
+        that was: the last time it was recorded as the steward of the goal it was appointed to. `appointed` is only
+        kept for that goal (`gid`), and `started_as`, the id it was appointed with when it named itself (Codex), isn't."""
+        if not target:
+            return None
+        started_as = target.get("started_as")
+        target = {k: v for k, v in target.items() if k != "started_as"}
+        ev = self.conn.execute(
+            "SELECT goal_id, data FROM events WHERE type IN (?, 'steward.set', 'steward.updated') AND "
+            "json_extract(data, '$.steward.session_id') IN (?, ?) AND json_extract(data, '$.steward.appointed') "
+            "ORDER BY seq DESC LIMIT 1", (APPOINTED, target["session_id"], started_as)).fetchone()
+        if not ev:
+            return target
+        out = _as_appointed(ev["goal_id"], json.loads(ev["data"])["steward"], target)
+        return out if ev["goal_id"] == gid else {k: v for k, v in out.items() if k != "appointed"}
 
     def _is_appointed(self, gid: str, old: dict, steward: dict) -> bool:
         """Whether the session is the one the user appointed, saying who it is: an agent that names its own sessions
@@ -3828,6 +3926,7 @@ class Store:
                                 "cwd}); `decide after` records the one it runs in. Without a session, wait live with "
                                 "`decide wait " + " ".join(ids) + "`")
         with self.tx():
+            resume = self._leashed(resume)
             spaces = {(self._goal_row(x, scope) if x.startswith("G-") else self._decision_row(x, scope))["space"]
                       for x in ids}
             if len(spaces) > 1:
@@ -4021,7 +4120,7 @@ class Store:
                                  if k[0] != machine or not self._sees(scope, k[1])} | runs
             news = {gid: c for gid, c in checks.items() if (self.standard_checks.get(gid) or {}).get("at") != c["at"]}
             self.standard_checks |= checks
-            self.resumers[machine] = {"name": actor, "pid": body.get("pid"), "machine": machine,
+            self.resumers[self._space_of(scope.token), machine] = {"name": actor, "pid": body.get("pid"), "machine": machine,
                                       "command": body.get("command"), "build": body.get("build"),
                                       "commit": body.get("commit") if isinstance(body.get("commit"), dict) else None,
                                       "last_seen": time.time(),
@@ -4041,7 +4140,17 @@ class Store:
                         self.conn.execute("UPDATE goals SET checked_at=? WHERE id=?",
                                           (at.isoformat(timespec="seconds").replace("+00:00", "Z"), gid))
         # `feedback`: whether this machine is opted in to its sessions being asked for feedback.
-        return self.resumer_status(machine, scope) | {"feedback": asks}
+        return self.resumer_status(machine, scope, self._space_of(scope.token)) | {"feedback": asks}
+
+    def _space_of(self, token: str | None) -> str | None:
+        row = token and self.conn.execute("SELECT space FROM tokens WHERE id=?", (token,)).fetchone()
+        return row["space"] if row else None
+
+    def _resumer_on(self, machine: str, space: str | None) -> dict | None:
+        """The resumer that serves a space's sessions on a machine: that space's own, or the admin's. The one heard
+        last, if both are there."""
+        return max((r for (s, m), r in self.resumers.items() if m == machine and s in (None, space)),
+                   key=lambda r: r["last_seen"], default=None)
 
     def _resumer_dict(self, r: dict) -> dict:
         return {"online": time.time() - r["last_seen"] < 90, "name": r["name"], "pid": r["pid"],
@@ -4058,19 +4167,19 @@ class Store:
         row = table and self.conn.execute(f"SELECT space FROM {table} WHERE id=?", (subject,)).fetchone()
         return bool(row) and scope.allows(row["space"])
 
-    def resumer_status(self, machine: str | None = None, scope: Scope = ALL) -> dict:
+    def resumer_status(self, machine: str | None = None, scope: Scope = ALL, space: str | None = None) -> dict:
         """Status of the resumer on one machine, or (no machine) of the most recently seen one,
         plus all of them under `resumers`. A token sees those of its space's machines, and those
-        without a token of their own (the admin's), which serve every space."""
+        without a token of their own (the admin's), which serve every space. `space`: only those that serve that one,
+        since a machine of the same name can be another space's."""
         with self.lock:
-            space_of = dict(self.conn.execute("SELECT id, space FROM tokens").fetchall())
-            seen = {m: r for m, r in self.resumers.items()
-                    if scope.everything or not r.get("token") or scope.allows(space_of.get(r["token"]))}
-        everyone = sorted((self._resumer_dict(r) for r in seen.values()),
+            seen = sorted((r for (at, _), r in self.resumers.items() if at is None or (
+                scope.allows(at) and at == (space or at))),
                           key=lambda r: r["last_seen"], reverse=True)
+        everyone = [self._resumer_dict(r) for r in seen]
         if machine:
-            r = seen.get(machine)
-            main = self._resumer_dict(r) if r else {"online": False, "last_seen": None, "machine": machine}
+            main = next((r for r in everyone if r["machine"] == machine),
+                        {"online": False, "last_seen": None, "machine": machine})
         else:
             main = next((r for r in everyone if r["online"]), everyone[0] if everyone else
                         {"online": False, "last_seen": None})
@@ -4079,11 +4188,14 @@ class Store:
                        "server_uptime": round(time.time() - self.started)}
 
     def forget_resumer(self, machine: str, scope: Scope = ALL) -> dict:
-        """Drop a machine from the resumers seen. One that's still running is back at its next heartbeat."""
+        """Drop a machine from the resumers seen, every space's. One that's still running is back at its next heartbeat."""
         self._admin(scope)
         with self.lock:
-            if not self.resumers.pop(machine, None):
+            keys = [k for k in self.resumers if k[1] == machine]
+            if not keys:
                 raise ApiError(404, f"no resumer seen on {machine!r}")
+            for k in keys:
+                del self.resumers[k]
         return {"forgotten": machine}
 
     # ------------------------------------------------------------------ feedback
@@ -4124,7 +4236,7 @@ class Store:
             raise ApiError(400, f"kind must be one of {', '.join(FEEDBACK_KINDS)}")
         title, text = _req_str(body, "title"), _opt_type(body, "body", str, "")
         session = _resume(body.get("session"))
-        session = session and {k: v for k, v in session.items() if k != "prompt"}
+        session = session and {k: v for k, v in session.items() if k not in ("prompt", "started_as")}
         with self.tx():
             space = self._space_for(scope, body.get("space"))
             num = self.conn.execute("SELECT COALESCE(MAX(num), 0) + 1 FROM feedback").fetchone()[0]
@@ -4607,8 +4719,8 @@ class Store:
 
     def _forget_resumers_of(self, token_ids):
         """A deleted token's machines can't heartbeat any more: don't keep listing them as offline."""
-        for machine in [m for m, r in self.resumers.items() if r.get("token") in token_ids]:
-            del self.resumers[machine]
+        for key in [k for k, r in self.resumers.items() if r.get("token") in token_ids]:
+            del self.resumers[key]
 
     # ------------------------------------------------------------------ options
 
@@ -4940,7 +5052,7 @@ class Store:
         out, waits = [], self._waits_naming(subject, " AND status='waiting'")
 
         def add(kind: str, target: dict, events, **more):
-            r = self.resumers.get(target["machine"])
+            r = self._resumer_on(target["machine"], row["space"])
             out.append({"kind": kind, "agent": target["agent"], "machine": target["machine"],
                         "session_id": target.get("session_id"), "events": list(events),
                         "online": bool(r and self._resumer_dict(r)["online"])} | more)
@@ -4948,6 +5060,9 @@ class Store:
         if target := json.loads(row["steward" if goal else "resume"] or "null"):
             hears = (STEWARD_HEARS[row["kind"]] if row["status"] == "active" else ("goal.told",)) if goal else \
                 REQUESTER_HEARS[row["status"] == "open"]
+            if not goal and row["status"] == "open" and any(
+                    x["when"] and self._others(x["decision"], row) for x in self._dep_specs(subject)):
+                hears = (*hears, "decision.cancelled")
             # Its own wait tells it these with the rest, so they don't wake it by themselves (`_holding_wait`).
             wait = next((w for w in waits if json.loads(w["resume"])["session_id"] == target["session_id"]), None)
             held = [e for e in hears if wait and e in WAIT_HELD]
@@ -5057,7 +5172,7 @@ class Store:
         url = _req_str(spec, "url")
         if not re.match(r"https?://", url):
             raise ApiError(400, "webhook url must be http(s)")
-        events = _opt_type(spec, "events", list, DEFAULT_WEBHOOK_EVENTS)
+        events = event_types(_opt_type(spec, "events", list, DEFAULT_WEBHOOK_EVENTS))
         sid = "wh_" + secrets.token_hex(6)
         secret = _opt_type(spec, "secret", str) or secrets.token_urlsafe(24)
         req_ack = _opt_type(spec, "require_ack", bool)
@@ -5115,7 +5230,7 @@ class Store:
                 if field in body:
                     sets[field] = _opt_type(body, field, kinds)
             if "events" in body:
-                sets["events"] = canonical(_opt_type(body, "events", list, DEFAULT_WEBHOOK_EVENTS))
+                sets["events"] = canonical(event_types(_opt_type(body, "events", list, DEFAULT_WEBHOOK_EVENTS)))
             for field in ("require_ack", "active"):
                 if field in body:
                     v = _opt_type(body, field, bool)

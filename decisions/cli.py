@@ -32,9 +32,9 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from . import agents, turns
 from .config import STATE_DIR, load_config
 from .markdown import FIELDS
-from .store import (APPOINTED, FILL_TRIGGERS, MAX_VISUAL, MAX_VISUALS, NOTICE_EXIT, PROOF_RESUME_TRIGGERS, SPACE_COLORS,
+from .store import (APPOINTED, FILL_TRIGGERS, GOAL_EVENTS, MAX_VISUAL, MAX_VISUALS, NOTICE_EXIT, PROOF_RESUME_TRIGGERS, SPACE_COLORS,
                     START_AGAIN_LIMIT, STATUSES, TOLD_EVENTS,
-                    VISUAL_TYPES, WAIT_SETTLING, clock_minutes, event_matches, iso, now_iso, parse_ts, script_hash,
+                    VISUAL_TYPES, WAIT_SETTLING, ApiError, clock_minutes, event_matches, event_types, iso, now_iso, parse_ts, script_hash,
                     start_opens)
 from .webhooks import verify
 
@@ -243,6 +243,9 @@ def _summary(d: dict) -> str:
         lines.append(f"  attribute requested: {key!r}{what} missing on options {', '.join(p['missing'])}")
     if d.get("pending_attribute_requests"):
         lines.append(f"    -> fill with: decide fill {d['id']}  (stdin: [{{\"id\": ..., \"attributes\": {{...}}}}])")
+    if d["status"] == "open" and (bare := d.get("pending_descriptions")):
+        lines.append(f"  description missing on the user's own option{'s' if len(bare) > 1 else ''} {', '.join(bare)}")
+        lines.append(f"    -> fill with: decide fill {d['id']} -o {bare[0]} --describe \"…\"")
     return "\n".join(lines)
 
 
@@ -546,6 +549,9 @@ def _resume_target(args) -> dict | None:
         target["permissions"] = mode
     if detected[0] == "claude-code":
         turns.know(detected[1])
+    # An agent that names its own sessions (Codex) runs under another id than the one the resumer started it with.
+    if (run := os.environ.get("RESUME_SESSION_ID")) and os.environ.get("RESUME_AGENT") == detected[0] and run != detected[1]:
+        target["started_as"] = run
     return target | ({"add_dirs": dirs} if (dirs := _add_dirs(getattr(args, "add_dir", None))) else {})
 
 
@@ -615,10 +621,11 @@ def _parse_every(raw: str, flag: str = "--every") -> int:
     return int(float(m.group(1)) * {"": 1, "s": 1, "m": 60, "h": 3600, "d": 86400, "w": 604800}[m.group(2)])
 
 
-def _start_target(args, old: dict | None) -> dict | None:
+def _start_target(args, old: dict | None, checked: bool) -> dict | None:
     """Where a standard starts a fresh session when its condition changes: this session's agent and permissions (or
     --agent alone, where there's no session), this directory and machine, and a new session each time, so
-    --no-resume doesn't touch it. Kept as it was when there's no agent to take."""
+    --no-resume doesn't touch it. Kept as it was when there's no agent to take, and when the standard has a check
+    already (`checked`) that starts none: only a --start-… asks for them then."""
     if args.no_start:
         return None
     given = _permissions(args.start_permissions, args.start_allow)
@@ -626,6 +633,8 @@ def _start_target(args, old: dict | None) -> dict | None:
     never = (args.start_again or "").strip() == "never"
     told = _start_instructions(args.start_instructions)
     hours = _start_between(args.start_between)
+    if checked and not old and not (given or on or args.start_again or told or hours):
+        return None
     # How often they start, in which hours and what they're told stay as they were unless given anew, whoever
     # proposes it.
     again = lambda t: t and ({k: v for k, v in t.items() if k not in ("again", "instructions", "between")} | (
@@ -817,7 +826,7 @@ def cmd_resume(args):
                    {"status": "requested", **({"note": args.note} if args.note else {})})
         resume, state = x["steward" if sid.startswith("G-") else "resume"], _wake_state(x)
         machine = resume.get("machine")
-        online = bool(machine) and c.call("GET", f"/api/resumer?machine={urllib.parse.quote(machine)}")["online"]
+        online = bool(machine) and c.call("GET", f"/api/resumer?machine={urllib.parse.quote(machine)}&space={x['space']}")["online"]
         print(f"{sid}: the {resume['agent']} session {resume['session_id']} is resumed again with {state['trigger']}, "
               + (f"by the resumer on {machine} within {RESUMER_BEAT:g}s" if online else
                  f"once the resumer on {machine or 'its machine'} is running (it's offline)"))
@@ -956,7 +965,7 @@ def _goal_leash(g: dict) -> str:
     return "".join(line + "\n" for line in (
         _steward_line(g),
         _leash_line(start, f"when it's {' or '.join(start['on'])}", new=True) if start else
-        "  starts no sessions: its changes only get logged" if p.get("every") else "",
+        "  starts no sessions: its changes only get logged (--start-on breached starts one)" if p.get("every") else "",
         (f"  and another {_every_words(start['again'])} after one ended, while it stays {' or '.join(start['on'])}"
          if start.get("again") else f"  once for each change: while it stays {' or '.join(start['on'])} after that "
          "session ended, no other starts (--start-again 6h starts more)") if start else "",
@@ -1137,7 +1146,7 @@ def cmd_goal_proof(args):
         body["every"] = _parse_every(args.every) if args.every else old.get("every")
         # The session that proposes it hears that it was agreed to; each change of condition starts a new one, and
         # with --start-again a condition that lasts starts more.
-        body["start"] = _start_target(args, old.get("start"))
+        body["start"] = _start_target(args, old.get("start"), bool(old))
     elif (args.every or args.start_on or args.no_start or args.start_again or args.start_between or args.start_permissions
           or args.start_allow is not None or args.start_instructions or args.no_start_instructions):
         sys.exit(f"error: {args.id} is an outcome: --every, --no-start and --start-… are for a standard's check. To make "
@@ -1214,11 +1223,16 @@ def cmd_comment(args):
 
 
 def cmd_goal_wait(args):
-    """Block until something happens to a goal's proof. Exit 0 when a watched event happened (the first output
+    """Block until something happens to a goal's proof, or the goal is closed. Exit 0 when a watched event happened (the first output
     line names it), 124 on timeout, 1 on error."""
     c = Client()
     after = args.after if args.after is not None else c.call("GET", "/api/config")["cursor"]
     g = c.call("GET", f"/api/goals/{args.id}")
+    if args.after is None and event_matches(args.on.split(","), GOAL_EVENTS[g["status"]]) and g["status"] != "active":
+        # Closed already: that won't happen again while somebody waits for it.
+        print(f"event: {GOAL_EVENTS[g['status']]}\n{g['id']}  [{g['status']}]  {g['title']}" + (
+            f"\n  {g['status_note']}" if g["status_note"] else ""))
+        return
     gave_up = _gave_up(c, g["id"], f"decide goal wait {g['id']} --on {args.on} --after {after}",
                        bool(g["steward"]))
     deadline = time.monotonic() + args.timeout if args.timeout else None
@@ -1237,6 +1251,8 @@ def cmd_goal_wait(args):
     if ev["type"] == "goal.told":
         print(f"{ev['actor']} commented, for you: {ev['data']['text']}")
     print(f"{g['id']}  [{g['status']}]  {g['title']}")
+    if ev["type"] in GOAL_EVENTS.values() and ev["data"].get("note"):
+        print(f"  {ev['data']['note']}")
     if g["proof"]:
         print("  " + _proof_line(g["proof"]))
     if ev["type"] in ("proof.passed", "proof.failed") and ev["data"].get("judged"):
@@ -1246,7 +1262,8 @@ def cmd_goal_wait(args):
     tail = ev["data"].get("output_tail") if ev["type"] == "proof.failed" else None
     if tail:
         print("\n" + tail.rstrip())
-    print(f"\nto keep waiting: decide goal wait {g['id']} --on {args.on} --after {ev['seq']}")
+    if g["status"] == "active":
+        print(f"\nto keep waiting: decide goal wait {g['id']} --on {args.on} --after {ev['seq']}")
 
 
 def cmd_goal_set(args):
@@ -1666,9 +1683,13 @@ def _receive(host, port, secret, events, exec_cmd, once, on_ready=None, emit=Non
 def cmd_listen(args):
     """Long-running receiver for webhooks you registered yourself (e.g. a session-resume daemon)."""
     secret = args.secret or os.environ.get("DECISIONS_WEBHOOK_SECRET", "")
+    try:
+        events = event_types([e.strip() for e in args.events.split(",") if e.strip()])
+    except ApiError as e:
+        sys.exit(f"error: {e}")
     ready = lambda port: print(f"[listen] receiving webhooks on http://{args.host}:{port}/", file=sys.stderr, flush=True)
     try:
-        _receive(args.host, args.port, secret, [e for e in args.events.split(",") if e],
+        _receive(args.host, args.port, secret, events,
                  args.exec, args.once, on_ready=ready)
     except KeyboardInterrupt:
         pass
@@ -2063,23 +2084,34 @@ def _expired_advice(x: dict) -> str:
     return why + do
 
 
+def _cancelled_with(d: dict) -> str:
+    """The decisions that how this one went cancelled: the session that asked them isn't told of each by itself."""
+    gone = [f'{x["decision"]} "{x["title"]}"' for x in d["cancelled_with"]]
+    return f' That cancelled {", ".join(gone)}, which no longer appl{"y" if len(gone) > 1 else "ies"}.' if gone else ""
+
+
 def _decision_news(d: dict) -> str:
     instruction = d["resume"].get("prompt") or "Continue the task that was waiting on this decision."
     if d["status"] == "open":
         asked = [f'their own option "{o["label"]}"' for o in d["options"] if o["suggested_by"] and not o["excluded"]
                  and any(o["id"] in p["missing"] for p in d["pending_attribute_requests"].values())]
         asked += [f'"{k}"' for k, v in d["attribute_defs"].items() if v.get("requested") and k in d["pending_attribute_requests"]]
+        asked += [f'a description of their own option "{o["label"]}"' for o in d["options"] if o["id"] in d["pending_descriptions"]]
         return (f'[decisions] {d["id"]} "{d["title"]}" is still open, and the user asked you to fill in '
                 f'{", ".join(asked) or "some values"}. `decide get {d["id"]}` lists what\'s missing. Fill it in as in '
                 f'step 3 of the decisions skill, then end your turn without waiting: you\'ll be resumed again when '
                 f'it\'s decided. Don\'t act on the decision yet.')
     if d["status"] == "expired":
-        return (f'[decisions] {d["id"]} "{d["title"]}" {_expired_advice(d)} {instruction} '
+        return (f'[decisions] {d["id"]} "{d["title"]}" {_expired_advice(d)}{_cancelled_with(d)} {instruction} '
                 f'Full details: `decide get {d["id"]} --json`.')
+    if d["status"] == "cancelled":
+        return (f'[decisions] {d["id"]} "{d["title"]}" was cancelled for you, by a decision it depended on. '
+                f'{d["closed"]["note"]}{_cancelled_with(d)} Stop that part of the work, and carry on with what doesn\'t need it; '
+                f'say in your final message what you left out and why. Full details: `decide get {d["id"]} --json`.')
     r = d["resolution"]
     labels = "; ".join(o["label"] for o in d["selected_options"]) or "(nothing)"
     return (f'[decisions] {d["id"]} "{d["title"]}" was resolved by {r["resolved_by"]}: {labels}. '
-            f'Note: {r.get("note") or "(none)"}. {instruction} '
+            f'Note: {r.get("note") or "(none)"}.{_cancelled_with(d)} {instruction} '
             f'Full details: `decide get {d["id"]} --json`.')
 
 
@@ -3192,7 +3224,7 @@ def _ask_one(client: Client, s: dict, command: str, log_dir: str):
 def _skip_fill(client: Client, d: dict) -> str | None:
     """Why not to resume a session to fill values in: a session still waiting on the decision is alive, and
     resuming it as well would run it twice. Long-pollers stay listed for a while after they wake up."""
-    if not d["pending_attribute_requests"]:
+    if not d["pending_attribute_requests"] and not d["pending_descriptions"]:
         return "nothing is left to fill in"
     polling = [x["actor"] for x in client.call("GET", f"/api/decisions/{d['id']}/listeners")["listeners"]
                if x["kind"] == "long-poll"]
@@ -3291,7 +3323,8 @@ class _SelfUpdate:
 
 def cmd_resumer_run(args):
     """Long-running: resume the requesting agent session whenever a decision with a resume target
-    is resolved, or expires undecided (unless --no-expired), and while it's open, when the user asks it to fill
+    is resolved, or expires undecided (unless --no-expired), or is cancelled because a decision it depended on, asked
+    by another session, went the other way, and while it's open, when the user asks it to fill
     values in (unless --no-fill). Also runs a goal's proof once it's agreed to and flagged ready (unless --no-proofs), and
     resumes a goal's steward when the user agrees to its proof, when it has passed or failed and when they comment (or
     starts it, when they appointed a new one), and a session that waited for several decisions and goals (`decide after`) once they're all settled. Pulls the event feed with a
@@ -3352,7 +3385,7 @@ def cmd_resumer_run(args):
     described = args.command or "; ".join(f"{a}: {agents.resume_command(a, overrides)}"
                                           for a in dict.fromkeys([*agents.AGENTS, *overrides]))
     types = ",".join(["decision.resolved", *([] if args.no_expired else ["decision.expired"]),
-                      *([] if args.no_fill else FILL_TRIGGERS), *([] if args.no_proofs else ["proof.requested"]),
+                      "decision.cancelled", *([] if args.no_fill else FILL_TRIGGERS), *([] if args.no_proofs else ["proof.requested"]),
                       *PROOF_RESUME_TRIGGERS, *TOLD_EVENTS, APPOINTED, "wait.done", "dependency.edited"])
 
     def wake_up(wake: dict):
@@ -4234,7 +4267,8 @@ def _main(argv):
                         "comma-separated: breached (default), notice. Outside an agent session (over ssh on the "
                         "machine the check belongs on, say), --agent NAME says which agent to start; no session "
                         "is needed for that")
-    r.add_argument("--no-start", action="store_true", help="a standard's: start no sessions; its changes only get logged")
+    r.add_argument("--no-start", action="store_true", help="a standard's: start no sessions; its changes only get logged. That stays when the check is "
+                        "proposed again, until a --start-… flag asks for sessions")
     r.add_argument("--start-again", metavar="DURATION",
                    help="a standard's: while it stays in a condition that starts a session, start another this long "
                         "after the last one ended, like 6h (at least 10m), unless a decision or an outcome's proof "
@@ -4271,10 +4305,12 @@ def _main(argv):
     r.add_argument("--no", action="store_true", help="take it back: not ready after all")
     _resume_flags(r, "with the proof's result")
     r.set_defaults(fn=cmd_goal_ready)
-    r = gsub.add_parser("wait", help="block until something happens to a goal's proof")
+    r = gsub.add_parser("wait", help="block until something happens to a goal's proof, or the goal is closed")
     r.add_argument("id")
-    r.add_argument("--on", default="proof.agreed,proof.passed,proof.failed,proof.removed,goal.told",
-                   help="comma-separated event types to wake on")
+    r.add_argument("--on", default="proof.agreed,proof.passed,proof.failed,proof.removed,goal.told,goal.achieved,"
+                                     "goal.abandoned,goal.retired",
+                   help="comma-separated event types to wake on (default: the proof is agreed to, passes, fails or is "
+                        "removed, the user comments, or the goal is closed)")
     r.add_argument("--after", type=int, help="only events after this sequence number (default: from now)")
     r.add_argument("--timeout", type=float, default=0, help="seconds (default: no limit)")
     r.add_argument("--reconnect", type=float, default=600, metavar="SECONDS",

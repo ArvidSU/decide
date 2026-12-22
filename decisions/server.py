@@ -12,7 +12,7 @@ from urllib.parse import parse_qs, unquote, urlparse
 from . import __version__, dist, update
 from .config import Config, is_loopback
 from .markdown import decision_markdown, parse_include
-from .store import ALL, DEFAULT_WEBHOOK_EVENTS, SCHEMA_VERSION, ApiError, Scope, Store
+from .store import ALL, DEFAULT_WEBHOOK_EVENTS, SCHEMA_VERSION, ApiError, Scope, Store, event_types
 from .webhooks import Dispatcher
 
 STATIC = Path(__file__).parent / "static"
@@ -31,7 +31,7 @@ def route(method: str, pattern: str):
 
 def _types(qs, default):
     raw = qs.get("types", [""])[0]
-    return [t.strip() for t in raw.split(",") if t.strip()] or default
+    return event_types([t.strip() for t in raw.split(",") if t.strip()]) or default
 
 
 def _num(qs, key, default, kind=int):
@@ -364,7 +364,7 @@ class Handler(BaseHTTPRequestHandler):
 
     @route("GET", "/api/resumer")
     def resumer(self):
-        return self.store.resumer_status(self.qs.get("machine", [None])[0], self.scope)
+        return self.store.resumer_status(self.qs.get("machine", [None])[0], self.scope, self.qs.get("space", [None])[0])
 
     @route("DELETE", "/api/resumer")
     def forget_resumer(self):

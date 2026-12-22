@@ -884,7 +884,7 @@ function renderSidebar() {
       <div class="dl-meta">${meta}
         ${isHigh(d) && d.status === "open" ? `<span class="dl-flag bad" title="High priority: it matters whether you answer this">${icon("flag", 12)}high</span>` : ""}
         ${pending ? `<span class="dl-flag" title="Waiting for values asked of the requester"><span class="dot"></span>attrs</span>` : ""}
-        ${["pending", "failed"].includes(d.resume_state?.status) && d.status === "resolved" ? `<span class="dl-flag bad" title="The requesting agent hasn't been resumed"><span class="dot bad"></span>not resumed</span>` : ""}
+        ${["pending", "failed"].includes(d.resume_state?.status) && (d.status === "resolved" || d.resume_state.trigger === "decision.cancelled") ? `<span class="dl-flag bad" title="The requesting agent hasn't been resumed"><span class="dot bad"></span>not resumed</span>` : ""}
         ${d.resume_state?.status === "waiting" ? `<span class="dl-flag warn" title="${esc(d.resume_state.detail?.reason || "")}"><span class="dot"></span>resume waits</span>` : ""}
         ${d.outdated_by?.length && d.status === "resolved" ? `<span class="dl-flag" title="${esc(d.outdated_by.join(", "))} changed after this was decided"><span class="dot"></span>outdated</span>` : ""}
         ${isWaiting(d) ? `<span class="dl-due" title="Can't be decided until ${esc(d.waiting_on.join(", "))} is">after ${esc(d.waiting_on[0])}</span>`
@@ -1045,7 +1045,7 @@ const sessionBadge = (state, x) => `<span class="badge session-state ${SESSION_S
 async function loadSession(sid) {
   const s = await api("GET", `/api/sessions/${encodeURIComponent(sid)}`);
   let resumer;
-  if (s.session.machine) try { resumer = await api("GET", `/api/resumer?machine=${encodeURIComponent(s.session.machine)}`); } catch {}
+  if (s.session.machine) try { resumer = await api("GET", resumerOf(s.session.machine, s.spaces.length === 1 ? s.spaces[0] : "")); } catch {}
   if (decodeURIComponent(location.pathname.slice(3)) !== sid) return;  // you've moved on
   S.session = s;
   S.sessionResumer = resumer;
@@ -1336,8 +1336,8 @@ const behind = (cfg, r) => r.online && r.build && r.build !== cfg.build
 
 function machinesSetting(cfg, tokens, resumers) {
   const spaces = cfg.spaces.map((s) => s.name);
-  const tokenOf = new Set(tokens.map((t) => t.resumer?.machine).filter(Boolean));
-  const others = resumers.filter((r) => !tokenOf.has(r.machine));
+  const shown = new Set(tokens.map((t) => t.resumer && `${t.id} ${t.resumer.machine}`));
+  const others = resumers.filter((r) => !shown.has(`${r.token} ${r.machine}`));
   return `<section class="setting">
     <header><h2>Machines</h2><p>Each machine gets its own token for one space. Its install command sets up the <code>decide</code> CLI, the agent skill and the resumer, so agent sessions pick back up when you decide.</p>
       <p>A machine that asks for <a href="/feedback" data-nav>feedback</a> has its resumer fork each session in which <code>decide</code> commands failed, once everything it waited on has happened, and ask the fork which of them were Decisions' doing.</p></header>
@@ -1828,7 +1828,9 @@ function resumerState(rs, prefix) {
   if (!rs.last_seen && rs.server_uptime < RESUMER_GRACE) return `<span class="live" style="display:inline-block"></span> ${prefix}not reconnected yet since the server restarted`;
   return `<span class="live off" style="display:inline-block"></span> ${prefix}offline${rs.last_seen ? `, last seen ${ago(rs.last_seen)}` : ""}`;
 }
-const resumerPath = (d) => "/api/resumer" + (d?.resume?.machine ? `?machine=${encodeURIComponent(d.resume.machine)}` : "");
+// Another space can have a machine of the same name, so the space it's for goes along.
+const resumerOf = (machine, space) => `/api/resumer?machine=${encodeURIComponent(machine)}&space=${encodeURIComponent(space)}`;
+const resumerPath = (d) => d?.resume?.machine ? resumerOf(d.resume.machine, d.space) : "/api/resumer";
 
 // Why the resumer holds off waking a session: it's in the middle of a turn where it's open (the desktop app, a
 // terminal), and a second turn beside it would work in the same conversation and files; it's open somewhere that
@@ -1932,12 +1934,12 @@ function resumeHtml(d) {
   const where = r.machine ? ` on ${esc(r.machine)}` : "";
   const stale = st && st.status === "pending" && (Date.now() - new Date(st.since).getTime() > 60000 || !rs.online);
   const expired = st?.trigger === "decision.expired", told = st?.trigger === "decision.told";
-  const upstream = st?.trigger === "dependency.edited";
+  const upstream = st?.trigger === "dependency.edited", gone = st?.trigger === "decision.cancelled";
   // While it's open, the resumer wakes the session to fill in what you asked for, or with your comment; it resumes
   // again when you decide.
   const fill = d.status === "open" && ["options.suggested", "attributes.requested"].includes(st?.trigger);
   const again = d.status === "open" && (fill || told || upstream);
-  const why = expired ? " to tell it this expired" : told ? " with your comment" : fill ? " to fill in what you asked for" :
+  const why = expired ? " to tell it this expired" : gone ? " to tell it this no longer applies" : told ? " with your comment" : fill ? " to fill in what you asked for" :
     upstream ? " to check this still fits what it depends on" : "";
   const copyBtn = (primary) => `<button class="btn small ${primary ? "primary" : ""}" data-action="copy-resume">${icon("terminal", 14)}${d.resume_command ? "Copy resume command" : "Copy session ID"}</button>`;
   let cls = "", ic = "play", title, text = "", actions = "";
@@ -1946,13 +1948,13 @@ function resumeHtml(d) {
     case "armed":
       if (d.status !== "open") {  // cancelled, or an outcome it wasn't told or heard live
         title = "Not resumed for this";
-        text = `${d.status === "cancelled" ? `A cancellation doesn't wake the ${agent} session${where}` : st.status === "skipped" ? `The ${agent} session${where} heard this live` : `The ${agent} session${where} wasn't told`}. It hears what you send it below, and what you decide if you reopen this${rs.online ? "" : ", once that machine's resumer is back"}.`;
+        text = `${st.status !== "skipped" && d.closed?.by === "dependency" ? `The ${agent} session${where} also asked the decision this depended on, and hears of both with that one` : st.status !== "skipped" && d.status === "cancelled" ? `A cancellation doesn't wake the ${agent} session${where}` : st.status === "skipped" ? `The ${agent} session${where} heard this live` : `The ${agent} session${where} wasn't told`}. It hears what you send it below, and what you decide if you reopen this${rs.online ? "" : ", once that machine's resumer is back"}.`;
       } else if (rs.online) { title = "Resumes automatically"; text = `The ${agent} session${where} picks back up when you decide or it expires.`; }
       else { cls = "warn"; ic = "help"; title = "Won't resume automatically"; text = `The resumer${where} is offline. Start it with <code>decide resumer run</code>, or resume the session yourself after deciding.`; actions = copyBtn(false); }
       break;
     case "pending":
       if (stale) { cls = "bad"; ic = "help"; title = "Not resumed"; text = `The ${agent} session${where} hasn't been picked up${why}${rs.online ? "" : " because the resumer is offline"}.${requestedText(st)}`; actions = (rs.online ? againBtn(d.id, st) : "") + copyBtn(!rs.online) + `<button class="btn small ghost" data-action="mark-resumed">Mark resumed</button>`; }
-      else { title = st.requested ? "Resuming again…" : expired ? "Telling the agent it expired…" : told ? "Sending your comment…" : fill ? "Asking the agent…" : "Resuming…"; text = `Starting the ${agent} session${where}${why}.${requestedText(st)}`; }
+      else { title = st.requested ? "Resuming again…" : expired ? "Telling the agent it expired…" : gone ? "Telling the agent it's cancelled…" : told ? "Sending your comment…" : fill ? "Asking the agent…" : "Resuming…"; text = `Starting the ${agent} session${where}${why}.${requestedText(st)}`; }
       break;
     case "waiting": {
       cls = "warn"; ic = "clock"; title = "Resume waits";
@@ -1964,7 +1966,7 @@ function resumeHtml(d) {
     case "started": title = told ? "Agent working on your comment" : fill ? "Agent filling in" : "Agent working"; text = `Resumed the ${agent} session ${ago(st.since)}${why}.${whereText(st)}`; break;
     case "queued": title = "Queued in Codex"; text = queuedText(st); break;
     case "finished": cls = "ok"; ic = "check-circle"; title = "Agent resumed";
-      text = `The ${agent} session ran ${ago(st.since)}${expired ? " and heard this expired" : why} and finished.${again ? " It resumes again when you decide." : ""}`; break;
+      text = `The ${agent} session ran ${ago(st.since)}${expired ? " and heard this expired" : gone ? " and heard this no longer applies" : why} and finished.${again ? " It resumes again when you decide." : ""}`; break;
     case "failed":
       cls = "bad"; ic = "ban"; title = "Resume failed";
       text = `${ago(st.since)}${st.detail?.exit_code != null ? `, exit ${st.detail.exit_code}` : ""}${st.detail?.error ? `: ${esc(st.detail.error)}` : ""}. Resume it again, or resume the session yourself.`;
@@ -2126,7 +2128,7 @@ async function suggestOption() {
   const d = S.d, who = d.source || "the requester";
   const draft = S.optionDrafts[d.id] || {};
   const o = await ask({ title: "Add your own option",
-    body: `<p>Write it as you would put it to whoever decides. It's shown next to the other options. ${esc(who)} is asked to fill in ${attrKeys(d).length ? "its attributes" : "the rest"}, and you can pick it right away.</p>`,
+    body: `<p>Write it as you would put it to whoever decides. It's shown next to the other options. ${attrKeys(d).length ? `${esc(who)} is asked to fill in its attributes` : `If you give it no description, ${esc(who)} is asked to write one`}, and you can pick it right away.</p>`,
     fields: [
       { name: "label", label: "Option", value: draft.label, placeholder: "A short name for it", required: true },
       { name: "description", label: "Description (optional)", value: draft.description, placeholder: "What it is and why it's worth considering", multiline: true },
@@ -2134,7 +2136,7 @@ async function suggestOption() {
     ], onDraft: (v) => (S.optionDrafts[d.id] = v), ok: "Add option" });
   if (!o?.label) return;
   const option = { label: o.label, description: o.description, url: o.url || null, suggested: true };
-  if (await act(() => api("POST", `/api/decisions/${d.id}/options`, option), `Added “${o.label}”, asked ${who} to fill it in`)) delete S.optionDrafts[d.id];
+  if (await act(() => api("POST", `/api/decisions/${d.id}/options`, option), `Added “${o.label}”${attrKeys(d).length ? `, asked ${who} to fill it in` : o.description ? "" : `, asked ${who} to describe it`}`)) delete S.optionDrafts[d.id];
 }
 
 // "Rule out" offers both the quick action and one with a reason, so neither depends on a hidden modifier.
@@ -2909,7 +2911,7 @@ async function loadGoal(id) {
     api("GET", `/api/graph?focus=${encodeURIComponent(id)}`),
     api("GET", `/api/goals/${id}/listeners`),
   ]);
-  const resumerOn = (x) => x ? api("GET", `/api/resumer?machine=${encodeURIComponent(x.machine)}`).catch(() => null) : null;
+  const resumerOn = (x) => x ? api("GET", resumerOf(x.machine, g.space)).catch(() => null) : null;
   const [resumer, stewardResumer] = await Promise.all([resumerOn(g.proof), resumerOn(g.steward)]);
   if (seq !== loadSeq) return;
   if (S.goal?.id !== g.id) S.editingGoal = S.addingTag = false;
@@ -3085,8 +3087,10 @@ const APPOINT_MODES = {
 // The user picks where a new steward works and what it may do; the resumer on that machine starts it.
 async function appointSteward(g) {
   let places, resumers;
-  try { [{ places }, { resumers }] = await Promise.all([api("GET", `/api/goals/${g.id}/steward/places`), api("GET", "/api/resumer")]); }
+  try { [{ places }, { resumers }] = await Promise.all([api("GET", `/api/goals/${g.id}/steward/places`), api("GET", `/api/resumer?space=${encodeURIComponent(g.space)}`)]); }
   catch (e) { return toast(e.message || String(e), { error: true }); }
+  // The space's own resumer and the admin's can be on one machine: the one heard last speaks for it.
+  resumers = resumers?.filter((x, i) => resumers.findIndex((y) => y.machine === x.machine) === i);
   if (!resumers?.length) return ask({ title: "No machine to start it on", ok: "Close", cancel: "",
     body: `<p>A new session is started by a resumer, and none has checked in since the server started. Run <code>decide resumer run</code> on the machine it should work on.</p>` });
   const known = places.filter((p) => resumers.some((x) => x.machine === p.machine));
@@ -3942,7 +3946,8 @@ document.addEventListener("click", async (e) => {
       const g = S.goal, to = a.dataset.status;
       const note = await ask({ title: { achieved: `Mark ${g.id} achieved?`, abandoned: `Abandon ${g.id}?`, retired: `Retire ${g.id}?`, active: `Make ${g.id} active again?` }[to],
         body: to === "abandoned" ? `<p>Open decisions toward it are flagged, and the decisions made for it count as dead ends on the map. Say why, so the next person learns from it.</p>`
-          : to === "retired" ? `<p>It isn't checked any more, and no sessions are started for it. Say why it no longer needs keeping.</p>` : "",
+          : to === "retired" ? `<p>It isn't checked any more, and no sessions are started for it. Say why it no longer needs keeping.</p>`
+          : g.status === "abandoned" && g.proof?.agreed && g.proof.ready && g.proof.command ? `<p>Its proof was agreed on and the work flagged done, so it runs at once.</p>` : "",
         field: to === "abandoned" || to === "retired" ? "Why? (recorded in the log)" : "Note (optional)", ok: { achieved: "Mark achieved", abandoned: "Abandon goal", retired: "Retire standard", active: "Reactivate" }[to], danger: to === "abandoned" || to === "retired" });
       if (note === null) return;
       return goalAct(() => api("PATCH", `/api/goals/${g.id}`, { status: to, note }), `${g.id} ${{ achieved: "achieved", abandoned: "abandoned", retired: "retired", active: "is active again" }[to]}`);
