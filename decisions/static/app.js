@@ -1139,7 +1139,9 @@ function renderSession() {
 }
 
 async function renderSessions() {
-  const list = (await api("GET", "/api/sessions")).sessions.filter((x) => !S.space || x.spaces.includes(S.space));
+  const [{ sessions }, { subjects }] = await Promise.all([api("GET", "/api/sessions"), api("GET", "/api/listeners")]);
+  const list = sessions.filter((x) => !S.space || x.spaces.includes(S.space));
+  const heard = subjects.filter((x) => !S.space || x.space === S.space);
   if (location.pathname !== "/sessions") return;
   S.sessions = list;
   const main = $("#main");
@@ -1157,6 +1159,12 @@ async function renderSessions() {
         <td class="nowrap muted" title="${esc(fullTime(x.last_at))}">${ago(x.last_at)}</td></tr>`).join("")}
     </table></div></div>` : `<div class="empty-state"><span class="es-ic">${icon("terminal", 24)}</span><h2>No agent sessions yet</h2>
       <p>A session shows up here once it asks a decision, proposes a proof, waits with <code>decide after</code> or sends feedback.</p></div>`}
+    ${heard.length ? `<section class="block" id="heard"><div class="block-head"><h2>Who hears what</h2><span class="count">active goals and open decisions</span></div>
+      <div class="panel"><div class="table-scroll"><table class="plain heard-table">
+      <tr><th>Goal or decision</th><th>Listeners, and what each hears</th></tr>
+      ${heard.map((x) => `<tr><td><a href="/${x.id[0] === "G" ? "g" : "d"}/${esc(x.id)}" data-nav><span class="dep-id">${esc(x.id)}</span> ${esc(x.title)}</a></td>
+        <td>${x.listeners.map((l) => listenerHtml(l, x.id)).join("") || `<span class="muted">Nobody is listening</span>`}</td></tr>`).join("")}</table></div></div>
+      <p class="section-note">Webhooks that hear every goal and decision are in <a href="/settings" data-nav>Settings</a>.</p></section>` : ""}
   </div>`;
 }
 
@@ -1444,7 +1452,7 @@ function renderDecision() {
     </section>
     <div class="cols">
       <section class="block">${attrRequestHtml(d, metas)}</section>
-      <section class="block" id="listeners-panel">${webhooksHtml(d)}</section>
+      <section class="block" id="listeners-panel">${listenersHtml(d)}</section>
     </div>
     <section class="block">${activityHtml(d)}</section>
   </div>`;
@@ -1488,6 +1496,7 @@ function renderClosed(d) {
       ${contextHtml(d, true)}${linksHtml(d)}</section>` : ""}
     ${depsHtml(d)}
     ${d.options.length ? `<section class="block">${closedOptionsHtml(d)}</section>` : ""}
+    <section class="block" id="listeners-panel">${listenersHtml(d)}</section>
     <section class="block">${activityHtml(d)}</section>
   </div>`;
   withFocus(() => {
@@ -2141,33 +2150,63 @@ function attrRequestHtml(d, metas) {
     }).join("")}</div>` : ""}`;
 }
 
-function webhooksHtml(d) {
+function listenersHtml(d) {
   const rows = S.deliveries.slice(0, 12).map((x) => `<tr>
       <td>${esc(x.event_type)}<div class="muted small">${ago(x.created_at)}</div></td>
       <td><span class="badge ${x.status}">${x.status}</span>${x.require_ack && !x.acked_at && x.status === "delivered" ? `<div class="muted small">awaiting ack</div>` : ""}</td>
       <td class="small">${x.total_attempts}× ${x.last_status ? `· ${x.last_status}` : ""}${x.last_error && !x.last_status ? `<div class="muted" title="${esc(x.last_error)}">${esc(x.last_error.slice(0, 40))}</div>` : ""}
         ${x.next_attempt_at ? `<div class="muted">next ${new Date(x.next_attempt_at).toLocaleTimeString()}</div>` : ""}</td>
       <td style="text-align:right"><button class="btn small ghost" data-action="redeliver" data-id="${x.id}" title="Fire again now">Re-fire</button></td></tr>`).join("");
-  // The eye lets you resolve without telling this listener (say, to fix a typo). Global webhooks always hear.
-  const eye = (id, name) => {
-    const off = S.silenced.has(id);
-    return `<button class="icon-btn eye ${off ? "off" : ""}" data-action="toggle-silence" data-id="${esc(id)}" aria-pressed="${off}"
-      aria-label="${off ? `Notify ${esc(name)} when you decide` : `Don't notify ${esc(name)} when you decide`}"
-      title="${off ? "Won't be notified when you decide. Click to notify." : "Will be notified when you decide. Click to skip it."}">${off ? EYE_OFF : EYE}</button>`;
-  };
-  const row = (id, dot, name, sub) => `<div class="listener ${id && S.silenced.has(id) ? "silenced" : ""}">${dot}<div class="l-body"><strong>${name}</strong><div class="l-sub" title="${esc(sub.replace(/<[^>]+>/g, ""))}">${sub}</div></div>${id ? eye(id, name) : ""}</div>`;
-  const rs = S.resumer || {};
-  const resumerRow = d.resume ? row("resumer", `<span class="live ${rs.online ? "on" : "off"}"></span>`, "Resumer",
-    rs.online ? `${rs.machine ? `${esc(rs.machine)} · ` : ""}resumes the ${esc(d.resume.agent || "agent")} session` : `${rs.machine ? `${esc(rs.machine)} · ` : ""}offline, so the session won't resume automatically`) : "";
-  const listeners = resumerRow + (S.listeners || []).map((l) => l.kind === "long-poll"
-    ? row(l.id, `<span class="live ${l.connected ? "on" : ""}"></span>`, esc(l.actor), `waiting since ${ago(l.since)} · ${esc(l.events.join(", "))}`)
-    : row(l.scope === "global" ? null : l.id, `<span class="live on hook"></span>`, l.scope === "global" ? "Global webhook" : "Webhook",
-          `<span class="mono">${esc(l.url)}</span> · ${esc(l.events.join(", "))}${l.require_ack ? " · re-fires until acked" : ""}`)).join("");
-  const count = (S.listeners || []).length + (d.resume ? 1 : 0);
-  return `<div class="block-head"><h2>Notified when you decide</h2><span class="count">${count || ""}</span></div>
-    ${listeners ? `<p class="section-note">Use the eye to skip one, e.g. when fixing a typo.</p>${listeners}`
+  const ls = S.listeners || [];
+  if (!ls.length && !rows && d.status !== "open") return "";
+  // Not telling a listener only makes sense for one that would hear you decide.
+  const eyes = d.status === "open" && ls.some((l) => l.silenceable);
+  return `<div class="block-head"><h2>Who hears what</h2><span class="count">${ls.length || ""}</span></div>
+    ${ls.length ? `${eyes ? `<p class="section-note">Use the eye to decide without telling one, e.g. when fixing a typo.</p>` : ""}${ls.map((l) => listenerHtml(l, d.id, eyes)).join("")}`
                 : `<p class="section-note">Nobody is listening right now. The decision is still recorded, and the requester can check it later.</p>`}
     ${rows ? `<div class="deliveries"><h3>Webhook deliveries</h3><table class="plain"><tr><th>Event</th><th>Status</th><th>Attempts</th><th><span class="sr-only">Actions</span></th></tr>${rows}</table></div>` : ""}`;
+}
+
+// The events a listener hears, in the user's words. Any other is shown by its type.
+const HEARD = {
+  "*": "Everything", "decision.*": "Everything about it", "goal.*": "Everything about the goal", "proof.*": "Everything about the proof",
+  "decision.resolved": "Decided", "decision.expired": "Expired", "decision.cancelled": "Cancelled", "decision.reopened": "Reopened",
+  "decision.told": "Your comment", "goal.told": "Your comment", "options.suggested": "Your own option", "attributes.requested": "Attribute you ask for",
+  "dependency.edited": "Edit to what it depends on", "proof.agreed": "Proof agreed to", "proof.passed": "Proof passed", "proof.failed": "Proof failed",
+  "goal.achieved": "Achieved", "goal.abandoned": "Abandoned", "goal.retired": "Retired", "standard.breached": "Breached", "standard.notice": "Notice",
+  "standard.paused": "Paused", "standard.pause_declined": "Pause declined", "standard.unpaused": "Pause over",
+};
+const heardHtml = (events) => `<div class="hears">${events.map((e) => `<span class="ev-chip" title="${esc(e)}">${esc(HEARD[e] || e)}</span>`).join("")}</div>`;
+
+// Who one listener is, and how it's reached: {name, sub, live}, as HTML.
+function listenerParts(l, subject) {
+  const short = l.session_id ? ` <code>${esc(l.session_id.slice(0, 8))}</code>` : "";
+  if (l.kind === "webhook") return { live: "on hook", name: l.scope === "global" ? "Global webhook" : "Webhook",
+    sub: `<span class="mono">${esc(l.url)}</span>${l.require_ack ? " · re-fires until acked" : ""}` };
+  if (l.kind === "long-poll") return { live: l.connected ? "on" : "", name: l.session_id ? sessionLink(l, `${esc(l.actor)}${short}`) : esc(l.actor),
+    sub: `waiting live since ${ago(l.since)}` };
+  const left = (l.left || []).filter((id) => id !== subject);
+  const how = { requester: "asked this", steward: "the goal's steward", start: "started new each time",
+    wait: `${esc(l.id)}, resumed once ${left.length ? `${subjectLinks(left)} ${left.length > 1 ? "are" : "is"} settled too` : "this is settled"}` }[l.kind];
+  return { live: l.online ? "on" : "off", name: l.kind === "start" ? `A new ${esc(l.agent)} session` : sessionLink(l, `${esc(l.agent)}${short}`),
+    sub: `${how} · ${esc(l.machine)}${l.online ? "" : ", whose resumer is offline: it hears once that's back"}` };
+}
+const heldHtml = (l) => l.held ? `<div class="l-held">Hears with ${esc(l.held.wait)} instead: ${l.held.events.map((e) => esc(HEARD[e] || e)).join(", ")}</div>` : "";
+
+function listenerHtml(l, subject, eyes) {
+  const x = listenerParts(l, subject), eye = eyes && l.silenceable, off = eye && S.silenced.has(l.id);
+  const who = esc(l.actor || (l.kind === "webhook" ? "the webhook" : l.agent));
+  return `<div class="listener ${off ? "silenced" : ""}"><span class="live ${x.live}"></span>
+    <div class="l-body"><strong>${x.name}</strong><div class="l-sub">${x.sub}</div>${heardHtml(l.events)}${heldHtml(l)}</div>
+    ${eye ? `<button class="icon-btn eye ${off ? "off" : ""}" data-action="toggle-silence" data-id="${esc(l.id)}" aria-pressed="${off}"
+      aria-label="${off ? `Notify ${who} when you decide` : `Don't notify ${who} when you decide`}"
+      title="${off ? "Won't be notified when you decide. Click to notify." : "Will be notified when you decide. Click to skip it."}">${off ? EYE_OFF : EYE}</button>` : ""}</div>`;
+}
+
+function goalListenersHtml(g) {
+  const ls = S.goalListeners || [];
+  if (!ls.length) return "";
+  return `<div class="block-head"><h2>Who hears what</h2><span class="count">${ls.length}</span></div>${ls.map((l) => listenerHtml(l, g.id)).join("")}`;
 }
 
 const EYE = icon("eye", 15);
@@ -2800,10 +2839,11 @@ function setMapTags(tags) {
 
 async function loadGoal(id) {
   const seq = ++loadSeq;
-  const [g, ev, graph] = await Promise.all([
+  const [g, ev, graph, ls] = await Promise.all([
     api("GET", `/api/goals/${id}`),
     api("GET", `/api/goals/${id}/events`),
     api("GET", `/api/graph?focus=${encodeURIComponent(id)}`),
+    api("GET", `/api/goals/${id}/listeners`),
   ]);
   const resumerOn = (x) => x ? api("GET", `/api/resumer?machine=${encodeURIComponent(x.machine)}`).catch(() => null) : null;
   const [resumer, stewardResumer] = await Promise.all([resumerOn(g.proof), resumerOn(g.steward)]);
@@ -2814,6 +2854,7 @@ async function loadGoal(id) {
   S.stewardResumer = stewardResumer;
   S.goalEvents = ev.events;
   S.goalGraph = graph;
+  S.goalListeners = ls.listeners;
   renderGoal();
   renderSidebar();
 }
@@ -3298,6 +3339,7 @@ function renderGoal() {
     ${goalStatusHtml(g)}
     ${waitsHtml(g)}
     ${stewardHtml(g)}
+    <section class="block" id="goal-listeners">${goalListenersHtml(g)}</section>
     ${proofHtml(g)}
     <div class="cols goal-cols">
       <section class="block"><div class="block-head"><h2>Serves</h2><span class="spacer"></span>
@@ -3633,7 +3675,7 @@ document.addEventListener("click", async (e) => {
     case "resolve": return resolve();
     case "toggle-silence": {
       S.silenced.has(id) ? S.silenced.delete(id) : S.silenced.add(id);
-      return setHtml($("#listeners-panel"), webhooksHtml(d));
+      return setHtml($("#listeners-panel"), listenersHtml(d));
     }
     case "reopen": {
       // The server restarts a deadline that has already passed.
@@ -3918,7 +3960,7 @@ document.addEventListener("click", async (e) => {
     }
     case "still-holds": {
       // Same choice and reason, confirmed against what changed. Nobody needs to act on it again.
-      const silence = [...(d.resume ? ["resumer"] : []), ...(S.listeners || []).filter((l) => l.scope !== "global").map((l) => l.id)];
+      const silence = (S.listeners || []).filter((l) => l.silenceable).map((l) => l.id);
       return act(() => api("POST", `/api/decisions/${d.id}/resolve`, { selected: d.resolution.selected, note: d.resolution.note, silence }), "Confirmed");
     }
     case "copy-ref": return copy(`[${d.id}: ${d.title}](${d.url})`, "link");
@@ -3989,7 +4031,7 @@ async function resolve() {
   const { metas } = partition();
   const filters = describeFilters(metas) || undefined;
   const silence = [...S.silenced];
-  const told = (S.listeners || []).length + (d.resume ? 1 : 0) - silence.length;
+  const told = (S.listeners || []).filter((l) => !S.silenced.has(l.id) && l.events.some((e) => ["*", "decision.*", "decision.resolved"].includes(e))).length;
   S.resolving = true;
   renderDecision();
   S.resolveError = null;
@@ -4040,13 +4082,19 @@ document.addEventListener("keydown", (e) => {
 });
 
 setInterval(async () => {
-  if (!S.d || document.hidden) return;
+  if (document.hidden) return;
   try {
+    // Who waits live changes without an event.
+    if (S.goal) {
+      const id = S.goal.id, { listeners } = await api("GET", `/api/goals/${id}/listeners`);
+      if (S.goal?.id === id) { S.goalListeners = listeners; setHtml($("#goal-listeners"), goalListenersHtml(S.goal)); }
+    }
+    if (!S.d) return;
     [S.listeners, S.resumer] = await Promise.all([
       api("GET", `/api/decisions/${S.d.id}/listeners`).then((r) => r.listeners),
       api("GET", resumerPath(S.d)),
     ]);
-    if (S.d.status === "open") setHtml($("#listeners-panel"), webhooksHtml(S.d));
+    setHtml($("#listeners-panel"), listenersHtml(S.d));
     setHtml($("#resume-card"), resumeHtml(S.d));
   } catch {}
 }, 5000);

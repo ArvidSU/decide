@@ -557,6 +557,15 @@ WAIT_SETTLING = ("decision.resolved", "decision.cancelled", "decision.expired", 
 # passed. What asks the agent to act meanwhile (fill values in, a comment, a failed proof) still wakes it.
 WAIT_HELD = ("decision.resolved", "decision.expired", "proof.passed")
 WAIT_ACTOR = "wait"
+# What wakes the session that asked a decision, while it's open and once it's closed (`_resume_state`), and a goal's
+# steward (`_steward_state`): what `listeners` says they hear. A standard's proof is a check, which never passes or
+# fails: a breach starts a session of its own.
+REQUESTER_HEARS = {True: ("decision.resolved", "decision.expired", *FILL_TRIGGERS, "decision.told", UPSTREAM_EDITED),
+                   False: ("decision.resolved", "decision.told")}
+STEWARD_HEARS = {"outcome": (*PROOF_RESUME_TRIGGERS, "goal.told"), "standard": ("proof.agreed", "goal.told")}
+# The events of a decision and of a goal, by how their types start: which of a webhook's are about which.
+SUBJECT_EVENTS = {"D": ("decision.", "option", "attributes.", "dependency.", "resume."),
+                  "G": ("goal.", "proof.", "standard.", "steward.", "resume.")}
 WAIT_STATUSES = ("waiting", "done", "cancelled")
 PROOF_TIMEOUT = 3600
 # A run that hasn't reported back this long (seconds) after its timeout is given up on, so it can be asked for again.
@@ -3832,7 +3841,7 @@ class Store:
             return self._wait_dict(self._wait_row(wid))
 
     def watch(self, raw_ids: list[str], types: list[str], after: int, timeout: float, actor: str = "api",
-              scope: Scope = ALL) -> dict:
+              scope: Scope = ALL, session: str | None = None) -> dict:
         """Long-poll several decisions and goals at once (`decide wait D-12 G-7`): their events after `after` that
         match `types`. Counts as a live wait on each of them, which the resumer leaves to hear for itself."""
         ids = list(dict.fromkeys(norm_subject(x) for x in raw_ids))
@@ -3849,7 +3858,7 @@ class Store:
         with ExitStack() as stack:
             if timeout > 0:
                 for x in ids:
-                    stack.enter_context(self._waiting((x, actor, tuple(types))))
+                    stack.enter_context(self._waiting((x, actor, tuple(types), session)))
             deadline = time.monotonic() + timeout
             with self.cond:
                 while True:
@@ -4744,9 +4753,9 @@ class Store:
         return row[0] if row else None
 
     def wait_events(self, after=0, decision_id=None, types=None, timeout=0.0, limit=200,
-                    scope: Scope = ALL, goal_id=None, actor: str = "api") -> list[dict]:
+                    scope: Scope = ALL, goal_id=None, actor: str = "api", session: str | None = None) -> list[dict]:
         # A long-poll on one goal (`decide goal wait`) is a live session the resumer shouldn't also wake.
-        tracked = goal_id and timeout > 0 and (norm_goal_id(goal_id), actor, tuple(types or ()))
+        tracked = goal_id and timeout > 0 and (norm_goal_id(goal_id), actor, tuple(types or ("*",)), session)
         with self._waiting(tracked) if tracked else nullcontext():
             deadline = time.monotonic() + timeout
             with self.cond:
@@ -4774,48 +4783,101 @@ class Store:
                 w["last_seen"] = time.time()
 
     def wait_decision(self, raw_id: str, types: list[str], after: int | None, timeout: float,
-                      actor: str = "api", scope: Scope = ALL) -> dict:
+                      actor: str = "api", scope: Scope = ALL, session: str | None = None) -> dict:
         did = norm_id(raw_id)
         with self.lock:
             self._decision_row(did, scope)
-        with self._waiting((did, actor, tuple(types))):
+        with self._waiting((did, actor, tuple(types), session)):
             return self._wait_decision(did, types, after, timeout, actor)
 
     def _long_pollers(self, subject: str) -> list[dict]:
         """Who is long-polling a decision or goal right now. Call under the lock."""
         out = []
-        for (wid, actor, types), w in list(self.waiters.items()):
+        for key, w in list(self.waiters.items()):
+            wid, actor, types, session = key
             idle = time.time() - w["last_seen"]
             if not w["connections"] and idle > 90:
-                del self.waiters[(wid, actor, types)]
+                del self.waiters[key]
                 continue
             if wid == subject:
-                out.append({"kind": "long-poll", "id": f"poll:{actor}", "actor": actor, "events": list(types),
-                            "since": w["since"], "connected": w["connections"] > 0, "idle": round(idle, 1)})
+                out.append({"kind": "long-poll", "id": f"poll:{actor}", "actor": actor, "session_id": session,
+                            "events": list(types), "since": w["since"], "connected": w["connections"] > 0,
+                            "idle": round(idle, 1)})
         return out
+
+    def _sessions_hearing(self, subject: str, row) -> list[dict]:
+        """The agent sessions the resumer wakes (or starts) with what happens to a decision or goal, and the events
+        each hears: the one that asked it or its steward, the waits for it, and what a standard starts."""
+        goal = subject.startswith("G-")
+        out, waits = [], self._waits_naming(subject, " AND status='waiting'")
+
+        def add(kind: str, target: dict, events, **more):
+            r = self.resumers.get(target["machine"])
+            out.append({"kind": kind, "agent": target["agent"], "machine": target["machine"],
+                        "session_id": target.get("session_id"), "events": list(events),
+                        "online": bool(r and self._resumer_dict(r)["online"])} | more)
+
+        if target := json.loads(row["steward" if goal else "resume"] or "null"):
+            hears = (STEWARD_HEARS[row["kind"]] if row["status"] == "active" else ("goal.told",)) if goal else \
+                REQUESTER_HEARS[row["status"] == "open"]
+            # Its own wait tells it these with the rest, so they don't wake it by themselves (`_holding_wait`).
+            wait = next((w for w in waits if json.loads(w["resume"])["session_id"] == target["session_id"]), None)
+            held = [e for e in hears if wait and e in WAIT_HELD]
+            add("steward" if goal else "requester", target, [e for e in hears if e not in held],
+                **({} if goal else {"id": "resumer"}), **({"held": {"wait": wait["id"], "events": held}} if held else {}))
+        for w in waits:
+            ids = json.loads(w["subjects"])
+            kinds = [GOAL_EVENTS[x] for x in KIND_STATUSES[row["kind"]] if x != "active"] if goal else \
+                TERMINAL_EVENTS.values()
+            add("wait", json.loads(w["resume"]), kinds, id=w["id"], subjects=ids,
+                left=[x for x in ids if not self._settled(x)])
+        proof = goal and row["status"] == "active" and self._proof_view(subject, row)
+        if proof and proof["agreed"] and proof.get("start") and not self._pause(row).get("now"):
+            add("start", proof["start"], [f"standard.{c}" for c in proof["start"]["on"]])
+        return out
+
+    def _listeners(self, subject: str, row, scope: Scope) -> list[dict]:
+        """Everyone who hears about a decision or goal, each with its `events`: sessions the resumer wakes, live
+        waits and webhooks. Those with an `id` that `silence` takes can be kept from a resolution (`silenceable`)."""
+        about = lambda events: [e for e in events if e == "*" or e.startswith(SUBJECT_EVENTS[subject[0]])]
+        # One live wait can be for goals and decisions at once, and names the events of both.
+        out = self._sessions_hearing(subject, row) + [x | {"events": about(x["events"])} for x in self._long_pollers(subject)]
+        for sub in self.conn.execute(
+                "SELECT * FROM subscriptions WHERE active=1 AND (decision_id=? OR "
+                "(decision_id IS NULL AND (space IS NULL OR space=?)))", (subject, row["space"])).fetchall():
+            if not scope.allows(sub["space"]):
+                continue  # an all-spaces webhook is the admin's business
+            hook = self._sub_dict(sub)
+            if events := about(hook["events"]):
+                out.append({"kind": "webhook", "scope": "decision" if sub["decision_id"] else "global",
+                            **hook, "events": events})
+        return [x | {"silenceable": subject[0] == "D" and event_matches(x["events"], "decision.resolved") and
+                     (x["kind"] in ("requester", "long-poll") or x.get("scope") == "decision")} for x in out]
 
     def goal_listeners(self, raw_id: str, scope: Scope = ALL) -> list[dict]:
-        """Sessions long-polling this goal (`decide goal wait`)."""
         gid = norm_goal_id(raw_id)
         with self.lock:
-            self._goal_row(gid, scope)
-            return self._long_pollers(gid)
+            return self._listeners(gid, self._goal_row(gid, scope), scope)
 
     def listeners(self, raw_id: str, scope: Scope = ALL) -> list[dict]:
-        """Everyone who will hear about this decision: long-pollers and webhooks."""
         did = norm_id(raw_id)
         with self.lock:
-            space = self._decision_row(did, scope)["space"]
-            out = self._long_pollers(did)
-            subs = self.conn.execute(
-                "SELECT * FROM subscriptions WHERE active=1 AND (decision_id=? OR "
-                "(decision_id IS NULL AND (space IS NULL OR space=?)))", (did, space))
-            for sub in subs.fetchall():
-                if not scope.allows(sub["space"]):
-                    continue  # an all-spaces webhook is the admin's business
-                out.append({"kind": "webhook", "scope": "decision" if sub["decision_id"] else "global",
-                            **self._sub_dict(sub)})
-        return out
+            return self._listeners(did, self._decision_row(did, scope), scope)
+
+    def all_listeners(self, raw_ids: list[str] | None = None, scope: Scope = ALL) -> list[dict]:
+        """Who hears what, across every active goal and open decision, or the ones named, whatever their status. The
+        global webhooks, which hear about all of them alike, are left out unless some are named."""
+        cond, args = scope.where("space")
+        with self.lock:
+            if raw_ids:
+                rows = [self._goal_row(x, scope) if x.startswith("G-") else self._decision_row(x, scope)
+                        for x in dict.fromkeys(norm_subject(x) for x in raw_ids)]
+            else:
+                rows = [r for table, status in (("goals", "active"), ("decisions", "open")) for r in self.conn.execute(
+                    f"SELECT * FROM {table} WHERE status=?{cond} ORDER BY num DESC", (status, *args)).fetchall()]
+            return [{"id": r["id"], "space": r["space"], "title": r["title"], "status": r["status"],
+                     "listeners": [x for x in self._listeners(r["id"], r, scope)
+                                   if raw_ids or x.get("scope") != "global"]} for r in rows]
 
     def _wait_decision(self, did: str, types: list[str], after: int | None, timeout: float, actor: str) -> dict:
         with self.cond:

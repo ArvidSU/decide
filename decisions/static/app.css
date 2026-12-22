@@ -605,7 +605,7 @@ table.plain { width: 100%; border-collapse: collapse; font-size: 13px; margin-to
 .listener { display: flex; align-items: center; gap: 10px; font-size: 13.5px; padding: 8px 0; border-bottom: 1px solid var(--border); min-height: 44px; }
 .listener:first-child { border-top: 1px solid var(--border); }
 .listener .l-body { flex: 1; min-width: 0; }
-.listener .l-sub { color: var(--muted); font-size: 12.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.listener .l-sub { color: var(--muted); font-size: 12.5px; overflow-wrap: anywhere; }
 .live { width: 8px; height: 8px; border-radius: 50%; background: var(--faint); flex: none; }
 .live.on { background: var(--good); box-shadow: 0 0 0 3px var(--good-soft); }
 .live.off { background: var(--bad); box-shadow: 0 0 0 3px var(--bad-soft); }
@@ -614,6 +614,16 @@ table.plain { width: 100%; border-collapse: collapse; font-size: 13px; margin-to
 .listener .eye.off { color: var(--bad); }
 .listener.silenced .l-body, .listener.silenced .live { opacity: .45; }
 .listener.silenced .l-body strong { text-decoration: line-through; }
+.hears { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 5px; }
+table.heard-table { table-layout: fixed; }
+.heard-table th:first-child { width: 36%; }
+.heard-table .dep-id { margin-right: 4px; }
+.heard-table .listener { align-items: flex-start; padding: 0; border: 0; min-height: 0; }
+.heard-table .listener + .listener { margin-top: 12px; }
+.heard-table .live { margin-top: 6px; }
+.ev-chip { padding: 1px 7px; border-radius: 5px; background: var(--sunken); color: var(--text); font-size: 12px; line-height: 1.55; overflow-wrap: anywhere; }
+.l-held { margin-top: 4px; color: var(--muted); font-size: 12.5px; }
+#listeners-panel:empty, #goal-listeners:empty { display: none; }
 
 /* dependencies: what a decision waits on, and what deciding it does to others */
 .callout.waiting { background: var(--accent-soft); }

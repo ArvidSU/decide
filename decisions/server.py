@@ -320,7 +320,7 @@ class Handler(BaseHTTPRequestHandler):
             did, _types(self.qs, ["decision.resolved", "decision.cancelled", "decision.expired", "decision.told",
                                   "dependency.edited"]),
             int(after) if after not in (None, "") else None,
-            min(float(g("timeout", 60)), MAX_WAIT), self.actor, self.scope)
+            min(float(g("timeout", 60)), MAX_WAIT), self.actor, self.scope, self.session)
 
     @route("POST", "/api/decisions/([^/]+)/resume-events")
     def resume_event(self, did):
@@ -508,6 +508,12 @@ class Handler(BaseHTTPRequestHandler):
     def goal_listeners(self, gid):
         return {"listeners": self.store.goal_listeners(gid, self.scope)}
 
+    @route("GET", "/api/listeners")
+    def all_listeners(self):
+        """Who hears what about each active goal and open decision, or those named (`?on=G-7,D-12`)."""
+        return {"subjects": self.store.all_listeners(
+            [x for x in self.qs.get("on", [""])[0].split(",") if x.strip()], self.scope)}
+
     # ------------------------------------------------------------------ sessions
 
     @route("GET", "/api/sessions")
@@ -546,7 +552,7 @@ class Handler(BaseHTTPRequestHandler):
         g = lambda k, d=None: self.qs.get(k, [d])[0]
         return self.store.watch([x for x in g("on", "").split(",") if x.strip()], _types(self.qs, ["*"]),
                                 int(g("after", 0) or 0), min(float(g("timeout", 60)), MAX_WAIT), self.actor,
-                                self.scope)
+                                self.scope, self.session)
 
     @route("GET", "/api/graph")
     def graph(self):
@@ -610,7 +616,8 @@ class Handler(BaseHTTPRequestHandler):
         g = lambda k, d=None: self.qs.get(k, [d])[0]
         evs = self.store.wait_events(
             int(g("after", 0)), g("decision"), _types(self.qs, None),
-            min(float(g("wait", 0)), MAX_WAIT), int(g("limit", 200)), self.scope, g("goal"), self.actor)
+            min(float(g("wait", 0)), MAX_WAIT), int(g("limit", 200)), self.scope, g("goal"), self.actor,
+            self.session)
         return {"events": evs, "cursor": evs[-1]["seq"] if evs else max(int(g("after", 0)), 0)}
 
     @route("GET", "/api/events/verify")

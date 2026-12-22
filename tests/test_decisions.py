@@ -589,6 +589,77 @@ class DecisionsTest(unittest.TestCase):
         poller = next(l for l in self.call("GET", f"/api/decisions/{d['id']}/listeners")["listeners"] if l["kind"] == "long-poll")
         self.assertFalse(poller["connected"])
 
+    def test_listeners_say_which_sessions_hear_what(self):
+        session = lambda sid, machine="mb": {"session_id": sid, "agent": "claude-code", "machine": machine, "cwd": "/w"}
+        hears = lambda sid: [(x["kind"], x.get("session_id"), x["events"]) for x in self.call(
+            "GET", f"/api/{'goals' if sid[0] == 'G' else 'decisions'}/{sid}/listeners")["listeners"]]
+        one = lambda sid, kind: next(x for x in self.call(
+            "GET", f"/api/listeners?on={sid}")["subjects"][0]["listeners"] if x["kind"] == kind)
+        gid = self.call("POST", "/api/goals", {"title": "Ship it", "steward": session("s1")}, expect=201)["id"]
+        did, alone = self.create(resume=session("s1"))["id"], self.create()["id"]
+        # The events are those that wake the session, so each of them does.
+        opened = ["decision.resolved", "decision.expired", "options.suggested", "attributes.requested", "decision.told",
+                  "dependency.edited"]
+        self.assertEqual(hears(did), [("requester", "s1", opened)])
+        self.assertEqual(hears(gid), [("steward", "s1", ["proof.agreed", "proof.passed", "proof.failed", "goal.told"])])
+        self.assertEqual(hears(alone), [])
+        self.assertFalse(one(did, "requester")["online"])
+        self.call("POST", "/api/resumer/heartbeat", {"machine": "mb", "pid": 1})
+        self.assertTrue(one(did, "requester")["online"])
+        # A wait of the same session's tells it the outcome instead; one of another session's changes nothing for it.
+        wait = self.call("POST", "/api/waits", {"on": [did, gid], "resume": session("s1")}, expect=201)["id"]
+        self.assertEqual(hears(did), [("requester", "s1", opened[2:]),
+                                      ("wait", "s1", ["decision.resolved", "decision.cancelled", "decision.expired"])])
+        self.assertEqual(one(did, "requester")["held"], {"wait": wait, "events": opened[:2]})
+        self.assertEqual(one(gid, "steward")["held"], {"wait": wait, "events": ["proof.passed"]})
+        self.assertEqual((one(gid, "wait")["events"], one(gid, "wait")["left"]),
+                         (["goal.achieved", "goal.abandoned"], [did, gid]))
+        self.call("POST", f"/api/waits/{wait}/cancel", {})
+        # A live wait is named by its session, and on each thing it waits for by the events that are about it.
+        req = urllib.request.Request(f"{self.base}/api/watch?on={did},{gid}&types=decision.told,goal.told&after=999999&timeout=2",
+                                     headers={"X-Actor": "codex", "X-Session": "s2"})
+        t = threading.Thread(target=lambda: urllib.request.urlopen(req).read(), daemon=True)
+        t.start(); time.sleep(0.3)
+        self.assertIn(("long-poll", "s2", ["decision.told"]), hears(did))
+        self.assertIn(("long-poll", "s2", ["goal.told"]), hears(gid))
+        t.join()
+        # Only what a resolution would tell can be kept from it.
+        self.assertTrue(one(did, "requester")["silenceable"])
+        self.assertFalse(one(did, "long-poll")["silenceable"])
+        # A webhook is listed where its events can happen; the overview leaves out the ones that hear everything.
+        self.call("POST", "/api/webhooks", {"url": "http://127.0.0.1:9/", "events": ["goal.*"]}, expect=201)
+        self.assertEqual(one(gid, "webhook")["events"], ["goal.*"])
+        self.assertNotIn("webhook", [k for k, *_ in hears(did)])
+        listed = {x["id"]: [y["kind"] for y in x["listeners"] if y["kind"] != "long-poll"]
+                  for x in self.call("GET", "/api/listeners")["subjects"]}
+        self.assertEqual(listed, {gid: ["steward"], did: ["requester"], alone: []})
+        # Once it's decided, a comment still wakes the session, and so does another choice. The overview has moved on.
+        self.call("POST", f"/api/decisions/{did}/resolve", {"selected": ["1"]}, actor="me")
+        self.assertEqual(hears(did)[0], ("requester", "s1", ["decision.resolved", "decision.told"]))
+        self.assertNotIn(did, [x["id"] for x in self.call("GET", "/api/listeners")["subjects"]])
+        out = subprocess.run([sys.executable, "-m", "decisions", "listeners", gid, alone], capture_output=True, text=True,
+                             env=os.environ | {"DECISIONS_URL": self.base, "PYTHONPATH": ROOT})
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertIn("claude-code session s1 on mb (its steward)\n      hears proof.agreed, ", out.stdout)
+        self.assertTrue(out.stdout.rstrip().endswith("nobody is listening"), out.stdout)
+
+    def test_a_standard_says_which_session_a_breach_starts(self):
+        gid = self.call("POST", "/api/goals", {"title": "Never behind", "kind": "standard", "steward": {
+            "session_id": "s1", "agent": "claude-code", "machine": "mb", "cwd": "/w"}}, expect=201)["id"]
+        listeners = lambda: [(x["kind"], x["events"]) for x in self.call("GET", f"/api/goals/{gid}/listeners")["listeners"]]
+        proof = self.call("PUT", f"/api/goals/{gid}/proof", {
+            "command": "./check.sh", "success": "It holds", "machine": "mb", "cwd": "/w",
+            "start": {"agent": "claude-code", "machine": "mb", "cwd": "/w", "on": ["breached", "notice"]}}, expect=200)["proof"]
+        # Nothing runs, so nothing starts, until the user has agreed to it. The steward isn't told of a breach.
+        steward = ("steward", ["proof.agreed", "goal.told"])
+        self.assertEqual(listeners(), [steward])
+        self.call("POST", f"/api/goals/{gid}/proof/agree", {"hash": proof["hash"], "start": proof["start"]}, actor="me")
+        self.assertEqual(listeners(), [steward, ("start", ["standard.notice", "standard.breached"])])
+        # While it's paused, nothing starts.
+        until = (datetime.now(timezone.utc) + timedelta(days=1)).isoformat(timespec="seconds").replace("+00:00", "Z")
+        self.call("POST", f"/api/goals/{gid}/pause/agree", {"until": until, "reason": "Maintenance"}, actor="me")
+        self.assertEqual(listeners(), [steward])
+
     def test_resolve_can_silence_listeners(self):
         mine, everyone = Receiver(), Receiver()
         self.call("POST", "/api/webhooks", {"url": everyone.url}, expect=201)
@@ -596,7 +667,7 @@ class DecisionsTest(unittest.TestCase):
                         resume={"session_id": "s1", "agent": "claude", "machine": "m", "cwd": "/"})
         hook = d["webhooks"][0]["id"]
         glob = next(l["id"] for l in self.call("GET", f"/api/decisions/{d['id']}/listeners")["listeners"]
-                    if l["scope"] == "global")
+                    if l.get("scope") == "global")
         self.call("POST", f"/api/decisions/{d['id']}/resolve", {"selected": ["1"]}, actor="me")
         self.assertTrue(mine.wait_for(1) and everyone.wait_for(1))
         self.call("POST", f"/api/decisions/{d['id']}/resume-events", {"status": "manual"}, actor="me")
@@ -971,7 +1042,7 @@ class DecisionsTest(unittest.TestCase):
             waiter = subprocess.Popen([sys.executable, "-m", "decisions", "wait", d5], env=env,
                                       stdout=subprocess.PIPE, text=True)
             for _ in range(50):
-                if self.call("GET", f"/api/decisions/{d5}/listeners")["listeners"]:
+                if any(x["kind"] == "long-poll" for x in self.call("GET", f"/api/decisions/{d5}/listeners")["listeners"]):
                     break
                 time.sleep(0.1)
             self.call("POST", f"/api/decisions/{d5}/resolve", {"selected": ["1"]}, actor="me")
@@ -1752,7 +1823,7 @@ class DecisionsTest(unittest.TestCase):
             waiter = subprocess.Popen([sys.executable, "-m", "decisions", "wait", did, "--on", "attributes.requested"],
                                       env=env, stdout=subprocess.DEVNULL)
             for _ in range(50):
-                if self.call("GET", f"/api/decisions/{did}/listeners")["listeners"]:
+                if any(x["kind"] == "long-poll" for x in self.call("GET", f"/api/decisions/{did}/listeners")["listeners"]):
                     break
                 time.sleep(0.1)
             self.call("POST", f"/api/decisions/{did}/attribute-requests", {"key": "warmth"}, actor="me", expect=201)
@@ -2044,7 +2115,7 @@ class DecisionsTest(unittest.TestCase):
                                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         waiter = wait(d1, d2, gid)
         for _ in range(50):
-            if self.call("GET", f"/api/decisions/{d1}/listeners")["listeners"]:
+            if any(x["kind"] == "long-poll" for x in self.call("GET", f"/api/decisions/{d1}/listeners")["listeners"]):
                 break
             time.sleep(0.1)
         # It's a live wait on each of them, which the resumer leaves to hear for itself.
@@ -2134,7 +2205,7 @@ class DecisionsTest(unittest.TestCase):
         waiter = subprocess.Popen([sys.executable, "-m", "decisions", "wait", a], env=env, stdout=subprocess.PIPE,
                                   stderr=subprocess.PIPE, text=True)
         for _ in range(50):
-            if self.call("GET", f"/api/decisions/{a}/listeners")["listeners"]:
+            if any(x["kind"] == "long-poll" for x in self.call("GET", f"/api/decisions/{a}/listeners")["listeners"]):
                 break
             time.sleep(0.1)
         out = run("edit", b, "-o", "Fleece", "--describe", "Warm when wet", "--attr", "price=500", "--drop-option", "sku-3")
@@ -2324,7 +2395,7 @@ class DecisionsTest(unittest.TestCase):
             waiter = subprocess.Popen([sys.executable, "-m", "decisions", "wait", did], env=env,
                                       stdout=subprocess.PIPE, text=True)
             for _ in range(50):
-                if self.call("GET", f"/api/decisions/{did}/listeners")["listeners"]:
+                if any(x["kind"] == "long-poll" for x in self.call("GET", f"/api/decisions/{did}/listeners")["listeners"]):
                     break
                 time.sleep(0.1)
             self.call("POST", f"/api/decisions/{did}/comments", {"text": "Bigger font"}, actor="me", expect=201)
@@ -4103,11 +4174,12 @@ class DecisionsTest(unittest.TestCase):
         self.assertEqual((g["status"], g["steward_state"]["trigger"], g["steward_state"]["failures"]),
                          ("achieved", "proof.passed", 0))
         # A session in `decide goal wait` is listed, so the resumer can leave it to hear the result itself.
-        self.assertEqual(self.call("GET", f"/api/goals/{gid}/listeners")["listeners"], [])
+        polls = lambda: [x for x in self.call("GET", f"/api/goals/{gid}/listeners")["listeners"] if x["kind"] == "long-poll"]
+        self.assertEqual(polls(), [])
         t = threading.Thread(target=self.call, args=("GET", f"/api/events?goal={gid}&types=proof.passed&after=999999&wait=2"),
                              kwargs={"actor": "claude-code"}, daemon=True)
         t.start(); time.sleep(0.3)
-        live = self.call("GET", f"/api/goals/{gid}/listeners")["listeners"]
+        live = polls()
         self.assertEqual((live[0]["actor"], live[0]["connected"], live[0]["events"]), ("claude-code", True, ["proof.passed"]))
         t.join()
         self.assertTrue(self.call("GET", "/api/events/verify")["ok"])

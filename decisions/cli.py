@@ -1781,6 +1781,37 @@ def cmd_sessions(args):
         print("no agent sessions yet")
 
 
+def _listener_line(x: dict, subject: str) -> str:
+    """One listener of a decision or goal: who it is, how it's reached, and the events it hears."""
+    if x["kind"] == "webhook":
+        who = f"webhook {x['url']}" + (" (hears every decision and goal)" if x["scope"] == "global" else "")
+    elif x["kind"] == "long-poll":
+        who = f"{x['actor']}{' session ' + x['session_id'] if x['session_id'] else ''}, waiting live"
+    else:
+        left = [y for y in x.get("left", []) if y != subject]
+        how = {"requester": "asked it", "steward": "its steward", "start": "started new each time",
+               "wait": f"{x.get('id')}, resumed once " + (f"{', '.join(left)} {'are' if len(left) > 1 else 'is'} settled too"
+                                                          if left else "this is settled")}[x["kind"]]
+        who = (f"{'a new ' if x['kind'] == 'start' else ''}{x['agent']} session"
+               f"{' ' + x['session_id'] if x['session_id'] else ''} on {x['machine']} ({how})"
+               + ("" if x["online"] else ", but the resumer there is offline"))
+    held = f"\n      with {x['held']['wait']} instead: {', '.join(x['held']['events'])}" if x.get("held") else ""
+    return f"  {who}\n      hears {', '.join(x['events'])}{held}"
+
+
+def cmd_listeners(args):
+    """Which sessions (and webhooks) hear which events about goals and decisions."""
+    q = "?on=" + urllib.parse.quote(",".join(args.id)) if args.id else ""
+    subjects = Client().call("GET", f"/api/listeners{q}")["subjects"]
+    if args.json:
+        return _print(subjects)
+    for s in subjects:
+        print(f"{s['id']}  [{s['status']}]  {s['title']}")
+        print("\n".join(_listener_line(x, s["id"]) for x in s["listeners"]) or "  nobody is listening")
+    if not subjects:
+        print("no active goals or open decisions")
+
+
 def cmd_feedback_list(args):
     q = urllib.parse.urlencode({"status": args.status} | ({"space": args.space} if args.space else {}))
     res = Client().call("GET", f"/api/feedback?{q}")
@@ -4104,6 +4135,12 @@ def _main(argv):
     s.add_argument("--limit", type=int, default=50)
     s.add_argument("--json", action="store_true")
     s.set_defaults(fn=cmd_sessions)
+
+    s = sub.add_parser("listeners", help="which sessions (and webhooks) hear which events about goals and decisions")
+    s.add_argument("id", nargs="*", help="decisions (D-12) and goals (G-7); default: every active goal and open decision, "
+                                         "without the webhooks that hear them all")
+    s.add_argument("--json", action="store_true")
+    s.set_defaults(fn=cmd_listeners)
 
     s = sub.add_parser("feedback", help="feedback on Decisions itself: bugs, improvements and feature requests")
     fsub = s.add_subparsers(dest="feedback_cmd", required=True)
