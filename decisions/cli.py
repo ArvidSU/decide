@@ -1505,6 +1505,7 @@ def _payload_env(payload: dict, payload_file: str) -> dict:
     res = d.get("resolution") or {}
     env = {
         "DECISION_EVENT": payload["event"]["type"],
+        "DECISION_COMMENT": (payload["event"].get("data") or {}).get("text", ""),
         "DECISION_DELIVERY_ID": payload["delivery"]["id"],
         "DECISION_ID": d.get("id", ""),
         "DECISION_TITLE": d.get("title", ""),
@@ -1666,6 +1667,8 @@ def cmd_watch(args):
         else:
             replay = " (already decided before watch started)" if payload["delivery"].get("replayed") else ""
             print(f"event: {payload['event']['type']}{replay}")
+            if payload["event"]["type"] in TOLD_EVENTS:
+                print(f"{payload['event']['actor']} commented, for you: {payload['event']['data']['text']}")
             print(_summary(payload["decision"]), flush=True)
 
     try:

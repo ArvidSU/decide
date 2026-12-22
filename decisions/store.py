@@ -1423,12 +1423,12 @@ class Store:
             (space, ts, decision_id, goal_id, etype, actor, canonical(data), prev_hash, digest),
         ).lastrowid
         if not etype.startswith("webhook."):
-            self._fanout(seq, ts, decision_id, space, etype, actor, data.get("silenced", ()), goal_id)
+            self._fanout(seq, ts, decision_id, space, etype, actor, data, goal_id)
         if etype in WAIT_SETTLING:
             self._settle_waits(decision_id or goal_id, etype, seq)
         return seq
 
-    def _fanout(self, seq, ts, decision_id, space, etype, actor, silenced=(), goal_id=None):
+    def _fanout(self, seq, ts, decision_id, space, etype, actor, data, goal_id=None):
         subs = self.conn.execute(
             "SELECT * FROM subscriptions WHERE active=1 AND (decision_id=? OR "
             "(decision_id IS NULL AND (space IS NULL OR space=?)))",
@@ -1436,19 +1436,20 @@ class Store:
         ).fetchall()
         snapshot = goal = None
         for sub in subs:
-            if sub["id"] in silenced or not event_matches(json.loads(sub["events"]), etype):
+            if sub["id"] in data.get("silenced", ()) or not event_matches(json.loads(sub["events"]), etype):
                 continue
             if snapshot is None and decision_id:
                 snapshot = self._decision_dict(decision_id)
             if goal is None and goal_id:
                 goal = self._goal_dict(goal_id)
-            self._enqueue(sub, seq, ts, decision_id, etype, actor, snapshot, goal=goal)
+            self._enqueue(sub, seq, ts, decision_id, etype, actor, snapshot, goal=goal,
+                          text=data.get("text") if etype in TOLD_EVENTS + QUIET_EVENTS else None)
 
-    def _enqueue(self, sub, seq, ts, decision_id, etype, actor, snapshot, replayed=False, goal=None):
+    def _enqueue(self, sub, seq, ts, decision_id, etype, actor, snapshot, replayed=False, goal=None, text=None):
         require_ack = self.cfg.webhook_require_ack if sub["require_ack"] is None else bool(sub["require_ack"])
         delivery_id = "dlv_" + secrets.token_hex(8)
         payload = {
-            "event": {"seq": seq, "type": etype, "ts": ts, "actor": actor},
+            "event": {"seq": seq, "type": etype, "ts": ts, "actor": actor} | ({"data": {"text": text}} if text else {}),
             "delivery": {
                 "id": delivery_id,
                 "subscription_id": sub["id"],

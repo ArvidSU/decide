@@ -2550,6 +2550,7 @@ class DecisionsTest(unittest.TestCase):
         self.assertTrue(everything.wait_for(1))
         time.sleep(0.5)
         self.assertEqual([json.loads(b)["event"]["type"] for _, b in everything.received], ["decision.told"])
+        self.assertEqual(json.loads(everything.received[0][1])["event"]["data"], {"text": "Less text, please"})
         # A live wait wakes on a comment for the agent by default, not on a quiet one.
         cursor = told["seq"]
         res = self.call("GET", f"/api/decisions/{did}/wait?timeout=0.5&after={cursor}")
@@ -2719,6 +2720,21 @@ class DecisionsTest(unittest.TestCase):
         said = cli._goal_resume_prompt(self.call("GET", f"/api/goals/{gid}"))
         self.assertIn("The goal is abandoned", said)
         self.assertNotIn("decide goal ready", said)
+
+    def test_decide_watch_prints_the_comment_it_was_sent(self):
+        did = self.create()["id"]
+        env = os.environ | {"DECISIONS_URL": self.base, "PYTHONPATH": ROOT}
+        watch = subprocess.Popen([sys.executable, "-m", "decisions", "watch", did], env=env, cwd=self.tmp,
+                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        try:
+            watch.stderr.readline()  # the webhook is registered
+            self.call("POST", f"/api/decisions/{did}/comments", {"text": "Less text"}, actor="me", expect=201)
+            out = watch.communicate(timeout=15)[0]
+        finally:
+            watch.kill()
+        self.assertIn("event: decision.told\nme commented, for you: Less text\n", out)
+        self.assertEqual(cli._payload_env({"event": {"type": "decision.told", "data": {"text": "hi"}},
+                                           "delivery": {"id": "d"}}, "f")["DECISION_COMMENT"], "hi")
 
     # ---------------------------------------------------------------- dependencies
 

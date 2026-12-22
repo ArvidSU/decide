@@ -172,7 +172,7 @@ so its origin is recognized. Cross-origin browser integrations are not supported
 
 ### Webhooks
 
-Subscription: `{url, secret?, events?, require_ack?, max_attempts?, refire_interval?}`. Default events: `decision.resolved`, `decision.reopened`, `decision.cancelled`, `decision.expired`, `attributes.requested`, `options.suggested`, `decision.told`, `goal.told`, `dependency.edited`. Use `["*"]` or `["decision.*"]` for more, e.g. `decision.unblocked` (what it waited on is settled) and `dependency.changed` (something it depends on was reopened or decided again). Global webhooks can also hear `goal.*` and `proof.*` (e.g. `proof.requested`, to run a proof somewhere a resumer doesn't); those payloads carry the goal as `goal` and `decision: null`. If you omit `secret`, one is generated; it is returned only in the creating response.
+Subscription: `{url, secret?, events?, require_ack?, max_attempts?, refire_interval?}`. Default events: `decision.resolved`, `decision.reopened`, `decision.cancelled`, `decision.expired`, `attributes.requested`, `options.suggested`, `decision.told`, `goal.told`, `dependency.edited`. Use `["*"]` or `["decision.*"]` for more, e.g. `decision.unblocked` (what it waited on is settled) and `dependency.changed` (something it depends on was reopened or decided again). Global webhooks can also hear `goal.*` and `proof.*` (e.g. `proof.requested`, to run a proof somewhere a resumer doesn't); those payloads carry the goal as `goal` and `decision: null`. A comment's event (`decision.told`, `goal.told`) carries its words as `event.data.text`, which `decide watch` prints and `--exec` commands get as `DECISION_COMMENT`. If you omit `secret`, one is generated; it is returned only in the creating response.
 
 ```http
 POST <your url>
@@ -181,7 +181,7 @@ X-Decisions-Delivery: dlv_…
 X-Decisions-Attempt: 1
 X-Decisions-Signature: sha256=<hex HMAC-SHA256(secret, raw body)>
 
-{"event": {"seq", "type", "ts", "actor"},
+{"event": {"seq", "type", "ts", "actor", "data"?: {"text"}},
  "delivery": {"id", "subscription_id", "require_ack", "ack_url"},
  "decision": { …full decision snapshot at event time… }}
 ```
