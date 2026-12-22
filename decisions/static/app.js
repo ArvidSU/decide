@@ -1062,6 +1062,7 @@ function sessionEventText(e) {
     case "wait.done": return `noted that everything <strong>${esc(x.wait)}</strong> waits for is settled, the last by ${subjectLinks([x.by])}`;
     case "wait.cancelled": return `called off <strong>${esc(x.wait)}</strong>${quote(x.note)}`;
     case "feedback.sent": return `sent feedback <a href="/feedback#${esc(x.feedback.id)}" data-nav>${esc(x.feedback.id)}</a>: ${esc(x.feedback.title)}`;
+    case "feedback.updated": return `marked feedback <a href="/feedback#${esc(x.id)}" data-nav>${esc(x.id)}</a> ${esc(x.status[1])}${quote(x.note)}`;
     case "feedback.asked": return "asked the session for feedback on Decisions";
     case "feedback.ask_finished": return "finished asking the session for feedback";
     case "feedback.ask_failed": return `couldn't ask the session for feedback${quote(x.error)}`;
@@ -1079,7 +1080,7 @@ function sessionEventHtml(e, s) {
     text = goalEventText(e); ic = goalEventIcon(e); tone = goalEventTone(e);
   } else {
     text = sessionEventText(e);
-    ic = { "wait.created": "clock", "wait.done": "check", "wait.cancelled": "ban", "feedback.sent": "message" }[e.type] || EVENT_ICONS[e.type] || "sparkle";
+    ic = { "wait.created": "clock", "wait.done": "check", "wait.cancelled": "ban", "feedback.sent": "message", "feedback.updated": "message" }[e.type] || EVENT_ICONS[e.type] || "sparkle";
     tone = e.type === "resume.failed" || e.type === "feedback.ask_failed" ? "bad" : "";
   }
   const title = about && (s.decisions.find((y) => y.id === about) || s.goals.find((y) => y.id === about))?.title;

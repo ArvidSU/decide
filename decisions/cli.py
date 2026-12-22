@@ -1803,7 +1803,11 @@ def cmd_session(args):
     if s.get("history"):
         print("\nHistory, newest first:")
         for e in s["history"]:
-            print(f"  {_until(e['ts']):>10}  {e['decision_id'] or e['goal_id'] or e['data'].get('wait') or '':>6}  "
+            x = e["data"]
+            # A wait's or feedback's event has no decision or goal of its own.
+            about = (e["decision_id"] or e["goal_id"] or x.get("wait")
+                     or (x.get("feedback", {}).get("id") or x.get("id") if e["type"].startswith("feedback.") else ""))
+            print(f"  {_until(e['ts']):>10}  {about or '':>6}  "
                   f"{e['type']:<22} {e['actor']}")
 
 

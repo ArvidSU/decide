@@ -4286,13 +4286,15 @@ class Store:
         spaces = sorted({r["space"] for part in rows.values() for r in part})
         dids, gids = [d["id"] for d in decisions], [g["id"] for g in goals]
         wids = [w["id"] for w in waits]
+        fids = [r["id"] for r in rows.get("feedback", [])]
         marks = lambda xs: ",".join("?" * len(xs)) or "NULL"
         # Waits and feedback have no column in `events`: their events name them in their data.
         where = (f"(decision_id IN ({marks(dids)}) OR goal_id IN ({marks(gids)}) OR (decision_id IS NULL AND "
                  f"goal_id IS NULL AND (json_extract(data, '$.wait') IN ({marks(wids)}) OR (type='feedback.sent' AND "
-                 "json_extract(data, '$.feedback.session.session_id')=?) OR (type LIKE 'feedback.ask%' AND "
+                 "json_extract(data, '$.feedback.session.session_id')=?) OR (type='feedback.updated' AND "
+                 f"json_extract(data, '$.id') IN ({marks(fids)})) OR (type LIKE 'feedback.ask%' AND "
                  "json_extract(data, '$.session_id')=?))))")
-        args = (*dids, *gids, *wids, sid, sid)
+        args = (*dids, *gids, *wids, sid, *fids, sid)
         first, last, count = self.conn.execute(f"SELECT MIN(ts), MAX(ts), COUNT(*) FROM events WHERE {where}",
                                                args).fetchone()
         resumes = self.conn.execute(f"SELECT COUNT(*) FROM events WHERE {where} AND type IN "
