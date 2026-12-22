@@ -476,6 +476,22 @@ class Handler(BaseHTTPRequestHandler):
     def report_condition(self, gid):
         return 201, self.store.report_condition(gid, self._body(), self.actor, self.scope)
 
+    @route("POST", "/api/goals/([^/]+)/pause")
+    def ask_pause(self, gid):
+        return 201, self.store.ask_pause(gid, self._body(), self.actor, self.scope)
+
+    @route("POST", "/api/goals/([^/]+)/pause/agree")
+    def agree_pause(self, gid):
+        return self.store.agree_pause(gid, self._body(), self.actor, self.scope)
+
+    @route("DELETE", "/api/goals/([^/]+)/pause/asked")
+    def decline_pause(self, gid):
+        return self.store.decline_pause(gid, self.actor, self.scope)
+
+    @route("DELETE", "/api/goals/([^/]+)/pause")
+    def end_pause(self, gid):
+        return self.store.end_pause(gid, self.actor, self.scope)
+
     @route("POST", "/api/goals/([^/]+)/standard/start")
     def record_start(self, gid):
         return 201, self.store.record_start(gid, self._body(), self.actor, self.scope)

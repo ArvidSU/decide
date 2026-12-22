@@ -917,7 +917,7 @@ table.plain { width: 100%; border-collapse: collapse; font-size: 13px; margin-to
 .gi.cond-holding { color: var(--good); }
 .gi.cond-notice { color: var(--warn); }
 .gi.cond-breached { color: var(--bad); }
-.gi.cond-unchecked { color: var(--faint); }
+.gi.cond-unchecked, .gi.cond-paused { color: var(--faint); }
 .status.retired { background: var(--sunken); color: var(--muted); }
 .chip.kind { background: var(--sunken); color: var(--muted); }
 .status.active { background: var(--accent-soft); color: var(--accent); }

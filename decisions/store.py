@@ -141,7 +141,10 @@ CREATE TABLE IF NOT EXISTS goals (
   checked_at TEXT,
   -- The agent session that tends the goal, as a decision's `resume`: it's woken when the user agrees to the proof,
   -- with how the proof went, and with their comments. `appointed`: the user asked for a new session to be it.
-  steward TEXT
+  steward TEXT,
+  -- A standard's pause, {now?, asked?}: `now` {until, reason, by, at, asked_by?} is the one in effect, which the user
+  -- agreed to: until then it isn't checked. `asked` {until, reason, by, at} is one an agent asks for. NULL: neither.
+  pause TEXT
 );
 CREATE INDEX IF NOT EXISTS goals_by_space ON goals(space, status);
 
@@ -303,7 +306,7 @@ CREATE INDEX IF NOT EXISTS waits_by_status ON waits(status);
 
 # The version of SCHEMA. Each database records the version it's at in `PRAGMA user_version`.
 # Changing SCHEMA means adding one to this and a migration below.
-SCHEMA_VERSION = 12
+SCHEMA_VERSION = 13
 
 # The accents a space can have. The GUI has the shades of each (app.css, `[data-accent]`).
 SPACE_COLORS = ("indigo", "teal", "orange", "pink", "green", "purple", "blue", "slate")
@@ -443,6 +446,14 @@ def _stewards(conn):
 
 MIGRATIONS[12] = _stewards
 
+
+def _pauses(conn):
+    """13: a standard can be paused for a limited time. The standards there are, aren't."""
+    conn.execute("ALTER TABLE goals ADD COLUMN pause TEXT")
+
+
+MIGRATIONS[13] = _pauses
+
 DEFAULT_WEBHOOK_EVENTS = [
     "decision.resolved",
     "decision.reopened",
@@ -501,6 +512,18 @@ CONDITIONS = ("unchecked", "holding", "notice", "breached")
 CHECKED = CONDITIONS[1:]
 CONDITION_EVENTS = tuple(f"standard.{c}" for c in CONDITIONS)
 NOTICE_EXIT = 3
+# A standard can be paused, for maintenance or a known cause: until a time the user agreed to, it isn't checked, a
+# missed check isn't a breach, and no session starts for it. It never counts as holding meanwhile: it keeps the
+# condition its last check found, and says that it's paused. A pause always ends, at most this long (seconds) after
+# it was agreed to, and can be agreed on again. When it ends the standard is `unchecked`, so its check runs at
+# once and what it finds is a change of condition: a breach then starts a session like any other.
+# `standard.pause_asked`: an agent asks for one {until, reason}. `standard.paused`: one takes effect, because
+# somebody else agreed {until, reason, asked_by?, was_until?}. `standard.pause_declined`: what was asked for is
+# dropped (`expired`: nobody agreed before its end). `standard.unpaused`: the pause ended {until, early | expired |
+# because}.
+MAX_PAUSE = 30 * 86400
+MAX_PAUSE_REASON = 500
+PAUSE_EVENTS = ("standard.pause_asked", "standard.paused", "standard.pause_declined", "standard.unpaused")
 # A standard's check runs at most this often (seconds), and once a day unless it says otherwise.
 MIN_CHECK_EVERY = 3600
 CHECK_EVERY = 86400
@@ -2861,22 +2884,29 @@ class Store:
         check = check if check and proof and check.get("hash") == proof["hash"] else None
         every = proof and proof.get("every")
         overdue = False
-        if row["status"] == "active" and proof and proof["agreed"] and every:
+        pause = self._pause(row) if row["status"] == "active" else {}
+        paused = pause.get("now")
+        if row["status"] == "active" and proof and proof["agreed"] and every and not paused:
             # Half an interval late, and as long as the check itself may take.
             grace = every * 0.5 + 600 + proof["timeout"]
             since = self._watched_since(gid, row, proof)
             # Right after the server starts it hasn't heard from the resumers yet.
             heard = check or time.time() - self.started > 300
             overdue = bool(heard and (datetime.now(timezone.utc) - since).total_seconds() > every + grace)
+        start = self._start_state(gid, row, proof, last)
+        if paused and start["status"] == "due":  # no session starts for a paused standard
+            start = {"status": "none"}
+        # While `paused`, `condition` is what the last check before the pause found, not what holds now.
         return {"condition": row["condition"], "since": last and last["ts"],
                 "changed": last and {"seq": last["seq"], "at": last["ts"], "by": last["actor"],
                                      "data": json.loads(last["data"])},
-                "check": check, "overdue": overdue, "start": self._start_state(gid, row, proof, last)}
+                "check": check, "overdue": overdue, "start": start,
+                "paused": paused, "pause_asked": pause.get("asked")}
 
     def _watched_since(self, gid: str, row, proof: dict) -> datetime:
-        """When a standard's next check is counted from: the latest one, or when it was agreed on or made active
-        again, if that's later."""
-        back = self._latest(gid, ("goal.reactivated",))
+        """When a standard's next check is counted from: the latest one, or when it was agreed on, made active
+        again or last unpaused, if that's later."""
+        back = self._latest(gid, ("goal.reactivated", "standard.unpaused"))
         return max(parse_ts(t) for t in (proof["agreed"]["at"], row["checked_at"], back and back["ts"]) if t)
 
     def breach_overdue(self) -> list[str]:
@@ -3011,6 +3041,9 @@ class Store:
                 raise ApiError(409, f"{gid} is {row['status']}: it isn't checked any more")
             if not proof["agreed"] or body.get("hash") != proof["hash"]:
                 raise ApiError(409, f"{gid}'s check that ran isn't the one agreed on now ({proof['hash'][:12]})")
+            if paused := self._pause(row).get("now"):
+                raise ApiError(409, f"{gid} is paused until {paused['until']}: it isn't checked meanwhile, and what a "
+                                    "check found isn't recorded")
             clip = {"output_tail": 4000, "error": 1000}
             data = {"hash": proof["hash"], "checks": checks} | {
                 k: (body[k][-clip[k]:] if k in clip and isinstance(body[k], str) else body[k])
@@ -3064,6 +3097,136 @@ class Store:
             self._event(None, "standard.started" if status == "started" else "standard.start_failed", actor, data,
                         goal_id=gid)
             return self._goal_dict(gid)
+
+    # ------------------------------------------------------------------ pausing a standard
+
+    @staticmethod
+    def _pause(row) -> dict:
+        return json.loads(row["pause"]) if row["pause"] else {}
+
+    def _write_pause(self, gid: str, pause: dict):
+        self.conn.execute("UPDATE goals SET pause=?, updated_at=? WHERE id=?",
+                          (canonical(pause) if pause else None, now_iso(), gid))
+
+    def _pause_terms(self, gid: str, scope: Scope, body: dict) -> tuple:
+        """The standard's row and the `until` and `reason` of a pause for it. Both are required: a pause that
+        nothing ends is a standard nobody checks, which looks like one that's fine."""
+        until, reason = parse_ts(body.get("until")), (_opt_type(body, "reason", str) or "").strip()
+        left = until and (until - datetime.now(timezone.utc)).total_seconds()
+        if not until or left <= 0:
+            raise ApiError(400, "until is required: the time, still to come, at which the pause ends by itself")
+        if left > MAX_PAUSE + 60:
+            raise ApiError(400, f"a pause lasts at most {duration_words(MAX_PAUSE)}, and can be agreed on again then: "
+                                "a standard that isn't to be kept any longer is retired instead")
+        if not reason:
+            raise ApiError(400, "reason is required: why it isn't worth checking until then")
+        if len(reason) > MAX_PAUSE_REASON:
+            raise ApiError(400, f"reason is at most {MAX_PAUSE_REASON} characters")
+        row = self._goal_row(gid, scope)
+        if row["kind"] != "standard":
+            raise ApiError(409, f"{gid} is an outcome: only a standard is checked on a schedule, and can be paused")
+        if row["status"] != "active":
+            raise ApiError(409, f"{gid} is {row['status']}: it isn't checked any more")
+        proof = self._proof_view(gid, row)
+        if not self._pause(row).get("now") and not (proof and proof["agreed"]):
+            raise ApiError(409, f"{gid} has no check that's agreed on, so it isn't checked and starts no sessions: "
+                                "there's nothing to pause")
+        return row, iso(until), reason
+
+    def ask_pause(self, raw_id: str, body: dict, actor: str, scope: Scope = ALL) -> dict:
+        """Ask for the standard to be paused `until` a time, for a `reason` (`standard.pause_asked`). Nothing
+        changes until somebody else agrees: a pause hides breaches, so it's the user's to decide. While it's paused
+        already, this asks for another end. Asking again replaces what was asked for."""
+        gid = norm_goal_id(raw_id)
+        with self.tx():
+            row, until, reason = self._pause_terms(gid, scope, body)
+            pause = self._pause(row)
+            asked = pause.get("asked") or {}
+            if (asked.get("until"), asked.get("reason"), asked.get("by")) != (until, reason, actor):
+                self._write_pause(gid, pause | {"asked": {"until": until, "reason": reason, "by": actor, "at": now_iso()}})
+                self._event(None, "standard.pause_asked", actor, {"until": until, "reason": reason}, goal_id=gid)
+            return self._goal_dict(gid)
+
+    def agree_pause(self, raw_id: str, body: dict, actor: str, scope: Scope = ALL) -> dict:
+        """Pause the standard `until` a time, for a `reason` (`standard.paused`): the terms the caller looked at,
+        whether an agent asked for them or they're the caller's own. Whoever asked for a pause can't be the one to
+        agree to it. Agreeing while it's paused gives the pause another end. What was asked for is settled by it."""
+        gid = norm_goal_id(raw_id)
+        with self.tx():
+            row, until, reason = self._pause_terms(gid, scope, body)
+            pause = self._pause(row)
+            asked, was = pause.get("asked"), pause.get("now")
+            if asked and asked["by"] == actor:
+                raise ApiError(403, f"{actor} asked for this pause, so someone else has to agree to it: it takes "
+                                    f"effect when the user agrees on {self.cfg.public_url}/g/{gid}")
+            now = {"until": until, "reason": reason, "by": actor, "at": now_iso()} | (
+                {"asked_by": asked["by"]} if asked and (asked["until"], asked["reason"]) == (until, reason) else {})
+            self._write_pause(gid, {"now": now})
+            self._event(None, "standard.paused", actor, {k: now[k] for k in ("until", "reason", "asked_by") if k in now}
+                        | ({"was_until": was["until"]} if was else {}), goal_id=gid)
+            return self._goal_dict(gid)
+
+    def decline_pause(self, raw_id: str, actor: str, scope: Scope = ALL) -> dict:
+        """Drop the pause that was asked for (`standard.pause_declined`): the user declines it, or the agent that
+        asked takes it back. A pause in effect stays."""
+        gid = norm_goal_id(raw_id)
+        with self.tx():
+            row = self._goal_row(gid, scope)
+            if not self._pause(row).get("asked"):
+                raise ApiError(409, f"nobody is asking for {gid} to be paused")
+            self._decline(gid, row, actor, {})
+            return self._goal_dict(gid)
+
+    def _decline(self, gid: str, row, actor: str, why: dict):
+        pause = self._pause(row)
+        asked = pause.pop("asked")
+        self._write_pause(gid, pause)
+        self._event(None, "standard.pause_declined", actor, {k: asked[k] for k in ("until", "reason", "by")} | why,
+                    goal_id=gid)
+
+    def end_pause(self, raw_id: str, actor: str, scope: Scope = ALL) -> dict:
+        """End the standard's pause before its time (`standard.unpaused`, `early`), which anybody may: it's checked
+        again. With it goes a pause that was asked for; when that's all there is, this drops it."""
+        gid = norm_goal_id(raw_id)
+        with self.tx():
+            row = self._goal_row(gid, scope)
+            pause = self._pause(row)
+            if not pause:
+                raise ApiError(409, f"{gid} isn't paused, and nobody is asking for it to be")
+            if pause.get("now"):
+                self._unpause(gid, row, actor, {"early": True})
+            else:
+                self._decline(gid, row, actor, {})
+            return self._goal_dict(gid)
+
+    def _unpause(self, gid: str, row, actor: str, why: dict):
+        """End the pause in effect, and what was asked for with it. The standard is `unchecked` from here: what
+        its last check found is from before the pause, so its resumer checks it at once, and a breach it finds is a
+        new one, which starts a session by the usual rules."""
+        pause = self._pause(row)
+        self._write_pause(gid, {})
+        self._event(None, "standard.unpaused", actor, {"until": pause["now"]["until"]} | why, goal_id=gid)
+        if row["kind"] == "standard" and row["status"] == "active":
+            self._set_condition(gid, row, "unchecked", actor, {"unpaused": True})
+
+    def end_pauses(self) -> list[str]:
+        """End the pauses whose time has come, and those of standards that were retired meanwhile; drop the pauses
+        asked for that nobody agreed to before their end: without an answer there's no pause. Returns the standards
+        that are checked again."""
+        ended, now = [], datetime.now(timezone.utc)
+        with self.tx():
+            for row in self.conn.execute("SELECT * FROM goals WHERE pause IS NOT NULL ORDER BY num").fetchall():
+                gid, pause = row["id"], self._pause(row)
+                kept = row["kind"] == "standard" and row["status"] == "active"
+                if (asked := pause.get("asked")) and (not kept or parse_ts(asked["until"]) <= now):
+                    self._decline(gid, row, DEADLINE_ACTOR, {"expired": True} if kept else {"because": row["status"]})
+                    del pause["asked"]
+                if pause.get("now") and (not kept or parse_ts(pause["now"]["until"]) <= now):
+                    row = self._goal_row(gid)
+                    self._unpause(gid, row, DEADLINE_ACTOR, {"expired": True} if kept else {"because": row["status"]})
+                    if kept:
+                        ended.append(gid)
+        return ended
 
     @staticmethod
     def _outcome_only(row):
@@ -3323,6 +3486,7 @@ class Store:
             history = self._history({d for d in decisions if d in keep})
             nodes = [{"id": g, "kind": "goal", "space": r["space"], "title": r["title"], "status": r["status"]}
                      | ({"condition": r["condition"]} if r["kind"] == "standard" else {})
+                     | ({"paused": True} if r["status"] == "active" and self._pause(r).get("now") else {})
                      for g, r in goals.items() if g in keep]
             nodes += [{"id": d, "kind": "decision", "space": r["space"], "title": r["title"], "status": r["status"],
                        "outcome": self._outcome(r), "changed": len(history[d]["turns"]),

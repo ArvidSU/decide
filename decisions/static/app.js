@@ -205,20 +205,21 @@ const isWaiting = (d) => d.status === "open" && !!d.waiting_on?.length;
 const actionable = (d) => d.status === "open" && !isWaiting(d);
 // What a goal's proof waits on you for, as a decision does: "agree" (you haven't agreed on it, or it changed since
 // you did), "prove" (agreed on, and the agent flagged the goal ready: "Prove it" works), "judge" (a judged proof's
-// result waits for your verdict), or "" for nothing.
+// result waits for your verdict), "pause" (an agent asks to pause the standard for a time), or "" for nothing.
 function proofWaiting(g) {
   const p = g.proof;
   if (g.status !== "active" || !p) return "";
   // You said it's the wrong proof: the agent proposes it anew before there's anything to agree on.
-  return p.awaiting_verdict ? "judge" : !p.agreed ? (p.wrong_proof ? "" : "agree") : p.ready && !p.busy && !p.proved ? "prove" : "";
+  return p.awaiting_verdict ? "judge" : !p.agreed ? (p.wrong_proof ? "" : "agree") : p.ready && !p.busy && !p.proved ? "prove" : g.standard?.pause_asked ? "pause" : "";
 }
-const proofSince = (g) => ({ agree: g.proof.proposed_at, judge: g.proof.verdict_since }[proofWaiting(g)] || g.proof.ready_at);
+const proofSince = (g) => ({ agree: g.proof.proposed_at, judge: g.proof.verdict_since, pause: g.standard?.pause_asked?.at }[proofWaiting(g)] || g.proof.ready_at);
 const byProofSince = (a, b) => proofSince(a).localeCompare(proofSince(b));
-const PROOF_WAITING = { agree: "proof to agree on", prove: "ready to prove", judge: "waiting for your verdict" };
+const PROOF_WAITING = { agree: "proof to agree on", prove: "ready to prove", judge: "waiting for your verdict", pause: "pause to agree to" };
 const PROOF_ATTENTION = {
   agree: ["Proof to agree on", "The agent starts once you agree on how the goal is proved"],
   prove: ["Ready to prove", "The agent flagged the goal as achieved: run the proof"],
   judge: ["Verdict to give", "Look at the result and say whether it's what you agreed on"],
+  pause: ["Pause to agree to", "An agent asks to pause the standard for a time: it wouldn't be checked until then"],
 };
 
 // Errors stay until dismissed; actions are [{label, run}] (`undo` is shorthand for one "Undo" action).
@@ -845,7 +846,7 @@ function renderSidebar() {
       <div class="dl-meta"><span class="dl-id">${esc(g.id)}</span>
         ${multiSpace() && !S.space ? `${sep}<span class="dl-space">${spaceDot(g.space)}${esc(g.space)}</span>` : ""}
         ${sep}<span class="dl-source">${PROOF_WAITING[proofWaiting(g)]}</span>
-        <span class="dl-due" title="${{ agree: "Proposed", judge: "Waiting for your verdict since" }[proofWaiting(g)] || "Flagged ready"} ${esc(fullTime(proofSince(g)))}">${ago(proofSince(g))}</span>
+        <span class="dl-due" title="${{ agree: "Proposed", judge: "Waiting for your verdict since", pause: "Asked for" }[proofWaiting(g)] || "Flagged ready"} ${esc(fullTime(proofSince(g)))}">${ago(proofSince(g))}</span>
       </div></a>`;
   }).join("");
   setHtml($("#decision-list"), items.length || proofItems.length ? proofRows + items.map((d) => {
@@ -2263,11 +2264,14 @@ function activityHtml(d) {
 
 const GOAL_STATUS = { active: "Active", achieved: "Achieved", abandoned: "Abandoned", retired: "Retired" };
 // A standard's condition: what to call it, its icon, and its tone.
-const CONDITION = { unchecked: ["Unchecked", "help", "waiting"], holding: ["Holding", "check-circle", "ok"], notice: ["Notice", "eye", "warn"], breached: ["Breached", "ban", "bad"] };
+const CONDITION = { unchecked: ["Unchecked", "help", "waiting"], holding: ["Holding", "check-circle", "ok"], notice: ["Notice", "eye", "warn"], breached: ["Breached", "ban", "bad"], paused: ["Paused", "clock", "waiting"] };
+// What to show a standard as: a paused one isn't checked, so it never shows as what its last check found.
+const condOf = (g) => g.condition && g.status === "active" && (g.paused || g.standard?.paused) ? "paused" : g.condition;
+const whenWords = (iso) => new Date(iso).toLocaleString([], { weekday: "short", day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" });
 // An active standard is colored by its condition, and drawn with a shield: it's kept, not achieved.
 const goalIcon = (g, size = 14) => {
-  const cond = g.condition && g.status === "active" ? ` cond-${esc(g.condition)}` : "";
-  const what = g.condition ? `${GOAL_STATUS[g.status] || g.status} standard${cond ? `, ${CONDITION[g.condition][0].toLowerCase()}` : ""}` : `${GOAL_STATUS[g.status] || g.status} goal`;
+  const cond = g.condition && g.status === "active" ? ` cond-${esc(condOf(g))}` : "";
+  const what = g.condition ? `${GOAL_STATUS[g.status] || g.status} standard${cond ? `, ${CONDITION[condOf(g)][0].toLowerCase()}` : ""}` : `${GOAL_STATUS[g.status] || g.status} goal`;
   return `<span class="gi ${esc(g.status)}${cond}" aria-label="${esc(what)}">${icon(g.condition ? "shield" : "target", size)}</span>`;
 };
 const everyWords = (s) => { for (const [u, n] of [["week", 604800], ["day", 86400], ["hour", 3600], ["minute", 60]]) if (s % n === 0) return s === n ? `every ${u}` : `every ${s / n} ${u}s`; return `every ${s} seconds`; };
@@ -2423,10 +2427,10 @@ const num = (id) => Number(String(id).replace(/\D/g, ""));
 function mapNodeHtml(n, p, focus, tray = []) {
   const goal = n.kind === "goal";
   const kept = goal && n.condition && n.status === "active";
-  const sub = goal ? (kept ? CONDITION[n.condition][0] : n.status === "active" ? "" : GOAL_STATUS[n.status])
+  const sub = goal ? (kept ? CONDITION[condOf(n)][0] : n.status === "active" ? "" : GOAL_STATUS[n.status])
     : n.status === "resolved" ? `→ ${n.outcome.join(", ")}`
     : isWaiting(n) ? `after ${n.waiting_on.join(", ")}` : n.status === "open" ? "Undecided" : n.status[0].toUpperCase() + n.status.slice(1);
-  const cls = `${n.kind} ${esc(n.status)} ${kept ? `cond-${esc(n.condition)}` : ""} ${n.id === focus ? "focus" : ""} ${n.context ? "context" : ""}`;
+  const cls = `${n.kind} ${esc(n.status)} ${kept ? `cond-${esc(condOf(n))}` : ""} ${n.id === focus ? "focus" : ""} ${n.context ? "context" : ""}`;
   const attrs = `href="/${goal ? "g" : "d"}/${esc(n.id)}" data-nav draggable="false" title="${esc(`${n.id}: ${n.title}${n.context ? " (doesn't have the tag: shown because what does leads up to it)" : ""}`)}"`;
   const inner = `<span class="mn-top">${goal ? icon(n.condition ? "shield" : "target", 12) : statusIcon(n, 12)}<span>${goal ? (n.condition ? "Standard " : "Goal ") : ""}${esc(n.id)}</span>
       ${n.changed ? `<span class="mn-changed" title="Changed its mind ${n.changed} time${n.changed > 1 ? "s" : ""}">${icon("rotate", 11)}${n.changed}</span>` : ""}</span>
@@ -2688,7 +2692,7 @@ function goalTreeHtml(goals) {
     const n = g.decisions;
     const kids = under(g.id);
     return `<li><a href="/g/${esc(g.id)}" data-nav class="gt-row ${esc(g.status)}">${goalIcon(g)}<span class="gt-id">${esc(g.id)}</span><span class="gt-title">${esc(g.title)}</span>
-      <span class="gt-meta">${g.status !== "active" ? `${GOAL_STATUS[g.status]} · ` : g.condition ? `${CONDITION[g.condition][0]} · ` : ""}${n.total ? `${n.total} decision${n.total === 1 ? "" : "s"}${n.open ? `, ${n.open} open` : ""}` : "no decisions yet"}</span></a>
+      <span class="gt-meta">${g.status !== "active" ? `${GOAL_STATUS[g.status]} · ` : g.condition ? `${CONDITION[condOf(g)][0]} · ` : ""}${n.total ? `${n.total} decision${n.total === 1 ? "" : "s"}${n.open ? `, ${n.open} open` : ""}` : "no decisions yet"}</span></a>
       ${kids.length ? `<ul>${kids.map(row).join("")}</ul>` : ""}</li>`;
   };
   return `<ul class="goal-tree">${under(null).map(row).join("")}</ul>`;
@@ -2824,6 +2828,7 @@ function issueChangeText([was, now] = [[], []]) {
 
 const GOAL_EVENT_ICONS = { "goal.created": "sparkle", "goal.updated": "pencil", "goal.achieved": "check", "goal.abandoned": "ban", "goal.retired": "ban", "goal.reactivated": "rotate", "goal.commented": "message", "goal.told": "send", "proof.requested": "play", "proof.started": "play", "proof.passed": "check", "proof.failed": "ban",
   "standard.unchecked": "help", "standard.holding": "check-circle", "standard.notice": "eye", "standard.breached": "ban", "standard.started": "play", "standard.session_ended": "check", "standard.start_failed": "ban", "standard.start_waits": "clock",
+  "standard.pause_asked": "clock", "standard.paused": "clock", "standard.pause_declined": "ban", "standard.unpaused": "play",
   "steward.set": "terminal", "steward.updated": "terminal", "steward.appointed": "terminal", "steward.removed": "ban" };
 const goalEventIcon = (e) => GOAL_EVENT_ICONS[e.type] || EVENT_ICONS[e.type] || (e.type.startsWith("proof.") ? "shield" : "sparkle");
 const goalEventTone = (e) => ["goal.achieved", "proof.passed", "standard.holding"].includes(e.type) ? "resolved"
@@ -2844,11 +2849,16 @@ function goalEventText(e) {
     case "goal.abandoned": return `abandoned it${quote(x.note)}`;
     case "goal.retired": return `retired it: it isn't checked any more${quote(x.note)}`;
     case "standard.unchecked": case "standard.holding": case "standard.notice": case "standard.breached": {
+      if (x.unpaused) return `hasn't checked it since its pause: what it was before (${esc(x.from)}) no longer counts`;
       const to = e.type.split(".")[1], from = x.from && x.from !== "unchecked" ? CONDITION[x.from][0].toLowerCase() : "";
       const lasted = from && x.checks ? `, after ${x.checks} check${x.checks === 1 ? "" : "s"} ${from}` : "";
       const why = x.error || x.reason || (x.exit_code != null && to !== "holding" ? `exit ${x.exit_code}` : "");
       return `found it <strong>${CONDITION[to][0].toLowerCase()}</strong>${lasted}${quote(why)}`;
     }
+    case "standard.pause_asked": return `asked to pause it until ${esc(whenWords(x.until))}${quote(x.reason)}`;
+    case "standard.paused": return `${x.was_until ? `gave its pause another end, ${esc(whenWords(x.until))} instead of ${esc(whenWords(x.was_until))}` : `<strong>paused</strong> it until ${esc(whenWords(x.until))}`}${x.asked_by ? `, as ${esc(x.asked_by)} asked` : ""}: it isn't checked until then${quote(x.reason)}`;
+    case "standard.pause_declined": return x.expired ? `dropped the pause ${esc(x.by)} asked for: nobody agreed to it before its end` : x.because ? `dropped the pause ${esc(x.by)} asked for: it's ${esc(x.because)}` : e.actor === x.by ? "took back the pause it asked for" : `declined the pause ${esc(x.by)} asked for`;
+    case "standard.unpaused": return x.expired ? "ended its pause, as its time had come: it's checked again" : x.because ? `ended its pause: it's ${esc(x.because)}` : `ended its pause early (it was to last until ${esc(whenWords(x.until))}): it's checked again`;
     case "standard.started": return `started a fresh ${esc(x.agent || "agent")} session for it${x.session_id ? ` <code>${esc(x.session_id)}</code>` : ""}, since it's ${esc(x.condition)}`;
     case "standard.session_ended": return x.lost ? `found the session started for it${x.session_id ? ` <code>${esc(x.session_id)}</code>` : ""} gone, while it's still ${esc(x.condition)}`
       : `saw the session started for it${x.session_id ? ` <code>${esc(x.session_id)}</code>` : ""} end${x.exit_code ? ` (exit ${esc(x.exit_code)})` : ""}, while it's still ${esc(x.condition)}`;
@@ -3190,8 +3200,13 @@ function standardHtml(g) {
   } else if (g.status !== "active") {
     cls = ""; ic = "ban"; title = "No longer checked";
     text = `It was ${CONDITION[s.condition][0].toLowerCase()} when it was retired${s.since ? `, since ${ago(s.since)}` : ""}.`;
+  } else if (s.paused) {
+    [title, ic, cls] = CONDITION.paused;
+    text = `Until ${esc(whenWords(s.paused.until))} (in ${until(s.paused.until)}), by ${esc(s.paused.by)}${s.paused.asked_by ? `, as ${esc(s.paused.asked_by)} asked` : ""}: ${esc(s.paused.reason)}. It isn't checked and starts no sessions until then, so nothing says whether it holds. Its last check${check ? `, ${ago(check.at)},` : ""} found it ${CONDITION[s.condition][0].toLowerCase()}. When the pause ends it's checked at once.`;
+    action = `<button class="btn small ghost" data-action="pause" title="Give the pause another end">${icon("clock", 14)}Change</button><button class="btn small" data-action="unpause" title="Check it again now">${icon("play", 14)}End pause</button>`;
   } else {
     [title, ic, cls] = CONDITION[s.condition];
+    action = `<button class="btn small ghost" data-action="pause" title="For maintenance or a known cause: it isn't checked, and starts no sessions, for a time you set">${icon("clock", 14)}Pause</button>`;
     const from = changed.from && changed.from !== "unchecked" && changed.checks ? `, after ${changed.checks} check${changed.checks === 1 ? "" : "s"} ${CONDITION[changed.from][0].toLowerCase()}` : "";
     text = (s.since ? `Since ${ago(s.since)}${from}.` : `Agreed ${ago(p.agreed.at)}; the first check runs soon.`)
       + (s.condition === "unchecked" && (changed.error || changed.reason) ? ` ${esc(changed.error || changed.reason)}.` : "")
@@ -3221,6 +3236,9 @@ function standardHtml(g) {
       <div class="callout-main"><div><strong class="c-title">${title}</strong> <span class="muted">· ${text}</span></div>
         ${output ? `<details ${s.condition === "breached" ? "open" : ""}><summary>Output</summary><pre class="small">${esc(output)}</pre></details>` : ""}</div>
       <div class="callout-actions">${action}</div></div>
+    ${s.pause_asked ? `<div class="callout waiting">${icon("clock", 18)}
+      <div class="callout-main"><div><strong class="c-title">${s.paused ? "Pause it until another time?" : "Pause it?"}</strong> <span class="muted">· ${esc(s.pause_asked.by)} asks to pause it until ${esc(whenWords(s.pause_asked.until))} (in ${until(s.pause_asked.until)}): ${esc(s.pause_asked.reason)}. Until then it wouldn't be checked, and a breach would go unseen. Without your answer by then, ${s.paused ? "the pause ends when it was to" : "there's no pause"}.</span></div></div>
+      <div class="callout-actions"><button class="btn small ghost" data-action="pause-decline">Decline</button><button class="btn small primary" data-action="pause-agree">${icon("check", 14)}Agree</button></div></div>` : ""}
     ${proofChangesHtml(p)}
     ${p.visuals.length ? `<div class="visuals" aria-label="What holding looks like">${p.visuals.map((v) => visualHtml(v)).join("")}</div>` : ""}
     <div class="context">${md(p.success)}</div>
@@ -3263,7 +3281,7 @@ function renderGoal() {
           <button class="btn small ghost danger" data-action="goal-status" data-status="abandoned" title="Stop pursuing it">${icon("ban", 14)}Abandon</button>` : ""}
       </div></div>
         <div class="d-sub"><button class="chip id" data-action="copy-goal-ref" title="Copy a markdown link">${esc(g.id)}${icon("copy", 12)}</button>
-          <span class="chip status ${esc(g.status)}">${goalIcon(g.standard ? { ...g, condition: g.standard.condition } : g, 12)}${esc(g.status)}</span>${g.standard ? `<span class="chip kind" title="A condition kept holding, checked on a schedule, until it's retired">standard${active ? ` · ${CONDITION[g.standard.condition][0].toLowerCase()}` : ""}</span>` : ""}${spaceChip(g)}
+          <span class="chip status ${esc(g.status)}">${goalIcon(g.standard ? { ...g, condition: g.standard.condition } : g, 12)}${esc(g.status)}</span>${g.standard ? `<span class="chip kind" title="A condition kept holding, checked on a schedule, until it's retired">standard${active ? ` · ${CONDITION[condOf({ ...g, condition: g.standard.condition })][0].toLowerCase()}` : ""}</span>` : ""}${spaceChip(g)}
           <span title="${esc(fullTime(g.created_at))}">created ${ago(g.created_at)}</span>
           ${tagsHtml("goal", g.tags, "Topics like business, product or tech: the map filters on them, and decisions toward it share them")}</div>
         ${issuesHtml("goal", g)}</div>
@@ -3804,6 +3822,21 @@ document.addEventListener("click", async (e) => {
       if (note === null) return;
       return goalAct(() => api("PATCH", `/api/goals/${g.id}`, { status: to, note }), `${g.id} ${{ achieved: "achieved", abandoned: "abandoned", retired: "retired", active: "is active again" }[to]}`);
     }
+    case "pause": {
+      const g = S.goal, was = g.standard.paused;
+      const v = await ask({ title: was ? `Pause ${g.id} until when?` : `Pause ${g.id}?`,
+        body: `<p>For maintenance or a known cause. Until the pause ends, ${esc(g.id)} isn't checked, a missed check isn't a breach, and no session starts for it. It shows as paused, never as holding, and what you agreed on stays. The pause ends by itself, and then it's checked at once.</p>`,
+        fields: [{ name: "for", label: "From now, for", value: "86400", choices: [["1 hour", 3600], ["6 hours", 21600], ["1 day", 86400], ["2 days", 172800], ["1 week", 604800], ["2 weeks", 1209600], ["30 days", 2592000]].map(([label, n]) => ({ label, value: String(n) })) },
+          { name: "reason", label: "Why? (shown while it lasts, and recorded in the log)", value: was?.reason || "", required: true }], ok: was ? "Set" : "Pause" });
+      if (!v) return;
+      return goalAct(() => api("POST", `/api/goals/${g.id}/pause/agree`, { until: new Date(Date.now() + Number(v.for) * 1000).toISOString(), reason: v.reason }), `${g.id} is paused`);
+    }
+    case "pause-agree": {
+      const g = S.goal, asked = g.standard.pause_asked;
+      return goalAct(() => api("POST", `/api/goals/${g.id}/pause/agree`, { until: asked.until, reason: asked.reason }), `${g.id} is paused`);
+    }
+    case "pause-decline": return goalAct(() => api("DELETE", `/api/goals/${S.goal.id}/pause/asked`), "Declined");
+    case "unpause": return goalAct(() => api("DELETE", `/api/goals/${S.goal.id}/pause`), `${S.goal.id} is checked again`);
     case "proof-agree": {
       const g = S.goal, p = g.proof;
       const shown = p.visuals.length ? ` and ${p.visuals.length === 1 ? "its visual" : `its ${p.visuals.length} visuals`}` : "";

@@ -3129,6 +3129,144 @@ class DecisionsTest(unittest.TestCase):
         self.assertEqual(store.breach_overdue(), [])
         self.assertTrue(self.call("GET", "/api/events/verify")["ok"])
 
+    def test_a_standard_is_paused_for_a_time_the_user_agrees_to_and_is_checked_anew_after(self):
+        from unittest import mock
+        from decisions import cli
+        gid, h = self.standard()
+        store = self.store
+        at = lambda **delta: (datetime.now(timezone.utc) + timedelta(**delta)).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+        report = lambda cond, expect=201: self.call("POST", f"/api/goals/{gid}/standard/condition",
+                                                    {"hash": h, "condition": cond, "checks": 1}, actor="resumer", expect=expect)
+        events = lambda: [e for e in self.call("GET", f"/api/goals/{gid}/events")["events"] if e["type"].startswith("standard.")]
+        first = report("breached")["standard"]["start"]
+        self.assertEqual(first["status"], "due")
+
+        # A pause always ends and says why, and only something that's checked can be paused.
+        terms = {"until": at(days=2), "reason": "moving to a new host"}
+        for bad in ({"reason": "why"}, {"until": at(days=2)}, {"until": at(days=2), "reason": " "},
+                    {"until": at(hours=-1), "reason": "why"}, {"until": at(days=31), "reason": "why"}):
+            self.call("POST", f"/api/goals/{gid}/pause", bad, expect=400)
+            self.call("POST", f"/api/goals/{gid}/pause/agree", bad, actor="me", expect=400)
+        outcome = self.call("POST", "/api/goals", {"title": "Ship it"}, expect=201)["id"]
+        self.call("POST", f"/api/goals/{outcome}/pause", terms, expect=409)
+        bare = self.call("POST", "/api/goals", {"title": "No check yet", "kind": "standard"}, expect=201)["id"]
+        self.assertIn("nothing to pause", self.call("POST", f"/api/goals/{bare}/pause/agree", terms, actor="me", expect=409)["error"])
+        self.call("DELETE", f"/api/goals/{gid}/pause", expect=409)
+        self.call("DELETE", f"/api/goals/{gid}/pause/asked", expect=409)
+
+        # An agent asks; nothing changes until somebody else agrees.
+        s = self.call("POST", f"/api/goals/{gid}/pause", terms, expect=201)["standard"]
+        self.assertEqual((s["paused"], s["pause_asked"]["by"], s["pause_asked"]["reason"], s["start"]["status"]),
+                         (None, "agent", "moving to a new host", "due"))
+        self.assertIn("someone else", self.call("POST", f"/api/goals/{gid}/pause/agree", terms, expect=403)["error"])
+        s = self.call("POST", f"/api/goals/{gid}/pause/agree", terms, actor="me", expect=200)["standard"]
+        self.assertEqual((s["paused"]["by"], s["paused"]["asked_by"], s["paused"]["until"], s["pause_asked"]),
+                         ("me", "agent", terms["until"], None))
+        # It isn't checked, nothing starts, and a missed check isn't a breach. It keeps what its last check found.
+        self.assertEqual((s["condition"], s["start"], s["overdue"]), ("breached", {"status": "none"}, False))
+        self.assertIn("paused until", report("holding", expect=409)["error"])
+        self.call("POST", f"/api/goals/{gid}/standard/start",
+                  {"trigger_seq": first["trigger_seq"], "session_id": "s1", "agent": "claude-code", "cwd": self.tmp},
+                  actor="resumer", expect=409)
+        store.started -= 600
+        with store.tx() as conn:
+            proof = json.loads(conn.execute("SELECT proof FROM goals WHERE id=?", (gid,)).fetchone()[0])
+            proof["agreed"]["at"] = at(days=-3)
+            conn.execute("UPDATE goals SET proof=?, checked_at=?, condition='holding' WHERE id=?",
+                         (json.dumps(proof), at(days=-3), gid))
+        self.assertEqual((store.breach_overdue(), store.end_pauses()), ([], []))
+        with store.tx() as conn:
+            conn.execute("UPDATE goals SET condition='breached' WHERE id=?", (gid,))
+        listed = next(g for g in self.call("GET", "/api/goals?kind=standard")["goals"] if g["id"] == gid)
+        self.assertEqual(listed["standard"]["paused"]["reason"], "moving to a new host")
+        self.assertIn("paused until", cli._goal_line(listed))
+        self.assertNotIn("holding", cli._goal_line(listed))
+        self.assertTrue(next(n for n in self.call("GET", "/api/graph")["nodes"] if n["id"] == gid)["paused"])
+        standards = cli._Standards(os.path.join(self.tmp, "standards.json"))
+        self.assertFalse(standards.due(listed, "mb"))
+        # The agreement stays, and a check agreed on anew during the pause doesn't end it.
+        g = self.call("GET", f"/api/goals/{gid}")
+        self.assertTrue(g["proof"]["agreed"])
+        p = self.call("PUT", f"/api/goals/{gid}/proof", g["proof"] | {"every": 7200}, expect=200)["proof"]
+        h = p["hash"]
+        g = self.call("POST", f"/api/goals/{gid}/proof/agree", {"hash": h}, actor="me", expect=200)
+        self.assertEqual(g["standard"]["paused"]["until"], terms["until"])
+
+        # Another end: asked for, and agreed to.
+        longer = {"until": at(days=5), "reason": "the move takes longer"}
+        s = self.call("POST", f"/api/goals/{gid}/pause", longer, expect=201)["standard"]
+        self.assertEqual((s["paused"]["until"], s["pause_asked"]["until"]), (terms["until"], longer["until"]))
+        s = self.call("DELETE", f"/api/goals/{gid}/pause/asked", actor="me", expect=200)["standard"]
+        self.assertEqual((s["paused"]["until"], s["pause_asked"]), (terms["until"], None))
+        s = self.call("POST", f"/api/goals/{gid}/pause/agree", longer, actor="me", expect=200)["standard"]
+        self.assertEqual((s["paused"]["until"], "asked_by" in s["paused"]), (longer["until"], False))
+
+        # Ending it early takes no agreement. It's unchecked then: checked at once, and a breach is a new one.
+        s = self.call("DELETE", f"/api/goals/{gid}/pause", expect=200)["standard"]
+        self.assertEqual((s["paused"], s["condition"], s["start"], s["overdue"]), (None, "unchecked", {"status": "none"}, False))
+        standards.record(gid, {"hash": h, "condition": "breached", "at": at(), "ts": time.time(), "checks": 1})
+        listed = next(g for g in self.call("GET", "/api/goals?kind=standard")["goals"] if g["id"] == gid)
+        self.assertTrue(standards.due(listed, "mb"))
+        again = report("breached")["standard"]["start"]
+        self.assertEqual(again["status"], "due")
+        self.assertGreater(again["trigger_seq"], first["trigger_seq"])
+
+        # It ends by itself when its time has come; one asked for that nobody answered is no pause.
+        self.call("POST", f"/api/goals/{gid}/pause/agree", terms, actor="me", expect=200)
+        self.call("POST", f"/api/goals/{gid}/pause", longer, expect=201)
+        self.assertEqual(store.end_pauses(), [])
+        with store.tx() as conn:
+            conn.execute("UPDATE goals SET pause=? WHERE id=?", (json.dumps({
+                "now": terms | {"until": at(minutes=-1), "by": "me", "at": at(days=-2)},
+                "asked": longer | {"until": at(minutes=-1), "by": "agent", "at": at(days=-1)}}), gid))
+        self.assertEqual((store.end_pauses(), store.end_pauses()), ([gid], []))
+        s = self.call("GET", f"/api/goals/{gid}")["standard"]
+        self.assertEqual((s["paused"], s["pause_asked"], s["condition"], s["changed"]["by"]), (None, None, "unchecked", "deadline"))
+        self.assertEqual(store.breach_overdue(), [])  # the count starts over when the pause ends
+        # (Ending it early logged no `standard.unchecked`: the check agreed on anew had made it that already.)
+        self.assertEqual([(e["type"], e["actor"]) for e in events()][-7:], [
+            ("standard.unpaused", "agent"), ("standard.breached", "resumer"),
+            ("standard.paused", "me"), ("standard.pause_asked", "agent"), ("standard.pause_declined", "deadline"),
+            ("standard.unpaused", "deadline"), ("standard.unchecked", "deadline")])
+        self.assertEqual([e["data"] for e in events() if e["type"] in ("standard.pause_declined", "standard.unpaused")][-2:],
+                         [{"until": mock.ANY, "reason": longer["reason"], "by": "agent", "expired": True},
+                          {"until": mock.ANY, "expired": True}])
+
+        # A standard retired while it's paused has no pause left when it's kept again.
+        self.call("POST", f"/api/goals/{gid}/pause/agree", terms, actor="me", expect=200)
+        self.call("PATCH", f"/api/goals/{gid}", {"status": "retired", "note": "host is gone"}, expect=200)
+        self.call("POST", f"/api/goals/{gid}/pause/agree", terms, actor="me", expect=409)
+        self.assertEqual(store.end_pauses(), [])
+        s = self.call("PATCH", f"/api/goals/{gid}", {"status": "active"}, expect=200)["standard"]
+        self.assertEqual((s["paused"], events()[-1]["data"]["because"]), (None, "retired"))
+        self.assertTrue(self.call("GET", "/api/events/verify")["ok"])
+
+    def test_decide_goal_pause_asks_and_unpause_ends_it(self):
+        gid, h = self.standard()
+        env = os.environ | {"DECISIONS_URL": self.base, "PYTHONPATH": ROOT, "DECISIONS_MACHINE": "mb",
+                            "DECISIONS_AGENT": "claude-code", "DECISIONS_SESSION_ID": "s1"}
+        decide = lambda *a: subprocess.run([sys.executable, "-m", "decisions", *a], env=env, cwd=self.tmp,
+                                           capture_output=True, text=True)
+        self.assertNotEqual(decide("goal", "pause", gid, "--until", "2d").returncode, 0)
+        self.assertIn("give how long", decide("goal", "pause", gid, "--until", "soon", "--reason", "x").stderr)
+        self.assertIn("at most 30d", decide("goal", "pause", gid, "--until", "9w", "--reason", "x").stderr)
+        out = decide("goal", "pause", gid, "--until", "2d", "--reason", "moving to a new host")
+        self.assertIn("once the user agrees", out.stdout, out.stderr)
+        self.assertIn("checked as before", out.stdout)
+        asked = self.call("GET", f"/api/goals/{gid}")["standard"]["pause_asked"]
+        left = (datetime.fromisoformat(asked["until"].replace("Z", "+00:00")) - datetime.now(timezone.utc)).total_seconds()
+        self.assertTrue(172700 < left <= 172800, left)
+        self.assertIn("asks to pause it until", decide("goal", "get", gid).stdout)
+        self.assertIn("is dropped", decide("goal", "unpause", gid).stdout)
+        self.call("POST", f"/api/goals/{gid}/pause/agree", {"until": asked["until"], "reason": "moving"}, actor="me", expect=200)
+        got = decide("goal", "get", gid).stdout
+        self.assertIn("standard [paused], before that [unchecked", got)
+        self.assertIn("It isn't checked and starts no sessions until then", got)
+        self.assertIn(f"paused until {asked['until']} (moving), not checked", decide("goal", "list").stdout)
+        self.assertIn("checked again", decide("goal", "unpause", gid).stdout)
+        self.assertIn("isn't paused", decide("goal", "unpause", gid).stderr)
+        self.assertIsNone(self.call("GET", f"/api/goals/{gid}")["standard"]["paused"])
+
     def test_a_standard_starts_sessions_of_an_agent_without_a_session_to_resume(self):
         from decisions import agents
         # Over ssh on the machine the check belongs on: no agent session there, and none to resume.
@@ -6152,6 +6290,7 @@ class SchemaTest(unittest.TestCase):
             old = json.loads(proof) | {"resume": json.loads(steward) if steward else None}
             conn.execute("UPDATE goals SET proof=? WHERE id=?", (json.dumps(old), gid))
         conn.execute("ALTER TABLE goals DROP COLUMN steward")
+        conn.execute("ALTER TABLE goals DROP COLUMN pause")
 
     @staticmethod
     def before_checked_at(conn):
@@ -6307,6 +6446,30 @@ class SchemaTest(unittest.TestCase):
         # What was said before that session came to own it was for nobody then, and doesn't wake it by itself now.
         store.goal_resume_event(owned, {"status": "finished", "trigger_seq": kept["steward_state"]["trigger_seq"]}, "resumer")
         self.assertEqual(store.get_goal(owned)["steward_state"]["status"], "finished")
+        fresh = sqlite3.connect(":memory:")
+        fresh.executescript(st.SCHEMA)
+        self.assertEqual(st.schema_differences(st.schema_structure(store.conn), st.schema_structure(fresh)), [])
+        self.assertTrue(store.verify_chain()["ok"])
+
+    def test_version_13_leaves_the_standards_there_are_unpaused(self):
+        from decisions import store as st
+        store = self.open()
+        outcome = store.create_goal({"title": "Ship it"}, "me")["id"]
+        gid = store.create_goal({"title": "Kept", "kind": "standard"}, "me")["id"]
+        p = store.set_proof(gid, {"success": "it holds", "command": "true", "machine": "mb"}, "agent")["proof"]
+        store.agree_proof(gid, {"hash": p["hash"]}, "me")
+        store.report_condition(gid, {"hash": p["hash"], "condition": "breached"}, "resumer")
+        before = [store.get_goal(g) for g in (outcome, gid)]
+        store.conn.execute("ALTER TABLE goals DROP COLUMN pause")
+        store.conn.execute("PRAGMA user_version=12")
+        store.conn.close()
+        store = self.open()
+        self.assertEqual((store.schema_was, self.version()), (12, st.SCHEMA_VERSION))
+        self.assertEqual([store.get_goal(g) for g in (outcome, gid)], before)
+        kept = store.get_goal(gid)["standard"]
+        self.assertEqual((kept["condition"], kept["paused"], kept["pause_asked"]), ("breached", None, None))
+        until = (datetime.now(timezone.utc) + timedelta(days=1)).isoformat()
+        self.assertEqual(store.agree_pause(gid, {"until": until, "reason": "maintenance"}, "me")["standard"]["paused"]["by"], "me")
         fresh = sqlite3.connect(":memory:")
         fresh.executescript(st.SCHEMA)
         self.assertEqual(st.schema_differences(st.schema_structure(store.conn), st.schema_structure(fresh)), [])

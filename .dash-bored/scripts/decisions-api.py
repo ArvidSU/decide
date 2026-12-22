@@ -220,7 +220,12 @@ def goals_list():
             bits.append("%s %s" % (g["status"], ago(g.get("closed_at"))))
         st = g.get("standard")
         if st and g["status"] == "active":
-            bits.append("standard %s%s" % (st["condition"], " (check overdue)" if st.get("overdue") else ""))
+            if st.get("paused"):
+                bits.append("standard paused until %s, not checked (%s before)" % (st["paused"]["until"][:16], st["condition"]))
+            else:
+                bits.append("standard %s%s" % (st["condition"], " (check overdue)" if st.get("overdue") else ""))
+            if st.get("pause_asked"):
+                bits.append("a pause is asked for")
             if st["start"]["status"] in ("due", "started", "ended", "busy", "failed"):
                 bits.append("session " + st["start"]["status"])
         if g.get("proof") and not st:
@@ -239,7 +244,8 @@ def goals_list():
             bits.append("“%s”" % g["status_note"][:80])
         items.append({"id": g["id"], "title": "%s · %s" % (g["id"], g["title"]), "detail": " · ".join(bits),
                       "state": {"holding": "success", "notice": "warning", "breached": "failed"}.get(
-                          st["condition"], "unknown") if st and g["status"] == "active" else {
+                          "paused" if st.get("paused") else st["condition"], "unknown")
+                      if st and g["status"] == "active" else {
                           "active": "pending" if n["open"] else "unknown", "achieved": "success",
                           "abandoned": "closed", "retired": "closed"}[g["status"]],
                       "tags": [g["status"]] + (g.get("tags") or []), "url": g["url"]})

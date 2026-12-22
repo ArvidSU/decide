@@ -20,7 +20,7 @@ import tempfile
 import threading
 import time
 import tomllib
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -805,7 +805,7 @@ def cmd_list(args):
 def _goal_line(g: dict) -> str:
     n = g["decisions"]
     counts = f"{n['total']} decision{'' if n['total'] == 1 else 's'}" + (f", {n['open']} open" if n["open"] else "")
-    kind = f"standard, {g['condition']}; " if g.get("kind") == "standard" else ""
+    kind = f"standard, {_condition_words(g['standard'])}; " if g.get("kind") == "standard" else ""
     return f"{g['id']:>6}  {g['status']:<9} {g['title']}  ({kind}{counts})"
 
 
@@ -855,6 +855,8 @@ def cmd_goal_get(args):
         print(f"  {g['status']}: {g['status_note']}")
     if g["standard"]:
         print("  " + _standard_line(g))
+        for line in _pause_lines(g):
+            print("  " + line)
     for i in g["issues"]:
         print(f"  acted on in {i['key']}: {i['url']}")
     for x in g["serves"]:
@@ -906,10 +908,34 @@ def _steward_line(g: dict) -> str:
         "  resumes", "  steward: resumes", 1)
 
 
+def _condition_words(s: dict) -> str:
+    """A standard's condition in a few words. A paused one never reads as holding: what it says is what its last
+    check found, before the pause."""
+    if not (paused := s.get("paused")):
+        return s["condition"] + (", a pause is asked for" if s.get("pause_asked") else "")
+    return f"paused until {paused['until']} ({paused['reason']}), not checked: {s['condition']} when last checked"
+
+
+def _pause_lines(g: dict) -> list[str]:
+    """The pause a standard is in, and the one that's asked for."""
+    s, out = g["standard"], []
+    if paused := s.get("paused"):
+        out.append(f"paused until {paused['until']} ({_until(paused['until'])}) by {paused['by']}: {paused['reason']}. "
+                   f"It isn't checked and starts no sessions until then; [{s['condition']}] is what its last check "
+                   f"found. To end it now: decide goal unpause {g['id']}")
+    if asked := s.get("pause_asked"):
+        out.append(f"{asked['by']} asks to pause it until {asked['until']}: {asked['reason']}. That takes effect only "
+                   f"when the user agrees, on {g['url']}; until then it's "
+                   f"{'paused as it is' if s.get('paused') else 'checked as before'}")
+    return out
+
+
 def _standard_line(g: dict) -> str:
     """A standard's condition, since when, its latest check, and whether a session was started for it."""
     s, p = g["standard"], g["proof"] or {}
     out = f"standard [{s['condition']}" + (f" since {s['since']}" if s["since"] else "") + "]"
+    if s.get("paused"):
+        out = "standard [paused], before that " + out[len("standard "):]
     if p.get("every"):
         out += f", checked every {_every_words(p['every'])} on {p['machine']}"
     if c := s["check"]:
@@ -1145,6 +1171,35 @@ def cmd_goal_set(args):
     if args.tags is not None:
         body["tags"] = [x for x in args.tags if x]
     _print(Client().call("PATCH", f"/api/goals/{args.id}", body))
+
+
+def _pause_until(raw: str) -> str:
+    """--until as a time: how long from now (2d, 6h) or a timestamp (2026-01-05T08:00, this machine's time unless
+    it names a zone)."""
+    if re.fullmatch(r"\s*\d+(?:\.\d+)?\s*[smhdw]\s*", raw):
+        return iso(datetime.now(timezone.utc) + timedelta(seconds=_parse_every(raw, "--until")))
+    try:
+        return iso(datetime.fromisoformat(raw.strip().replace("Z", "+00:00")).astimezone())
+    except ValueError:
+        sys.exit(f"error: --until {raw!r}: give how long from now, like 6h, 2d or 1w, or a time like 2026-01-05T08:00")
+
+
+def cmd_goal_pause(args):
+    g = Client().call("POST", f"/api/goals/{args.id}/pause", {"until": _pause_until(args.until), "reason": args.reason})
+    asked = g["standard"]["pause_asked"]
+    print(f"asked: {g['id']} is paused until {asked['until']} ({_until(asked['until'])}) once the user agrees, on "
+          f"{g['url']}. Until they do it's {'paused as it is' if g['standard']['paused'] else 'checked as before'}, "
+          f"and without an answer by then there's no pause.\n"
+          f"to hear what they say: decide goal wait {g['id']} --on standard.paused,standard.pause_declined\n"
+          f"to take it back, or end the pause early: decide goal unpause {g['id']}")
+
+
+def cmd_goal_unpause(args):
+    c = Client()
+    was = c.call("GET", f"/api/goals/{args.id}")["standard"] or {}
+    g = c.call("DELETE", f"/api/goals/{args.id}/pause")
+    print(f"{g['id']} is no longer paused: it's checked again, at once, and what that finds counts as a new change of "
+          f"condition" if was.get("paused") else f"{g['id']}: the pause that was asked for is dropped")
 
 
 def cmd_map(args):
@@ -1889,7 +1944,7 @@ def _goal_resume_prompt(g: dict) -> str:
     if g["standard"]:
         return head + (f'Do what the comment asks. If it changes the check{command}, what holding means or what it starts, '
                        f'record that with `decide goal proof {g["id"]} …` and say why: the user has to agree to it again. '
-                       f'{answer}It is a standard, {g["standard"]["condition"]} now, and its check '
+                       f'{answer}It is a standard, {_condition_words(g["standard"])} now, and its check '
                        f'{"is agreed on" if p["agreed"] else "waits for the user to agree to it"}. Then end your turn. '
                        f'Don\'t run `decide goal wait`. Details: `decide goal get {g["id"]} --json`.')
     return head + (f'Do what the comment asks. If it changes the proof (its command, a script, what success looks '
@@ -2575,13 +2630,15 @@ class _Standards:
 
     def due(self, g: dict, me: str, now: float | None = None) -> bool:
         """Whether a standard (as `GET /api/goals` lists it) is to be checked here now: an agreed check that lives
-        on this machine, never checked in this version, or not in the last `every`."""
-        p = g.get("proof") or {}
+        on this machine, never checked in this version, or not in the last `every`. One that's paused isn't
+        checked; one that's `unchecked` is checked at once, as when its pause just ended."""
+        p, s = g.get("proof") or {}, g.get("standard") or {}
         if g.get("kind") != "standard" or g["status"] != "active" or not p.get("agreed") or not p.get("every") \
-                or p.get("machine") != me or g["id"] in self.running:
+                or p.get("machine") != me or g["id"] in self.running or s.get("paused"):
             return False
         last = self.state.get(g["id"])
-        return not last or last["hash"] != p["hash"] or (now or time.time()) >= last["ts"] + p["every"]
+        return not last or last["hash"] != p["hash"] or s.get("condition") == "unchecked" \
+            or (now or time.time()) >= last["ts"] + p["every"]
 
     def record(self, gid: str, entry: dict):
         with self.mutex:
@@ -3806,6 +3863,29 @@ def _main(argv):
     r.add_argument("--serves", nargs="*", metavar="G-N", help="replace the goals it serves (none: a top-level goal)")
     r.add_argument("--tags", nargs="*", help="replace its tags")
     r.set_defaults(fn=cmd_goal_set)
+    r = gsub.add_parser("pause", help="ask the user to pause a standard for a limited time: it isn't checked, and "
+                                      "starts no sessions, until then",
+                        description="Ask for a standard to be paused until a time, for maintenance or a known cause: "
+                                    "the system it checks is being moved, or a planned change breaks it until it's done. "
+                                    "It takes effect only when the user agrees, on the goal's page, since a pause hides "
+                                    "breaches. While paused, the check doesn't run, a missed check isn't a breach and "
+                                    "no session starts; the standard says it's paused, with what its last check found, "
+                                    "never that it holds. What was agreed on (the check, what it starts) stays. It ends "
+                                    "by itself at --until, or earlier with `decide goal unpause`, which takes no "
+                                    "agreement; the check then runs at once, and a breach it finds is a new one. Asking "
+                                    "again while it's paused asks for another end. Don't pause to quiet a standard "
+                                    "whose check is wrong: propose the check anew.")
+    r.add_argument("id")
+    r.add_argument("--until", required=True, metavar="WHEN",
+                   help="when the pause ends by itself: how long from now (6h, 2d, 1w) or a time (2026-01-05T08:00, "
+                        "this machine's). At most 30 days")
+    r.add_argument("--reason", required=True, help="why it isn't worth checking until then: the user reads it when "
+                                                   "agreeing, and it's shown while the pause lasts")
+    r.set_defaults(fn=cmd_goal_pause)
+    r = gsub.add_parser("unpause", help="end a standard's pause now, or take back the one you asked for. Needs no "
+                                        "agreement")
+    r.add_argument("id")
+    r.set_defaults(fn=cmd_goal_unpause)
     r = gsub.add_parser("issue", help="link a goal to the issue where it's being worked on (Linear, Jira, GitHub, …)")
     r.add_argument("id")
     r.add_argument("url", help="the issue's URL (with --remove: its URL or key)")
