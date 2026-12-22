@@ -7784,6 +7784,39 @@ class SpaceDeadlineGuiTest(unittest.TestCase):
         self.assertEqual(json.loads(res.stdout), [10, 0, 4])
 
 
+@unittest.skipUnless(__import__("shutil").which("node"), "needs node to run the GUI's shell")
+class ShellGuiTest(unittest.TestCase):
+    """What frames every page, run in node: cut out of app.js."""
+
+    def setUp(self):
+        with open(os.path.join(ROOT, "decisions/static/app.js"), encoding="utf-8") as f:
+            self.app = f.read()
+
+    def fn(self, name):
+        return re.search(rf"^(?:async )?function {name}\(.*?^\}}$", self.app, re.M | re.S).group(0)
+
+    def node(self, script):
+        return json.loads(subprocess.run(["node", "-e", script], capture_output=True, text=True, check=True).stdout)
+
+    def test_each_page_names_the_tab_and_the_phones_top_bar_after_itself(self):
+        script = """const S = { status: "open", list: [], goals: [], feedback: [], config: {}, listTags: [], listNotTags: [], q: "",
+  session: { session: { agent: "codex" } } };
+const location = {}, document = {}, els = {};
+const $ = (s) => (els[s] ||= { classList: { toggle() {} } });
+const setHtml = (el, html) => { el.html = html; }, esc = String, icon = () => "";
+const applyAccent = () => {}, multiSpace = () => false, inSpace = () => true, actionable = () => true, isWaiting = () => false,
+  proofWaiting = () => "", byImportance = () => 0, byProofSince = () => 0, decisionTags = () => () => [], passesTags = () => true;
+const STATUS_NAMES = { open: "Open" };
+""" + self.fn("renderSidebar") + """
+console.log(JSON.stringify(["/s/abc", "/sessions", "/settings", "/map", "/feedback"].map((p) => {
+  location.pathname = p; renderSidebar(); return [document.title, els["#mb-title"].html]; })))"""
+        self.assertEqual(self.node(script), [["codex session", "codex session"], ["Sessions", "Decisions"],
+                                             ["Settings", "Decisions"], ["Map", "Decisions"], ["Feedback", "Decisions"]])
+        # Nothing else writes them: a page that did would lose the count, or leave its name behind.
+        for target in ('document.title =', '$("#mb-title")'):
+            self.assertEqual(self.app.count(target), 1, target)
+
+
 @unittest.skipUnless(__import__("shutil").which("node"), "needs node to run the GUI's pick rule")
 class PickRuleTest(unittest.TestCase):
     """What the GUI says about how many options to pick, run in node."""

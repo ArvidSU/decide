@@ -816,9 +816,12 @@ function renderSidebar() {
   }
   $("#feedback-btn").classList.toggle("active", location.pathname === "/feedback");
   $("#sessions-btn").classList.toggle("active", location.pathname === "/sessions" || location.pathname.startsWith("/s/"));
+  // The tab's title and the phone's top bar are set here only, so no page's name outlives the page.
+  const session = location.pathname.startsWith("/s/") && S.session ? `${S.session.session.agent || "Agent"} session` : "";
+  const page = { "/map": "Map", "/feedback": "Feedback", "/sessions": "Sessions", "/settings": "Settings" }[location.pathname];
   document.title = (waiting ? `(${waiting}) ` : "") + (S.d ? `${S.d.id} · ${S.d.title}` : S.goal ? `${S.goal.id} · ${S.goal.title}`
-    : location.pathname === "/map" ? "Map" : location.pathname === "/feedback" ? "Feedback" : "Decisions");
-  setHtml($("#mb-title"), `Decisions${waiting ? `<span class="n" aria-label="${waiting} waiting on you">${waiting}</span>` : ""}`);
+    : session || page || "Decisions");
+  setHtml($("#mb-title"), `${esc(session || "Decisions")}${waiting ? `<span class="n" aria-label="${waiting} waiting on you">${waiting}</span>` : ""}`);
   setHtml($("#attention"), open.length
     ? `<a href="/d/${open[0].id}" data-nav class="attention ${isHigh(open[0]) ? "urgent" : urgency(open[0])}" title="${isHigh(open[0]) ? "High priority comes first" : "Undecided decisions expire at their deadline"}">
         <span class="att-ic">${icon(isHigh(open[0]) ? "flag" : urgency(open[0]) ? "clock" : "inbox", 15)}</span>
@@ -1157,7 +1160,7 @@ function renderSession() {
       <ul class="timeline">${s.history.map((e) => sessionEventHtml(e, s)).join("")}</ul></section>
   </div>`;
   main.scrollTop = scroll;
-  $("#mb-title").textContent = `${r.agent || "Agent"} session`;
+  renderSidebar();
 }
 
 async function renderSessions() {
@@ -2876,7 +2879,6 @@ async function renderMap() {
     navigate(`/map${p.toString() ? `?${p}` : ""}`, true);
   });
   bindMaps();
-  document.title = "Map · Decisions";
 }
 
 // Topics the map is filtered to: the link's, else the last ones picked in this browser.
@@ -3438,7 +3440,6 @@ function renderGoal() {
   main.scrollTop = scroll;
   bindMaps();
   hydrateVisuals(main);
-  document.title = `${g.id} · ${g.title}`;
   const form = $("#goal-form");
   if (form) {
     form.querySelector("input").focus();
