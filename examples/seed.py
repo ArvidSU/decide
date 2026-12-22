@@ -1,8 +1,8 @@
 """Fill a running server with demo data: python3 examples/seed.py
 
 Goals from a vision down to technical ones, decisions toward them in every state (waiting on you, waiting
-on another decision, decided, changed, expired), goals with a proof to agree on, being run or to judge, a standard with a notice, and feedback from
-agents on Decisions itself, some of it asked for once a session was done.
+on another decision, decided, changed, expired), goals with a proof to agree on, being run or to judge, a
+standard with a notice, and feedback from agents on Decisions itself, some of it asked for once a session was done.
 """
 import json
 import os
