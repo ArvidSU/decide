@@ -31,7 +31,7 @@ from . import agents, turns
 from .config import STATE_DIR, load_config
 from .markdown import FIELDS
 from .store import (APPOINTED, FILL_TRIGGERS, MAX_VISUAL, MAX_VISUALS, NOTICE_EXIT, PROOF_RESUME_TRIGGERS, SPACE_COLORS,
-                    START_AGAIN_LIMIT, TOLD_EVENTS,
+                    START_AGAIN_LIMIT, STATUSES, TOLD_EVENTS,
                     VISUAL_TYPES, WAIT_SETTLING, clock_minutes, event_matches, iso, now_iso, parse_ts, script_hash,
                     start_opens)
 from .webhooks import verify
@@ -784,6 +784,13 @@ def cmd_list(args):
     q = urllib.parse.urlencode({"status": args.status, "limit": args.limit} | {
         k: v for k, v in (("space", args.space), ("source", args.source), ("tag", args.tag), ("resume", resume)) if v})
     decisions = Client().call("GET", f"/api/decisions?{q}")["decisions"]
+    # On stderr, so that what's listed stays all there is on stdout: a short list shouldn't pass for a complete one.
+    left_out = ["resolved, cancelled and expired ones aren't listed: --status all"] * (args.status == "open") + [
+        f"older ones aren't listed: --limit {args.limit * 2}"] * (len(decisions) == args.limit)
+    if left_out:
+        what = f"{args.status} " if args.status != "all" else ""
+        print(f"{len(decisions)} {what}decision{'' if len(decisions) == 1 else 's'}; {'; '.join(left_out)}",
+              file=sys.stderr)
     if args.json:
         return _print(decisions)
     # Show which space each is in only when the token sees more than one.
@@ -3801,9 +3808,11 @@ def _main(argv):
     s.add_argument("--remove", action="store_true", help="unlink it instead")
     s.set_defaults(fn=cmd_issue, kind="decisions")
 
-    s = sub.add_parser("list", help="list decisions")
-    s.add_argument("--status", default="open")
-    s.add_argument("--limit", type=int, default=50)
+    s = sub.add_parser("list", help="list the open decisions, or with --status the closed ones too")
+    s.add_argument("--status", default="open", choices=[*STATUSES, "all"],
+                   help="only those with this status, or `all` for every decision (default: open, so closed ones "
+                        "aren't listed)")
+    s.add_argument("--limit", type=int, default=50, help="at most this many, the newest first (default: 50)")
     s.add_argument("--space", help="only this space")
     s.add_argument("--source", help="only those filed by this source (the tool or agent that created them)")
     s.add_argument("--tag", help="only those with this tag")
@@ -4208,7 +4217,15 @@ def _main(argv):
     r.add_argument("id")
     r.set_defaults(fn=cmd_token_revoke)
 
-    args = p.parse_args(argv)
+    args, unknown = p.parse_known_args(argv)
+    if unknown:
+        # With the usage of the command it was given to, which is where its flags are.
+        at = p
+        for word in argv:
+            subs = next((a for a in at._actions if isinstance(a, argparse._SubParsersAction)), None)
+            if subs and word in subs.choices:
+                at = subs.choices[word]
+        at.error(f"unrecognized arguments: {' '.join(unknown)}")
     for key in ("id", "ids", "focus", "goal", "serves", "cancel"):
         if isinstance(val := getattr(args, key, None), (str, list)):
             setattr(args, key, [_from_link(v) for v in val] if isinstance(val, list) else _from_link(val))

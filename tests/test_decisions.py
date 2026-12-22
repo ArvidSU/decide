@@ -2533,6 +2533,29 @@ class DecisionsTest(unittest.TestCase):
         self.assertEqual([(d["id"], d["source"], d["tags"], (d["resume"] or {}).get("session_id")) for d in as_json],
                          [(heard, "vuln-watch", ["security", "low"], "s-claude-code"),
                           (watched, "vuln-watch", ["security"], None)])
+        # Closed ones are listed when asked for, and a listing says what it leaves out, beside the list.
+        self.call("POST", f"/api/decisions/{watched}/cancel", {}, expect=200)
+        self.assertEqual((shown(), shown("--status", "cancelled")), ([other, heard], [watched]))
+        self.assertEqual(shown("--status", "all"), [other, heard, watched])
+        self.assertEqual(run().stderr.strip(),
+                         "2 open decisions; resolved, cancelled and expired ones aren't listed: --status all")
+        self.assertEqual(run("--status", "all").stderr, "")
+        self.assertEqual(run("--status", "all", "--limit", "2").stderr.strip(),
+                         "2 decisions; older ones aren't listed: --limit 4")
+        self.assertEqual(len(json.loads(run("--json").stdout)), 2)
+        self.assertIn("--status all", run("--json").stderr)
+        # A status there isn't is refused, not an empty list, and a flag there isn't gets this command's usage.
+        bogus = run("--status", "bogus")
+        self.assertEqual(bogus.returncode, 2)
+        self.assertIn("invalid choice: 'bogus'", bogus.stderr)
+        guessed = run("--all")
+        self.assertEqual(guessed.returncode, 2)
+        self.assertIn("usage: decide list", guessed.stderr)
+        self.assertIn("{open,resolved,cancelled,expired,all}", guessed.stderr)
+        self.assertIn("unrecognized arguments: --all", guessed.stderr)
+        self.assertIn("default: open", run("--help").stdout)
+        self.assertIn("one of open, resolved, cancelled, expired, or all",
+                      self.call("GET", "/api/decisions?status=bogus", expect=400)["error"])
 
 
     # ---------------------------------------------------------------- goals and the map

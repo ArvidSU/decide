@@ -1926,6 +1926,8 @@ class Store:
                        scope: Scope = ALL, resume=None) -> list[dict]:
         """`resume`: `none` for those with no session to resume, `any` for those with one, or an agent's name
         for those that resume a session of that agent."""
+        if status and status not in (*STATUSES, "all"):
+            raise ApiError(400, f"unknown status {status!r}: it's one of {', '.join(STATUSES)}, or all")
         cond, args = scope.where("space")
         sql = "SELECT * FROM decisions WHERE 1=1" + cond
         if space:
