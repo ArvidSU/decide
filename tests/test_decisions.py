@@ -4951,6 +4951,23 @@ class DecisionsTest(unittest.TestCase):
         appoint(where, expect=409)
         self.assertTrue(self.call("GET", "/api/events/verify")["ok"])
 
+    def test_a_steward_is_told_only_what_it_will_hear_of_a_standard_or_a_closed_goal(self):
+        from decisions.cli import _steward_line, _steward_prompt
+        session = {"session_id": "sess-std", "agent": "claude-code", "machine": "mac", "cwd": "/tmp"}
+        gid = self.call("POST", "/api/goals", {"title": "Backups restore", "kind": "standard", "steward": session},
+                        actor="claude-code")["id"]
+        p = self.call("PUT", f"/api/goals/{gid}/proof", {"success": "restores", "command": "true", "machine": "mac",
+                                                         "cwd": "/tmp", "every": 86400}, actor="claude-code", expect=200)
+        g = self.call("POST", f"/api/goals/{gid}/proof/agree", {"hash": p["proof"]["hash"]}, expect=200)
+        # A standard's check never passes or fails, so nothing says its steward hears how it went.
+        for text in (_steward_line(g), _steward_prompt(g)):
+            self.assertNotIn("how that went", text)
+            self.assertNotIn("how the proof went", text)
+            self.assertIn("agree to its check", text)
+        done = self.call("PATCH", f"/api/goals/{self.goal('Ship it', steward=session)['id']}", {"status": "abandoned"},
+                         expect=200)
+        self.assertIn("with the user's comments on it\n", _steward_line(done))
+
     def test_resumer_starts_an_appointed_steward_once_and_resumes_it_after(self):
         work, home, fakes = (os.path.join(self.tmp, d) for d in ("work", "claude-home", "bin"))
         for d in (work, os.path.join(home, "projects", "p"), fakes):

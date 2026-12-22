@@ -80,7 +80,7 @@ To revisit an earlier decision, **reopen and re-decide it** rather than creating
 
 ### A goal's steward: the session that listens
 
-Every goal has at most one **steward**: the agent session that's resumed when the user agrees to its proof, when the proof has run, and with the comments they send. A goal without one has nobody listening: the user can agree and comment, and nothing happens. So:
+Every goal has at most one **steward**: the agent session that's resumed when the user agrees to its proof, when the proof has run, and with the comments they send. A goal without one has nobody listening: the user can agree and comment, and nothing happens. (A standard's steward hears the agreement and the comments, not what the check finds: that's for the sessions it starts.) So:
 
 - **You're the steward of the goals you create** (`decide goal create` records your session), and of those whose proof you propose or flag ready.
 - **When the user hands you a goal** that exists (`G-7`, or its link), run `decide goal steward G-7` before anything else. It prints where the goal stands, and the comments nobody answered come to you.

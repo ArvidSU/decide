@@ -961,8 +961,16 @@ def _steward_line(g: dict) -> str:
     if not s:
         return (f"  no steward: nobody hears when the user agrees to its proof or comments on it. `decide goal steward "
                 f"{g['id']}` makes this session its steward")
-    return _leash_line(s, "with the user's comments on it, when they agree to its proof, and with how that went").replace(
-        "  resumes", "  steward: resumes", 1)
+    return _leash_line(s, _steward_hears(g)).replace("  resumes", "  steward: resumes", 1)
+
+
+def _steward_hears(g: dict) -> str:
+    """What a goal's steward is resumed with from now on (the server's STEWARD_HEARS, in words)."""
+    if g["status"] != "active":
+        return "with the user's comments on it"
+    if g["standard"]:  # its check never passes or fails: what it finds goes to the sessions it starts
+        return "with the user's comments on it, and when they agree to its check"
+    return "with the user's comments on it, when they agree to its proof, and with how that went"
 
 
 def _condition_words(s: dict) -> str:
@@ -2131,8 +2139,8 @@ def _steward_prompt(g: dict) -> str:
     """What a new session is told that the user appointed as a goal's steward: it knows nothing else."""
     gid, s, state, p = g["id"], g["steward"], g["steward_state"], g["proof"]
     lines = [f"[decisions] {gid} \"{g['title']}\" ({g['url']}): the user appointed this session its steward. You're the one "
-             "session that tends this goal: you're resumed with the user's comments on it, when they agree to its proof, and "
-             "with how the proof went. Nobody is watching this session live: the user answers through Decisions.",
+             f"session that tends this goal: you're resumed {_steward_hears(g)}. Nobody is watching this session live: the "
+             "user answers through Decisions.",
              "", f"This session works in {s.get('cwd') or '~'} on {s['machine']}, with {agents.leash(s)}. Nobody is there to "
                  "allow it more."]
     if g["description"].strip():

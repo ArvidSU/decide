@@ -3019,7 +3019,7 @@ function stewardHtml(g) {
   switch (st.status) {
     case "armed":
       title = "Listening"; ic = "check-circle"; cls = "ok";
-      text = `${where[0].toUpperCase()}${where.slice(1)} hears when you agree to the proof, how it goes, and what you send it.`;
+      text = `${where[0].toUpperCase()}${where.slice(1)} hears ${!active ? "" : g.kind === "standard" ? "when you agree to the check, and " : "when you agree to the proof, how it goes, and "}what you send it.`;
       break;
     case "pending":
       if (stale || !rs.online) { cls = "warn"; ic = "clock"; title = born ? "Not started yet" : "Not told yet"; text = `${where[0].toUpperCase()}${where.slice(1)} ${born ? "starts" : `hears ${news}`} when that machine's resumer picks it up.${requestedText(st)}`; actions = againBtn(g.id, st) + (born ? "" : copyBtn); }
@@ -3041,7 +3041,7 @@ function stewardHtml(g) {
     case "capped": cls = "bad"; ic = "ban"; title = "Not told"; text = `The proof has failed ${st.failures} times in a row, and an agent is woken for at most ${st.max_failures}. Look into it, or resume it anyway; a new proof or a pass starts the count over.`; actions = againBtn(g.id, st, false) + copyBtn; break;
   }
   // Nothing left to tell it, but what comes next can't reach it.
-  if (title === "Listening" && !rs.online) { cls = "warn"; ic = "clock"; title = "Not reachable now"; text += ` What you agree to and write here waits until that machine's resumer is back.`; }
+  if (title === "Listening" && !rs.online) { cls = "warn"; ic = "clock"; title = "Not reachable now"; text += ` What you ${active ? "agree to and " : ""}write here waits until that machine's resumer is back.`; }
   return `<section class="block steward"><div class="block-head"><h2>Steward</h2><span class="spacer"></span>
       ${active ? appointBtn(false) : ""}<button class="btn small ghost danger" data-action="steward-remove">Remove</button></div>
     <div class="callout ${cls}" style="margin-top:0">${icon(ic, 18)}
@@ -3078,7 +3078,7 @@ async function appointSteward(g) {
         suggest: [...new Set(places.map((p) => p.cwd))], hint: first.why ? `Suggested: ${esc(first.why)}.` : "" },
       { name: "permissions", label: "What it may do, with nobody watching", value: first.permissions || APPOINT_MODES[first.agent][0][0],
         choices: ({ agent }) => APPOINT_MODES[agent].map(([value, label]) => ({ value, label })) }],
-    body: `<p>A new agent session starts now${g.steward ? "," : " and"} reads up on the goal${g.steward ? ` and takes over from the ${esc(g.steward.agent)} session on ${esc(g.steward.machine)}` : ""}. After that it's woken when you agree to the proof, when the proof has run, and with your comments.</p>` });
+    body: `<p>A new agent session starts now${g.steward ? "," : " and"} reads up on the goal${g.steward ? ` and takes over from the ${esc(g.steward.agent)} session on ${esc(g.steward.machine)}` : ""}. After that it's woken when you agree to the ${g.kind === "standard" ? "check" : "proof, when the proof has run"}, and with your comments.</p>` });
   if (!v) return;
   return goalAct(() => api("POST", `/api/goals/${g.id}/steward/appoint`, v), "Appointed");
 }
@@ -3407,7 +3407,7 @@ function renderGoal() {
     ${S.goalGraph.nodes.length > 1 ? `<section class="block"><div class="block-head"><h2>On the map</h2><span class="count">what it serves, and everything working toward it</span><span class="spacer"></span>
         <a class="btn small ghost" href="/map?focus=${esc(g.id)}" data-nav>${icon("map", 14)}Open in the map</a></div>${mapHtml(S.goalGraph, { focus: g.id })}</section>` : ""}
     <section class="block"><div class="block-head"><h2>Activity</h2><span class="count">${S.goalEvents.length} event${S.goalEvents.length === 1 ? "" : "s"} · tamper-evident</span></div>
-      ${composerHtml("goal", g.steward ? "" : `<p class="section-note">This goal has no steward, so only an agent waiting on it live hears what you send now. One you appoint later reads it.</p>`)}
+      ${composerHtml("goal", g.steward ? "" : `<p class="section-note">This goal has no steward, so only an agent waiting on it live hears what you send now. ${g.status === "active" ? "One you appoint later" : "A session that takes it on later"} reads it.</p>`)}
       <ul class="timeline">${[...S.goalEvents].reverse().map((e) => `<li>
         <span class="ic ${goalEventTone(e)}">${icon(goalEventIcon(e), 14)}</span>
         <div class="ev"><span class="who">${esc(e.actor)}</span> <span class="what">${goalEventText(e)}</span><span class="when" title="${esc(fullTime(e.ts))}">${ago(e.ts)}</span>
