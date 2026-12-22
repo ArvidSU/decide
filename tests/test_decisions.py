@@ -308,6 +308,23 @@ class DecisionsTest(unittest.TestCase):
         time.sleep(0.8)
         self.assertLessEqual(len(rx.received), n + 1)  # at most one already in flight
 
+    def test_a_webhook_and_watch_get_what_changed_upstream(self):
+        rx = Receiver()
+        up = self.create()
+        d = self.create(depends_on=[up["id"]], webhooks=[{"url": rx.url}])
+        env = os.environ | {"DECISIONS_URL": self.base, "PYTHONPATH": ROOT}
+        p = subprocess.Popen([sys.executable, "-m", "decisions", "watch", d["id"]], env=env,
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        try:
+            p.stderr.readline()  # "[watch] ... waiting"
+            self.call("PATCH", f"/api/decisions/{up['id']}", {"title": "Which coat?"}, actor="me")
+            out = p.communicate(timeout=15)[0]
+        finally:
+            p.kill()
+        self.assertIn("Which coat?", out.split(d["id"])[0])
+        self.assertTrue(rx.wait_for(1))
+        self.assertIn("diff", json.loads(rx.received[0][1])["event"]["data"])
+
     def test_global_webhook_and_event_filter(self):
         rx = Receiver()
         self.call("POST", "/api/webhooks", {"url": rx.url, "events": ["decision.*"]}, expect=201)

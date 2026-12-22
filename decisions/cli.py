@@ -1682,10 +1682,14 @@ def cmd_watch(args):
             print(json.dumps(payload, ensure_ascii=False, indent=2), flush=True)
         else:
             replay = " (already decided before watch started)" if payload["delivery"].get("replayed") else ""
-            print(f"event: {payload['event']['type']}{replay}")
-            if payload["event"]["type"] in TOLD_EVENTS:
-                print(f"{payload['event']['actor']} commented, for you: {payload['event']['data']['text']}")
-            print(_summary(payload["decision"]), flush=True)
+            event, d = payload["event"], payload["decision"]
+            print(f"event: {event['type']}{replay}")
+            # As `decide wait` says it: the summary doesn't have the comment or what changed upstream.
+            if event["type"] in TOLD_EVENTS:
+                print(f"{event['actor']} commented, for you: {event['data']['text']}")
+            if event["type"] == "dependency.edited":
+                print(_upstream_lines([event["data"]]) + "\n" + _upstream_check(d["id"]))
+            print(_summary(d), flush=True)
 
     try:
         payload = _receive(listen_host, args.port, secret, events, args.exec, not args.forever,

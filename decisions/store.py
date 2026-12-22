@@ -1463,14 +1463,16 @@ class Store:
                 snapshot = self._decision_dict(decision_id)
             if goal is None and goal_id:
                 goal = self._goal_dict(goal_id)
-            self._enqueue(sub, seq, ts, decision_id, etype, actor, snapshot, goal=goal,
-                          text=data.get("text") if etype in TOLD_EVENTS + QUIET_EVENTS else None)
+            # What the snapshot doesn't have: a comment's words, what was edited upstream.
+            said = data if etype == UPSTREAM_EDITED else \
+                {"text": data["text"]} if etype in TOLD_EVENTS + QUIET_EVENTS and data.get("text") else None
+            self._enqueue(sub, seq, ts, decision_id, etype, actor, snapshot, goal=goal, said=said)
 
-    def _enqueue(self, sub, seq, ts, decision_id, etype, actor, snapshot, replayed=False, goal=None, text=None):
+    def _enqueue(self, sub, seq, ts, decision_id, etype, actor, snapshot, replayed=False, goal=None, said=None):
         require_ack = self.cfg.webhook_require_ack if sub["require_ack"] is None else bool(sub["require_ack"])
         delivery_id = "dlv_" + secrets.token_hex(8)
         payload = {
-            "event": {"seq": seq, "type": etype, "ts": ts, "actor": actor} | ({"data": {"text": text}} if text else {}),
+            "event": {"seq": seq, "type": etype, "ts": ts, "actor": actor} | ({"data": said} if said else {}),
             "delivery": {
                 "id": delivery_id,
                 "subscription_id": sub["id"],
