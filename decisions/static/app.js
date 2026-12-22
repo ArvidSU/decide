@@ -1176,8 +1176,8 @@ async function renderSessions() {
 // Event types a global webhook can subscribe to, grouped and described.
 const HOOK_EVENTS = {
   "Outcome": { "decision.resolved": "Decided", "decision.expired": "Expired undecided", "decision.cancelled": "Cancelled", "decision.reopened": "Reopened" },
-  "Activity": { "decision.created": "Created", "decision.updated": "Edited or deadline moved", "decision.reminded": "Still undecided: high priority reminder", "decision.told": "Commented for the agent", "attributes.requested": "Attributes requested" },
-  "Options": { "options.added": "Options added", "options.suggested": "Options suggested", "options.updated": "Options updated", "options.excluded": "Options ruled out" },
+  "Activity": { "decision.created": "Created", "decision.updated": "Edited or deadline moved", "decision.reminded": "Still undecided: high priority reminder", "decision.told": "Commented for the agent", "attributes.requested": "Attributes requested", "attributes.request_cancelled": "Attribute request withdrawn" },
+  "Options": { "options.added": "Options added", "options.suggested": "Options suggested", "options.updated": "Options updated", "options.excluded": "Options ruled out", "options.included": "Options restored", "option.removed": "Option removed" },
   "Dependencies": { "decision.unblocked": "Unlocked: what it waited on is settled", "dependency.changed": "Something it depends on changed", "dependency.edited": "Something it depends on was edited while open" },
   "Goals": { "goal.created": "Goal created", "goal.updated": "Goal edited", "goal.achieved": "Goal achieved", "goal.abandoned": "Goal abandoned", "goal.reactivated": "Goal active again", "goal.told": "Commented for the agent", "steward.appointed": "Steward appointed", "steward.set": "A session took the goal on", "steward.removed": "Steward removed" },
   "Proof": { "proof.proposed": "Proof proposed", "proof.changed": "Proof changed", "proof.agreed": "Proof agreed on", "proof.ready": "Flagged as achieved", "proof.requested": "Proof asked for", "proof.ran": "Result waiting for a verdict", "proof.passed": "Proof passed", "proof.failed": "Proof failed" },
