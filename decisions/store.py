@@ -4298,7 +4298,7 @@ class Store:
             return "asks_you"
         return "waiting" if kind == "wait" else "open"
 
-    def _session_dict(self, sid: str, rows: dict[str, list], history: int = 0) -> dict:
+    def _session_dict(self, sid: str, rows: dict[str, list], history: int = 0, scope: Scope = ALL) -> dict:
         """A session's summary: who it is, what it's doing now (`state`, `now`), everything it left here, and with
         `history`, the latest that many events about any of it, newest first."""
         decisions, goals, waits = [], [], []
@@ -4341,7 +4341,9 @@ class Store:
                  "json_extract(data, '$.feedback.session.session_id')=?) OR (type='feedback.updated' AND "
                  f"json_extract(data, '$.id') IN ({marks(fids)})) OR (type LIKE 'feedback.ask%' AND "
                  "json_extract(data, '$.session_id')=?))))")
-        args = (*dids, *gids, *wids, sid, *fids, sid)
+        # The feedback events are found by session id alone, and a session may have left some in other spaces.
+        cond, scoped = scope.where("space")
+        where, args = where + cond, (*dids, *gids, *wids, sid, *fids, sid, *scoped)
         first, last, count = self.conn.execute(f"SELECT MIN(ts), MAX(ts), COUNT(*) FROM events WHERE {where}",
                                                args).fetchone()
         resumes = self.conn.execute(f"SELECT COUNT(*) FROM events WHERE {where} AND type IN "
@@ -4366,13 +4368,13 @@ class Store:
             if not rows:
                 raise ApiError(404, f"no session {sid} here: it asked no decision, tends no goal, made no wait and "
                                     "sent no feedback")
-            return self._session_dict(sid, rows, history)
+            return self._session_dict(sid, rows, history, scope)
 
     def sessions(self, scope: Scope = ALL, limit: int = 100) -> list[dict]:
         """The agent sessions that left something here, most recently active first, each as `session` gives it
         without its history and lists. Those with something going on now come first."""
         with self.lock:
-            out = [self._session_dict(sid, rows) for sid, rows in self._session_rows(None, scope).items() if sid]
+            out = [self._session_dict(sid, rows, scope=scope) for sid, rows in self._session_rows(None, scope).items() if sid]
         out.sort(key=lambda s: s["last_at"] or "", reverse=True)
         out.sort(key=lambda s: s["state"] == "idle")
         return [{k: v for k, v in s.items() if k not in ("decisions", "goals", "waits", "feedback")}

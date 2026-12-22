@@ -6533,6 +6533,16 @@ class SpacesTest(unittest.TestCase):
         beat = self.call("POST", "/api/resumer/heartbeat", {"machine": "mac"}, token="tok-work", expect=200)
         self.assertNotIn("home-mac", json.dumps(beat))
 
+    def test_a_sessions_history_leaves_out_other_spaces(self):
+        session = {"session_id": "shared", "agent": "claude-code", "machine": "m", "cwd": "/tmp"}
+        self.create("tok-work", resume=session)
+        self.call("POST", "/api/feedback", {"kind": "bug", "title": "Private secret", "session": session},
+                  token="tok-private", expect=201)
+        self.assertNotIn("Private secret", json.dumps(self.call("GET", "/api/sessions/shared", token="tok-work")))
+        mine = self.call("GET", "/api/sessions", token="tok-work")["sessions"][0]
+        self.assertEqual((mine["spaces"], mine["events"]), (["work"], 1))
+        self.assertIn("Private secret", json.dumps(self.call("GET", "/api/sessions/shared")))
+
     def test_event_feed_is_scoped(self):
         w = self.create("tok-work")
         p = self.create("tok-private")
