@@ -1,21 +1,21 @@
-"""One turn at a time in an agent session.
+"""Telling an agent session something, wherever it's at work, without ever running it in two processes at once.
 
 A session is one conversation, but any number of processes can have it open: the Claude desktop app, a terminal, a
-run of the resumer's. Each carries on from what it had, and doesn't see a turn another one adds. So a turn belongs
-where the session is already open (a *window*), and the resumer only starts a process of its own when there is none:
+run of the resumer's. Each carries on from what it had, and doesn't see a turn another one adds: two at work at once
+would be two agents in one transcript and one directory. So what the session is told goes to the process that is at
+work in it, or has it open (a *window*), and the resumer only starts one of its own when there is none:
 
 * `decide hook wake`, a Claude Code hook that runs in the background of each window (`asyncRewake`), waits there for
   the resumer's message (`wait_for_message`). The resumer hands it one (`wake`), the hook passes it on and ends, and
-  that wakes the window: the turn runs there, where the user has the session open. Of several windows, the one used
-  last gets it (`window`).
+  that wakes the window, or, if it's in the middle of a turn, the session hears it at its next step. Of several
+  windows, the one at work gets it, or else the one used last (`window`).
 * A session that's open nowhere, or whose windows have no hook waiting (it was opened before the hook was installed
-  and hasn't taken a turn since), is run headlessly by the resumer.
+  and hasn't taken a turn since), is run headlessly by the resumer, which tells that run what comes next (`feed`).
 
-Two turns at once would be two agents in one transcript and one directory. So the resumer waits while the session is
-in the middle of a turn somewhere (`agents.live_session`), and holds the session's lock (`claim` … `release`) while
-a turn of its own goes on, in a window or headless: a `UserPromptSubmit` hook (`decide hook prompt`) turns away a
-prompt typed into another window meanwhile. A session the resumer starts for a standard holds its lock the same way
-for as long as it runs, so what the user answers it meanwhile resumes it when it's over, not beside it.
+The resumer holds the session's lock (`claim` … `release`) while a turn it started or told something goes on. A
+`UserPromptSubmit` hook (`decide hook prompt`) passes a prompt typed into a window meanwhile on to the run in the
+background (`pass_on`), and turns it away when the turn is in another window, where it can be typed. A session the
+resumer starts for a standard holds its lock the same way for as long as it runs.
 
 After a turn, the prompt hook tells the windows that didn't see it about it, along with the next prompt typed there:
 what it was told, and how it answered. A window opened after the turn read it from the transcript, and isn't told.
@@ -43,7 +43,13 @@ HOOK_MARK = "-m decisions hook "  # how `ensure_hook` recognizes the hooks it in
 WAKES_SINCE = (2, 1, 346)
 WAKE_TIMEOUT = 7 * 86400  # seconds the waiting hook may wait; the session's next turn starts one again
 WAKE_POLL = 0.5  # seconds between the waiting hook's looks for a message
+WAKE_GATHER = 1.5  # seconds it waits for more once it has one, so that news sent together is heard together
+PASS_ON = 5  # seconds a run gets to take what the user typed into a window, before the prompt is turned away
+# Seconds a window woken in the middle of a turn has to be idle for that to be over: a message that came too late for
+# the turn it was sent into starts the next one at once.
+IDLE_FOR = float(os.environ.get("DECISIONS_WINDOW_IDLE") or 5)
 WAKE_CLIP = 8000  # characters of a message Claude Code is handed; a longer one is read from a file
+NEXT_MESSAGE = "\n\n---\n\n"  # between messages heard together
 WINDOWS = ("claude-desktop", "cli")  # the clients a user has a session open in, by `entrypoint`
 
 
@@ -121,17 +127,84 @@ def in_window(session_id: str, window: dict | None, log: str) -> None:
     started(session_id, os.getpid(), log, {"window": window and {k: window[k] for k in ("pid", "client")}})
 
 
+def tell(session_id: str, done: dict) -> None:
+    """Leave word of a run that just ended ({"id", "prompt", "log", "output", "window"?}), for the hook to tell the
+    windows that didn't see it."""
+    with open(os.path.join(_dir(session_id), "done.jsonl"), "a") as fh:
+        fh.write(json.dumps(done | {"finished": time.time()}) + "\n")
+
+
 def release(session_id: str, done: dict | None = None) -> None:
-    """Let go of the session's lock. `done`: the run that just ended ({"id", "prompt", "log", "output", "window"?}),
-    for the hook to tell the windows that didn't see it about."""
-    d = _dir(session_id)
+    """Let go of the session's lock. `done`: the run that just ended, to leave word of (`tell`)."""
     if done:
-        with open(os.path.join(d, "done.jsonl"), "a") as fh:
-            fh.write(json.dumps(done | {"finished": time.time()}) + "\n")
+        tell(session_id, done)
     try:
-        os.remove(os.path.join(d, "running.json"))
+        os.remove(os.path.join(_dir(session_id), "running.json"))
     except FileNotFoundError:
         pass
+
+
+def _hand(path: str, message: str, timeout: float) -> bool:
+    """Leave `message` at `path` for the process that waits there to take. False if it didn't within `timeout`
+    seconds, and then it won't: the message is taken back."""
+    tmp = f"{path}.{os.getpid()}.tmp"
+    with open(tmp, "w") as fh:
+        fh.write(message)
+    os.replace(tmp, path)
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if not os.path.exists(path):
+            return True
+        time.sleep(0.1)
+    try:
+        os.rename(path, tmp)  # either this takes it back, or it was just taken
+    except FileNotFoundError:
+        return True
+    os.remove(tmp)
+    return False
+
+
+def pass_on(session_id: str, text: str) -> bool:
+    """Pass what the user typed into a window on to the run that goes on in the session in the background. False if
+    the run didn't take it."""
+    path = os.path.join(_dir(session_id), f"typed-{time.time_ns()}-{os.getpid()}.json")
+    _write(path, {"text": text})
+    deadline = time.monotonic() + PASS_ON
+    while os.path.exists(path) or os.path.exists(path + ".taken"):  # `typed` puts back what the run doesn't take
+        if time.monotonic() > deadline:
+            try:
+                os.remove(path)
+                return False
+            except FileNotFoundError:
+                pass
+        time.sleep(0.05)
+    return True
+
+
+def typed(session_id: str, say) -> None:
+    """Hand what the user typed into other windows (`pass_on`) to `say`, oldest first and word for word: a session
+    takes a message for its user's when it reads like one, not with a note around it. What it returns None for, as
+    the run can't be told more, is left for the window to take back."""
+    d = _dir(session_id)
+    try:
+        names = [n for n in os.listdir(d) if n.startswith("typed-") and n.endswith(".json")]
+    except OSError:
+        return
+    for name in sorted(names):
+        path = os.path.join(d, name)
+        try:
+            os.rename(path, path + ".taken")
+        except FileNotFoundError:
+            continue
+        if not _alive(int(name.removesuffix(".json").split("-")[-1])):  # its window gave up on it
+            os.remove(path + ".taken")
+            continue
+        with open(path + ".taken") as fh:
+            m = json.load(fh)
+        if say(m["text"], typed=True) is None:
+            os.rename(path + ".taken", path)
+            return
+        os.remove(path + ".taken")
 
 
 def _window(session_id: str) -> tuple[int, float] | None:
@@ -230,24 +303,35 @@ def prompt_hook(event: dict, url: str | None = None) -> dict | None:
         doing = doing_text(agents.activity("claude-code", sid, run.get("since")))
         follow = [f"at {url.rstrip('/')}/s/{urllib.parse.quote(sid, safe='')}"] if url else []
         follow += [f"in {run['log']}"] if run.get("log") else []
+        where = (f"{'in ' + run['window']['client'] if run.get('window') else 'in the background'}, "
+                 f"{'started' if run.get('start') else 'resumed'} for {run['id']} (pid "
+                 f"{(run.get('window') or run)['pid']}, since {run['since']}{f', {took} ago' if took else ''}). "
+                 f"{doing + ' ' if doing else ''}")
+        follow = f" Follow the run {' or '.join(follow)}." if follow else ""
+        text = event.get("prompt")
+        # A command (/compact) is this window's, not something to tell the session.
+        if run.get("fed") and isinstance(text, str) and text.strip() and not text.lstrip().startswith("/"):
+            if pass_on(sid, text):
+                return {"decision": "block", "reason":
+                        f"Passed on: your message went to this session's run {where}It gets your message at its next "
+                        f"step and answers there: this window doesn't show that run. It got the text only, so a "
+                        f"picture has to wait until it's done.{follow}"}
+        there = (f"Send it there, in {run['window']['client']}, or here once that turn is done" if run.get("window") else
+                 "This window doesn't show that turn. Send your message again once it's done")
         return {"decision": "block", "reason":
-                f"Decisions has this session at work already, "
-                f"{'in ' + run['window']['client'] if run.get('window') else 'in the background'}, "
-                f"{'started' if run.get('start') else 'resumed'} for {run['id']} (pid "
-                f"{(run.get('window') or run)['pid']}, since {run['since']}{f', {took} ago' if took else ''}). "
-                f"{doing + ' ' if doing else ''}"
-                f"Two turns at once would work in the same conversation and files, so your message wasn't sent. "
-                f"This window doesn't show that turn. Send your message again once it's done: this session is then "
-                f"told what it did."
-                f"{' Follow the run ' + ' or '.join(follow) + '.' if follow else ''}"}
+                f"Decisions has this session at work already, {where}"
+                f"Two processes at once would work in the same conversation and files, so your message wasn't sent. "
+                f"{there}: this session is then told what it did.{follow}"}
     if not (window := here or _window(sid)) or not (news := _unheard(sid, window)):
         return None
     parts = ["[decisions] While this session was open here, the Decisions resumer ran it in another process. "
              "This conversation doesn't show those turns, but they happened: the files they changed are changed, "
              "and what they ran ran. Carry on from there, and don't redo what they did."]
     for r in news:
+        missed = "".join(f"\n\nThe user typed this here meanwhile, and the run ended before it heard it, so it's for "
+                         f"you:\n{text}" for text in r.get("missed") or [])
         parts.append(f"--- {r.get('id')}: resumed with this prompt:\n{_clip(r.get('prompt', ''), 4000)}\n\n"
-                     f"The end of its output (full log: {r.get('log')}):\n{_clip(r.get('output', ''), 3000, True)}")
+                     f"The end of its output (full log: {r.get('log')}):\n{_clip(r.get('output', ''), 3000, True)}{missed}")
     ids = ", ".join(dict.fromkeys(str(r.get("id")) for r in news))
     return {"hookSpecificOutput": {"hookEventName": "UserPromptSubmit", "additionalContext": "\n\n".join(parts)},
             "systemMessage": f"Decisions resumed this session elsewhere with {ids}; it's been told what "
@@ -326,12 +410,16 @@ def wait_for_message(event: dict) -> str | None:
                 time.sleep(0.05)
         else:
             return None
-        looked = time.monotonic()
+        looked, got, last = time.monotonic(), [], 0.0
         while True:
+            if got and time.monotonic() - last > WAKE_GATHER:
+                return NEXT_MESSAGE.join(got)
             try:
+                if got and sum(map(len, got)) + os.path.getsize(path + ".message") > WAKE_CLIP:
+                    return NEXT_MESSAGE.join(got)  # more than Claude Code passes on: that one goes with the next
                 os.rename(path + ".message", path + ".taken")
             except FileNotFoundError:
-                if time.monotonic() - looked > 10:
+                if not got and time.monotonic() - looked > 10:
                     looked = time.monotonic()
                     if os.getppid() == 1 or not _entry(pid, sid):
                         for leftover in (path, path + ".taken"):
@@ -340,10 +428,11 @@ def wait_for_message(event: dict) -> str | None:
                             except FileNotFoundError:
                                 pass
                         return None
-                time.sleep(WAKE_POLL)
+                time.sleep(WAKE_POLL / 5 if got else WAKE_POLL)
                 continue
             with open(path + ".taken") as fh:
-                return fh.read()
+                got.append(fh.read())
+            last = time.monotonic()
 
 
 def _tidy(session_id: str) -> None:
@@ -360,12 +449,14 @@ def _tidy(session_id: str) -> None:
             pass
 
 
-def window(session_id: str) -> dict | None:
-    """The window to run the session's next turn in: of those that have a hook waiting for it, the one used last.
-    {"pid", "client"}, or None."""
+def window(session_id: str, only: int | None = None) -> dict | None:
+    """The window to tell the session something in: of those that have a hook waiting for it, the one used last, or
+    window `only`. {"pid", "client"}, or None."""
     found = []
     for s in agents.registry():
         pid = s.get("pid")
+        if only and pid != only:
+            continue
         if s.get("sessionId") != session_id or not isinstance(pid, int) or not _alive(pid):
             continue
         path = _waiter(session_id, pid)
@@ -382,27 +473,18 @@ def window(session_id: str) -> dict | None:
 
 
 def wake(session_id: str, pid: int, message: str, timeout: float = 10) -> bool:
-    """Hand `message` to the hook that waits in window `pid`, which wakes the session there with it. False if none
-    took it, and then none will."""
-    path = _waiter(session_id, pid) + ".message"
-    tmp = path + ".tmp"
-    with open(tmp, "w") as fh:
-        fh.write(message)
-    os.replace(tmp, path)
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        if not os.path.exists(path):
-            return True
-        time.sleep(0.1)
-    try:
-        os.rename(path, tmp)  # either this takes it back, or the hook just took it
-    except FileNotFoundError:
-        return True
-    os.remove(tmp)
-    return False
+    """Hand `message` to the hook that waits in window `pid`, which wakes the session there with it, or tells it at
+    its next step if it's in the middle of a turn. False if none took it, and then none will."""
+    return _hand(_waiter(session_id, pid) + ".message", message, timeout)
 
 
-def wake_message(prompt: str, log: str) -> str:
+# What news ends with that reaches a session in the middle of a turn. The news itself comes first, as it always does.
+MEANWHILE = ("\n\nThis came while you were working. If you want to be sure of it, look it up with the `decide` command "
+             "above; then act on it as on anything your user tells you: carry on, change course or stop, as it calls "
+             "for, and don't drop what it doesn't touch.")
+
+
+def wake_message(prompt: str, log: str, during: bool = False) -> str:
     """What a window is woken with. Claude Code marks what a hook says as not typed by the user, and it isn't: say
     where it comes from, and where the session can see for itself what the user did. `log` has all of it."""
     head = ("[decisions] The user's Decisions resumer woke this session here, where it's open, because something "
@@ -410,13 +492,15 @@ def wake_message(prompt: str, log: str) -> str:
             "agreed to or wrote is in Decisions' own log, which only records it as theirs when they did it there: "
             "look with the `decide … get` command it names before you act on it, and then act on what that shows "
             "as you would if they had told you here.\n\n")
+    prompt += MEANWHILE if during else ""
     if len(prompt) <= WAKE_CLIP - len(head):
         return head + prompt
     return head + prompt[:WAKE_CLIP // 2] + f"…\n\nThat's only the start. Read the rest first: {log}"
 
 
-def turn(session_id: str, pid: int, since: float) -> str:
-    """How the turn stands that window `pid` was woken for at `since` (epoch seconds), as Claude Code says:
+def turn(session_id: str, pid: int, since: float, during: bool = False) -> str:
+    """How the turn stands that window `pid` was woken for at `since` (epoch seconds), or `during` which it was told
+    something, as Claude Code says:
     `coming` (not begun), `going`, `asks` (it waits for the user's answer there), `over`, or `closed` (the window is
     gone, or has another session open)."""
     s = _entry(pid, session_id)
@@ -427,7 +511,9 @@ def turn(session_id: str, pid: int, since: float) -> str:
         return "going"
     if status != "idle":
         return "asks"
-    return "over" if isinstance(at, (int, float)) and at / 1000 > since else "coming"
+    if not isinstance(at, (int, float)) or at / 1000 <= since:
+        return "coming"
+    return "going" if during and time.time() - at / 1000 < IDLE_FOR else "over"
 
 
 def run_wake_hook() -> int:

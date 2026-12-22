@@ -40,15 +40,20 @@ class Agent:
     # headless, a new session, for a standard's change of condition or as a goal's steward; gets $RESUME_PROMPT, $RESUME_CWD, and
     # $RESUME_SESSION_ID when the agent takes the new session's id up front
     start_command: str = ""
+    # whether those two read what the session is told from their standard input, and more of it while they run (`feed`)
+    fed: bool = False
 
+
+# Claude Code reading what it's told from its standard input, one JSON message a line, and saying what it does the same way.
+_FED = "-p --input-format stream-json --output-format stream-json --verbose --replay-user-messages"
 
 AGENTS = {a.name: a for a in [
     Agent("claude-code", "claude", "CLAUDE_CODE_SESSION_ID",
-          'claude --resume "$RESUME_SESSION_ID" -p "$RESUME_PROMPT"{mode} --allowedTools "Bash(decide:*)"{allow}{dirs}',
+          f'claude --resume "$RESUME_SESSION_ID" {_FED}' '{mode} --allowedTools "Bash(decide:*)"{allow}{dirs}',
           'claude --resume "$RESUME_SESSION_ID" --fork-session -p "$RESUME_PROMPT" --allowedTools "Bash(decide:*)"',
           "claude --resume {session}{mode}{allow}{dirs}", "~/.claude/skills", "claude", "acceptEdits", "claude", "claude",
-          start_command='claude -p "$RESUME_PROMPT" --session-id "$RESUME_SESSION_ID"{mode} '
-                        '--allowedTools "Bash(decide:*)"{allow}{dirs}'),
+          start_command=f'claude {_FED} --session-id "$RESUME_SESSION_ID"' '{mode} '
+                        '--allowedTools "Bash(decide:*)"{allow}{dirs}', fed=True),
     # The session's sandbox (workspace-write if unknown), plus network so `decide` can reach the server.
     Agent("codex", "codex", "CODEX_THREAD_ID",
           'codex exec resume{mode} -c sandbox_workspace_write.network_access=true{dirs} '
@@ -64,8 +69,7 @@ SHARED_SKILLS_DIR = "~/.agents/skills"
 
 # What a resumed run gets in its environment, unless the resumer's own environment says otherwise. Claude Code in
 # print mode stops the background subagents a turn started 10 minutes after the turn ends; 0 lets them finish, as
-# they would in an open session. The resumer runs one turn per session at a time, so nothing waits on it but
-# that session's next wake-up.
+# they would in an open session. Meanwhile the run still takes what the session is told next (`feed`).
 RUN_ENV = {"CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS": "0"}
 
 # How an agent says a run ended on its usage limit, at the end of its output: Claude Code ("You've hit your 5-hour
@@ -237,7 +241,7 @@ def has_transcript(agent: str, session_id: str) -> bool:
 ACTIVITY_TAIL = 1 << 20  # bytes at the end of a transcript to look at for what the session did last
 
 
-def _tool_text(name: str, args) -> str:
+def tool_text(name: str, args) -> str:
     """A tool call in a line: what its caller said it does, else the command it runs, else its name."""
     if isinstance(args, str):
         try:
@@ -302,7 +306,7 @@ def activity(agent: str, session_id: str, since: str | None = None, clip: int = 
                 elif b.get("type") == "tool_use" and b.get("name") == "TaskStop":  # ends a background task
                     ended.add(tasks.get(str((b.get("input") or {}).get("task_id"))))
                 elif b.get("type") == "tool_use" and b.get("id"):
-                    text = _tool_text(str(b.get("name") or "tool"), b.get("input"))
+                    text = tool_text(str(b.get("name") or "tool"), b.get("input"))
                     if isinstance(b.get("input"), dict) and b["input"].get("run_in_background"):
                         background[b["id"]] = text
                     else:
@@ -320,7 +324,7 @@ def activity(agent: str, session_id: str, since: str | None = None, clip: int = 
                 text = "".join(c.get("text", "") for c in payload.get("content") or [] if isinstance(c, dict))
                 said = text if text.strip() else said
             elif kind in ("function_call", "custom_tool_call", "local_shell_call") and payload.get("call_id"):
-                calls[payload["call_id"]] = _tool_text(str(payload.get("name") or "shell"),
+                calls[payload["call_id"]] = tool_text(str(payload.get("name") or "shell"),
                                                        payload.get("arguments") or payload.get("input")
                                                        or payload.get("action"))
             elif kind in ("function_call_output", "custom_tool_call_output", "local_shell_call_output"):
@@ -466,7 +470,8 @@ def live_session(session_id: str, besides: int | None = None) -> dict | None:
             listed.add(pid)
             status = s.get("status")
             found.append({"pid": pid, "client": client_name(s),
-                          "busy": {"busy": True, "idle": False}.get(status)})
+                          # Any other status is a turn that waits for the user's answer there.
+                          "busy": status != "idle" if isinstance(status, str) else None})
     named = {pid for pid, (_, args) in procs.items()
              if any(t == session_id or t.endswith("=" + session_id) for t in args.split())
              and not ours(pid) and pid not in registered and not listed & set(chain(pid))}

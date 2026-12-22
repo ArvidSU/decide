@@ -1908,9 +1908,15 @@ function progressHtml(st) {
 function whereText(st) {
   const x = st?.detail || {};
   if (st?.status !== "started") return "";
+  if (x.with) return ` The session was at work in the background for ${esc(x.with)} (pid ${esc(x.pid)}) and heard it there. Follow it here.`;
+  if (x.during) return ` It heard it in the middle of a turn in ${esc(x.window.client)} (pid ${esc(x.window.pid)}): follow it there.`;
   if (x.window) return ` It runs where the session is open, in ${esc(x.window.client)} (pid ${esc(x.window.pid)}): follow it there.`;
   return ` It runs in the background${x.pid ? ` (pid ${esc(x.pid)})` : ""}, so an open window doesn't show it. Follow it here.`;
 }
+
+// A session that was at work already heard it there, at its next step: what `resume.started` says then.
+const heardAtWork = (x, who) => x.with ? `told ${who}, at work in the background for ${esc(x.with)}` :
+  x.during ? `told ${who} in the middle of a turn in ${esc(x.window.client)}` : "";
 
 function queuedText(st) {
   return `Codex accepted the message ${ago(st.since)}. Follow the turn in the open thread.`;
@@ -1919,7 +1925,8 @@ function queuedText(st) {
 function waitingText(st, agent, why = "") {
   const x = st.detail || {};
   if (x.awaiting_idle) return { text: "The resumer is waiting for Codex to finish its turn. It will queue the message when the thread is idle or resume it when it closes." };
-  if (x.live?.busy) return { text: `The ${agent} session is in the middle of a turn in ${esc(x.live.client)} (pid ${esc(x.live.pid)}). It hears this as soon as that turn ends${why}.` };
+  if (x.live?.busy) return { text: `The ${agent} session is in the middle of a turn in ${esc(x.live.client)} (pid ${esc(x.live.pid)}). It hears this at a coming step of that turn, or as soon as the turn ends${why}.` };
+  if (x.told) return { text: `Told to the run that's going on in the same ${agent} session (${esc(x.told.id)}'s, pid ${esc(x.told.pid)}). It hears this at its next step${why}.` };
   if (x.live) return { live: true, text: `The ${agent} session is open in ${esc(x.live.client)}${x.live.pid ? ` (pid ${esc(x.live.pid)})` : ""}, so it isn't started a second time${why}. Copy the message and paste it into that session, then mark it resumed. Or close the session there, and it's resumed here.` };
   if (x.behind) return { text: `${x.behind.start ? `The ${agent} session started for ${esc(x.behind.id)}` : `${esc(x.behind.id)}'s resume of the same ${agent} session`} is still running (pid ${esc(x.behind.pid)}, since <span title="${esc(fullTime(x.behind.since))}">${ago(x.behind.since)}</span>). This one runs right after${why}, and tells it only what it hasn't heard.` };
   return { text: esc(x.reason || "Something else runs the session.") };
@@ -2415,12 +2422,12 @@ function eventText(e, d = S.d) {
     case "options.included": return `restored <strong>${esc(x.option_ids.map(label).join(", "))}</strong>`;
     case "attributes.requested": return `asked for ${Object.entries(x.attributes).map(([k, v]) => `<strong>${esc(k)}</strong>${v.description ? ` (${esc(v.description)})` : ""}`).join(", ")}`;
     case "attributes.request_cancelled": return `withdrew the request for <strong>${esc(x.key)}</strong>`;
-    case "resume.started": return x.window ? `woke the agent session in ${esc(x.window.client)}` : "started resuming the agent session";
+    case "resume.started": return heardAtWork(x, "the agent session") || (x.window ? `woke the agent session in ${esc(x.window.client)}` : "started resuming the agent session");
     case "resume.queued": return "queued the message in the open Codex thread";
     case "resume.finished": return "resumed the agent session";
     case "resume.failed": return `couldn't resume the agent session${x.error || x.exit_code != null ? quote(x.error || `exit ${x.exit_code}`) : ""}`;
     case "resume.skipped": return `left it to the live session to hear${x.reason ? quote(x.reason) : ""}`;
-    case "resume.waiting": return `held off resuming the agent session${x.reason ? quote(x.reason) : ""}`;
+    case "resume.waiting": return `${x.told ? "passed it on to the agent session's run" : "held off resuming the agent session"}${x.reason ? quote(x.reason) : ""}`;
     case "resume.manual": return "resumed the agent session by hand";
     case "resume.requested": return `asked for the agent session to be resumed again${x.note ? quote(x.note) : ""}`;
     case "permissions.asked": case "permissions.allowed": case "permissions.declined": case "permissions.lapsed": return permissionText(e);
@@ -3095,12 +3102,12 @@ function goalEventText(e) {
     case "steward.updated": return `changed what the steward has: it works in <code>${esc(x.steward.cwd || "~")}</code>, with permissions ${leashHtml(x.steward)}`;
     case "steward.appointed": return `appointed a new ${esc(x.steward.agent)} session its steward, in <code>${esc(x.steward.cwd)}</code> on ${esc(x.steward.machine)}, with permissions ${leashHtml({ ...x.steward, appointed: false, permissions_set: false }).replace(", as the session had them", "")}`;
     case "steward.removed": return "removed its steward";
-    case "resume.started": return x.window ? `woke the steward in ${esc(x.window.client)}` : "started the steward's session on it";
+    case "resume.started": return heardAtWork(x, "the steward") || (x.window ? `woke the steward in ${esc(x.window.client)}` : "started the steward's session on it");
     case "resume.queued": return "queued the message in the open Codex thread";
     case "resume.finished": return "told the steward";
     case "resume.failed": return `couldn't start the steward's session${quote(x.error || (x.exit_code != null ? `exit ${x.exit_code}` : ""))}`;
     case "resume.skipped": return `left it to the live session to hear${quote(x.reason)}`;
-    case "resume.waiting": return `held off waking the steward${quote(x.reason)}`;
+    case "resume.waiting": return `${x.told ? "passed it on to the steward's run" : "held off waking the steward"}${quote(x.reason)}`;
     case "resume.manual": return "told the steward by hand";
     case "resume.requested": return `asked for the steward to be woken again${quote(x.note)}`;
     default: return esc(e.type);

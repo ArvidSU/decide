@@ -1203,6 +1203,7 @@ class DecisionsTest(unittest.TestCase):
             self.assertIn("/logs/G-1-2.log", long)
 
     def test_resumer_wakes_a_session_in_the_window_it_is_open_in(self):
+        sid = f"s-w-{uuid.uuid4()}"  # its own: a command naming it in another run of the tests would hold it up
         from decisions import config, turns
         home, state = os.path.join(self.tmp, "claude"), os.path.join(self.tmp, "state")
         os.makedirs(os.path.join(home, "sessions")); os.makedirs(os.path.join(home, "projects", "p"))
@@ -1214,7 +1215,7 @@ class DecisionsTest(unittest.TestCase):
                             "DECISIONS_STATE_DIR": state, "CLAUDE_CONFIG_DIR": home, "DECISIONS_RESUME_WAIT_POLL": "0.3",
                             "DECISIONS_WINDOW_POLL": "0.1", "DECISIONS_RESUMER_BEAT": "0.3",
                             "PATH": bin_ + os.pathsep + os.environ["PATH"]}
-        target = {"session_id": "s-w", "agent": "claude-code", "machine": "mb", "cwd": self.tmp}
+        target = {"session_id": sid, "agent": "claude-code", "machine": "mb", "cwd": self.tmp}
         ids = [self.create(resume=target)["id"] for _ in range(4)]
         state_of = lambda i: self.call("GET", f"/api/decisions/{i}")["resume_state"]
         resolve = lambda i: self.call("POST", f"/api/decisions/{i}/resolve", {"selected": ["1"]}, actor="me")
@@ -1226,47 +1227,347 @@ class DecisionsTest(unittest.TestCase):
                 time.sleep(0.05)
             self.fail([state_of(i) for i in ids])
         def wrote(text, **x):
-            with open(os.path.join(home, "projects", "p", "s-w.jsonl"), "a") as fh:
+            with open(os.path.join(home, "projects", "p", f"{sid}.jsonl"), "a") as fh:
                 fh.write(json.dumps({"type": "assistant", "message": {"content": [{"type": "text", "text": text}]}} | x) + "\n")
         resumer = subprocess.Popen([sys.executable, "-m", "decisions", "resumer", "run"], env=env,
                                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
         self.addCleanup(lambda: (resumer.terminate(), resumer.communicate(timeout=10)))
         with mock.patch.object(config, "STATE_DIR", state), mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": home}):
             resumer.stdout.readline()  # it has told the sessions here that may be woken to wait for it
-            win, say = self._window(home, "s-w")
-            until(lambda: turns.window("s-w"))
+            win, say = self._window(home, sid)
+            until(lambda: turns.window(sid))
             resolve(ids[0])
-            woken = os.path.join(self.tmp, f"s-w-{win.pid}.woken")
+            woken = os.path.join(self.tmp, f"{sid}-{win.pid}.woken")
             until(lambda: os.path.exists(woken) and f"[decisions] {ids[0]}" in open(woken).read())
             say(status="busy")
             st = until(lambda: state_of(ids[0])["status"] == "started" and state_of(ids[0]))
             self.assertEqual(st["detail"]["window"], {"pid": win.pid, "client": "the Claude desktop app"})
             # Its own prompts pass, the woken one among them; another window's wait, and say where the turn is.
             with mock.patch.object(turns, "_window", return_value=(win.pid, 1.0)):
-                self.assertIsNone(turns.prompt_hook({"session_id": "s-w"}))
+                self.assertIsNone(turns.prompt_hook({"session_id": sid}))
             with mock.patch.object(turns, "_window", return_value=(1, 1.0)):
-                self.assertIn("in the Claude desktop app, resumed for", turns.prompt_hook({"session_id": "s-w"})["reason"])
+                self.assertIn("in the Claude desktop app, resumed for", turns.prompt_hook({"session_id": sid})["reason"])
             # It stops to ask the user something there: the page says so.
             say(status="waiting")
             until(lambda: (state_of(ids[0]).get("progress") or {}).get("asks_you"))
             say(status="busy"); wrote("Did it."); say(status="idle")
             st = until(lambda: state_of(ids[0])["status"] == "finished" and state_of(ids[0]))
             self.assertEqual(st["detail"]["output_tail"], "Did it.")
-            until(lambda: turns.holding("s-w") is None)
+            until(lambda: turns.holding(sid) is None)
             # The window saw its own turn; another one hears of it.
             with mock.patch.object(turns, "_window", return_value=(win.pid, 1.0)):
-                self.assertIsNone(turns.prompt_hook({"session_id": "s-w"}))
+                self.assertIsNone(turns.prompt_hook({"session_id": sid}))
             with mock.patch.object(turns, "_window", return_value=(1, 1.0)):
-                self.assertIn("Did it.", turns.prompt_hook({"session_id": "s-w"})["hookSpecificOutput"]["additionalContext"])
+                self.assertIn("Did it.", turns.prompt_hook({"session_id": sid})["hookSpecificOutput"]["additionalContext"])
             # A turn that breaks off on the usage limit waits it out.
-            until(lambda: turns.window("s-w"))
+            until(lambda: turns.window(sid))
             resolve(ids[1])
             until(lambda: state_of(ids[1])["status"] == "started")
             wrote("You've hit your 5-hour limit · resets 4:50pm (Europe/Stockholm)", isApiErrorMessage=True); say(status="idle")
             until(lambda: (state_of(ids[1]).get("detail") or {}).get("limited_until"))
         self.assertFalse(os.path.exists(os.path.join(self.tmp, "headless")))
 
+    def _fake_claude(self):
+        """A stand-in for `claude -p --input-format stream-json` in a directory for the PATH: it takes up what it's
+        told each time its work comes to a next step (`step()`), saying so as the real one does, ends its turn once
+        `<tmp>/end` exists, and runs until its input is closed. It notes each run and what it heard in it."""
+        bin_ = os.path.join(self.tmp, "bin"); os.makedirs(bin_)
+        with open(os.path.join(bin_, "claude"), "w") as fh:
+            fh.write(f"""#!{sys.executable}
+import json, os, sys, threading, time
+a, tmp, inbox, eof = sys.argv[1:], {self.tmp!r}, [], threading.Event()
+def read():
+    for line in sys.stdin: inbox.append(json.loads(line))
+    eof.set()
+threading.Thread(target=read, daemon=True).start()
+def out(**e): print(json.dumps(e), flush=True)
+def hear():
+    while inbox:
+        m = inbox.pop(0)
+        with open(tmp + "/heard", "a") as f: f.write(json.dumps([os.getpid(), m["message"]["content"]]) + "\\n")
+        out(**m, isReplay=True)
+with open(tmp + "/ran", "a") as f: f.write(str(os.getpid()) + "\\n")
+while not inbox: time.sleep(0.02)
+hear()
+steps = 0
+while True:
+    out(type="assistant", message={{"content": [{{"type": "tool_use", "name": "Bash", "input": {{"description": "Run the tests"}}}}]}})
+    while not os.path.exists(tmp + "/end"):
+        if os.path.exists(f"{{tmp}}/step{{steps}}"):
+            steps += 1; hear()
+        time.sleep(0.02)
+    out(type="assistant", message={{"content": [{{"type": "text", "text": "All done."}}]}})
+    out(type="result", is_error=False, result="All done.")
+    while not inbox and not eof.is_set(): time.sleep(0.02)
+    if not inbox: break
+    hear()
+""")
+        os.chmod(os.path.join(bin_, "claude"), 0o755)
+        steps = iter(range(100))
+        def step():
+            open(os.path.join(self.tmp, f"step{next(steps)}"), "w").close()
+        def lines(name):
+            path = os.path.join(self.tmp, name)
+            return [json.loads(x) for x in open(path)] if os.path.exists(path) else []
+        return bin_, step, lines
+
+    def _resumer(self, bin_, **more):
+        """A resumer with its own state and Claude Code home, and what a test of it needs: (environment, a function
+        that waits for something to be true)."""
+        home, state = os.path.join(self.tmp, "claude"), os.path.join(self.tmp, "state")
+        os.makedirs(os.path.join(home, "sessions")); os.makedirs(os.path.join(home, "projects", "p"))
+        env = {k: v for k, v in os.environ.items() if k not in ("CLAUDE_CODE_SESSION_ID", "CODEX_THREAD_ID")} | {
+            "DECISIONS_URL": self.base, "PYTHONPATH": ROOT, "DECISIONS_MACHINE": "mb", "DECISIONS_STATE_DIR": state,
+            "CLAUDE_CONFIG_DIR": home, "DECISIONS_RESUME_WAIT_POLL": "0.2", "DECISIONS_WINDOW_POLL": "0.1",
+            "DECISIONS_WINDOW_IDLE": "0.5", "DECISIONS_RESUMER_BEAT": "0.3",
+            "PATH": bin_ + os.pathsep + os.environ["PATH"]} | more
+        resumer = subprocess.Popen([sys.executable, "-m", "decisions", "resumer", "run"], env=env,
+                                   stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        self.addCleanup(lambda: (resumer.terminate(), resumer.communicate(timeout=10)))
+        resumer.stdout.readline()
+        def until(what, timeout=15):
+            end = time.time() + timeout
+            while time.time() < end:
+                if x := what():
+                    return x
+                time.sleep(0.03)
+            self.fail("it didn't happen")
+        return home, state, until
+
+    def test_what_comes_while_a_session_runs_in_the_background_reaches_that_run(self):
+        sid = f"s-bg-{uuid.uuid4()}"  # its own: a command naming it in another run of the tests would hold it up
+        from decisions import config, turns
+        bin_, step, lines = self._fake_claude()
+        target = {"session_id": sid, "agent": "claude-code", "machine": "mb", "cwd": self.tmp}
+        a, b, c = (self.create(resume=target)["id"] for _ in range(3))
+        home, state, until = self._resumer(bin_)
+        get = lambda i: self.call("GET", f"/api/decisions/{i}")["resume_state"]
+        resolve = lambda i: self.call("POST", f"/api/decisions/{i}/resolve", {"selected": ["1"]}, actor="me")
+        heard = lambda: [text for _, text in lines("heard")]
+        with mock.patch.object(config, "STATE_DIR", state), mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": home}):
+            resolve(a)
+            run = until(lambda: get(a)["status"] == "started" and get(a))["detail"]
+            until(heard)
+            # Two more, and what the user types in a window that has the session open, while it's in one step.
+            resolve(b); resolve(c)
+            for i in (b, c):
+                st = until(lambda: get(i)["status"] == "waiting" and get(i))
+                self.assertEqual((st["detail"]["told"]["id"], st["detail"]["told"]["pid"]), (a, run["pid"]))
+                self.assertIn("hears it at its next step", st["detail"]["reason"])
+            until(lambda: (turns.holding(sid) or {}).get("fed"))
+            passed = turns.prompt_hook({"session_id": sid, "prompt": "Skip the docs"}, "http://decide:8787")
+            self.assertEqual(passed["decision"], "block")
+            self.assertTrue(passed["reason"].startswith("Passed on: your message went to this session's run in the background"))
+            self.assertIn(f"http://decide:8787/s/{sid}", passed["reason"])
+            # A command is the window's own, not something to tell the session.
+            self.assertIn("wasn't sent", turns.prompt_hook({"session_id": sid, "prompt": "/compact"})["reason"])
+            self.assertEqual(len(heard()), 1)
+            step()
+            until(lambda: len(heard()) == 4)
+            for i in (b, c):  # all of it in the one step, by the one run
+                st = until(lambda: get(i)["status"] == "started" and get(i))
+                self.assertEqual((st["detail"]["with"], st["detail"]["pid"]), (a, run["pid"]))
+                news = next(t for t in heard() if f"[decisions] {i} " in t)
+                self.assertIn("This came while you were working", news)
+                self.assertIn(f"decide get {i}", news)
+            self.assertEqual(heard()[-1], "Skip the docs")
+            # The pages show what the run is doing for each of them.
+            with open(os.path.join(home, "projects", "p", f"{sid}.jsonl"), "w") as fh:
+                fh.write(json.dumps({"type": "assistant", "message": {"content": [{"type": "text", "text": "On it."}]}}) + "\n")
+            for i in (a, b, c):
+                until(lambda: (get(i).get("progress") or {}).get("said") == "On it.")
+            open(os.path.join(self.tmp, "end"), "w").close()
+            for i in (a, b, c):
+                st = until(lambda: get(i)["status"] == "finished" and get(i))
+                self.assertEqual((st["detail"]["output_tail"], st["detail"]["exit_code"]), ("All done.", 0))
+            self.assertEqual(len(lines("ran")), 1)
+            until(lambda: turns.holding(sid) is None)
+            # The log says in words what went on.
+            with open(run["log"]) as fh:
+                log = fh.read()
+            self.assertIn("[Run the tests]\n", log)
+            self.assertIn("> Skip the docs\n", log)
+            self.assertIn("All done.\n", log)
+            # The window hears of all of it with the next prompt there.
+            with mock.patch.object(turns, "_window", return_value=(1, 1.0)):
+                told = turns.prompt_hook({"session_id": sid, "prompt": "And?"})["hookSpecificOutput"]["additionalContext"]
+            self.assertIn("Skip the docs", told)
+            self.assertIn("All done.", told)
+
+    def test_what_needs_more_than_a_run_may_do_waits_and_resumes_the_session_with_it(self):
+        sid = f"s-perm-{uuid.uuid4()}"  # its own: a command naming it in another run of the tests would hold it up
+        bin_, step, lines = self._fake_claude()
+        target = {"session_id": sid, "agent": "claude-code", "machine": "mb", "cwd": self.tmp}
+        a = self.create(resume=target | {"permissions": "acceptEdits"})["id"]
+        b = self.create(resume=target | {"permissions": "acceptEdits", "allow": ["Bash(gh:*)"]})["id"]
+        home, state, until = self._resumer(bin_)
+        get = lambda i: self.call("GET", f"/api/decisions/{i}")["resume_state"]
+        resolve = lambda i: self.call("POST", f"/api/decisions/{i}/resolve", {"selected": ["1"]}, actor="me")
+        resolve(a)
+        until(lambda: lines("heard"))
+        resolve(b)
+        st = until(lambda: get(b)["status"] == "waiting" and get(b))
+        self.assertEqual(st["detail"]["behind"]["id"], a)
+        self.assertIn("resumed after that, with the permissions set for this", st["detail"]["reason"])
+        step(); time.sleep(0.5)
+        self.assertEqual(len(lines("heard")), 1)
+        open(os.path.join(self.tmp, "end"), "w").close()
+        until(lambda: get(b)["status"] == "finished")
+        self.assertEqual((get(a)["status"], len(lines("ran"))), ("finished", 2))
+        from decisions import cli
+        run = {"may": cli._may(target | {"allow": ["Bash(gh:*)"]})}
+        for needs, state, ok in ((target, {"trigger": "decision.resolved"}, True),
+                                 (target | {"allow": ["Bash(gh:*)"]}, {"trigger": "decision.told"}, True),
+                                 (target | {"permissions": "auto"}, {"trigger": "decision.resolved"}, False),
+                                 (target | {"add_dirs": ["/x"]}, {"trigger": "decision.resolved"}, False),
+                                 (target, {"trigger": "permissions.allowed"}, False),
+                                 (target, {"trigger": "goal.told", "permissions": [{"type": "permissions.allowed"}]}, False),
+                                 (target, {"trigger": "permissions.declined"}, True)):
+            self.assertEqual(cli._has_what_it_needs(run, needs, state), ok, (needs, state))
+
+    def test_a_run_that_ends_without_hearing_something_leaves_it_to_the_next_one(self):
+        from decisions import config, turns
+        from decisions.feed import Feed
+        state = os.path.join(self.tmp, "state")
+        # A run that breaks off on what it's doing: it never takes up what it's told meanwhile.
+        code = ("import json, sys, time; m = json.loads(sys.stdin.readline()); print(json.dumps(m), flush=True); "
+                "sys.stdin.readline(); time.sleep(0.3); print('Killed'); sys.exit(3)")
+        with mock.patch.object(config, "STATE_DIR", state):
+            turns.claim("s1", "D-1", "2026-12-22T21:00:00Z")
+            proc = subprocess.Popen([sys.executable, "-c", code], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+            with open(os.path.join(self.tmp, "log"), "w") as log:
+                feed = Feed(proc, log, lambda f: turns.typed("s1", f.say))
+                turns.started("s1", proc.pid, log.name, {"fed": True})
+                first = feed.say("Go on.")
+                ends = []
+                follow = threading.Thread(target=lambda: ends.append(feed.follow()))
+                follow.start()
+                self.assertTrue(first.known.wait(10) and first.heard)
+                self.assertIn("Passed on", turns.prompt_hook({"session_id": "s1", "prompt": "Wait"})["reason"])
+                follow.join(10)
+            self.assertEqual((ends, feed.output, len(feed.missed), feed.heard), ([3], "Killed\n", 1, ["Go on."]))
+            self.assertIsNone(feed.say("Too late"))
+            # Nor is it told what's typed once it takes no more: that stays in the window, which says so.
+            with mock.patch.object(turns, "PASS_ON", 0.2), mock.patch.object(turns, "holding", return_value={
+                    "id": "D-1", "since": "2026-12-22T21:00:00Z", "pid": os.getpid(), "fed": True}):
+                self.assertIn("wasn't sent", turns.prompt_hook({"session_id": "s1", "prompt": "Late"})["reason"])
+            self.assertEqual([f for f in os.listdir(turns._dir("s1")) if f.startswith("typed")], [])
+            turns.release("s1", {"id": "D-1", "prompt": "Go on.", "log": "/l", "output": "Killed", "missed": feed.missed})
+            with mock.patch.object(turns, "_window", return_value=(1, 1.0)):
+                told = turns.prompt_hook({"session_id": "s1", "prompt": "Hi"})["hookSpecificOutput"]["additionalContext"]
+            self.assertIn("the run ended before it heard it", told)
+            self.assertTrue(told.endswith("Wait"))
+
+    def test_a_run_takes_more_for_as_long_as_it_has_something_going(self):
+        from decisions import feed as feeds
+        proc = mock.Mock(stdin=mock.Mock())
+        said = lambda **e: f._hear(e)
+        f = feeds.Feed(proc, open(os.devnull, "w"))
+        said(type="system", subtype="background_tasks_changed", tasks=[{"task_id": "a"}])
+        said(type="result", result="Started it.")
+        self.assertTrue(f.open)  # a subagent of its is still at work
+        said(type="system", subtype="background_tasks_changed", tasks=[])
+        self.assertTrue(f.open)  # a turn that hears of its end is about to start
+        said(type="assistant", message={"content": [{"type": "text", "text": "It says pong."}]})
+        said(type="result", result="It says pong.")
+        self.assertFalse(f.open)
+        proc.stdin.close.assert_called()
+        self.assertEqual(f.output, "It says pong.")
+        # One whose task ended without a turn following isn't kept open for good.
+        f = feeds.Feed(proc, open(os.devnull, "w"))
+        said(type="result", result="x") if f.tasks else None
+        f.tasks = True
+        said(type="result", result="x")
+        with mock.patch.object(feeds, "SETTLE", 0):
+            said(type="system", subtype="background_tasks_changed", tasks=[])
+        self.assertFalse(f.open)
+        # What it was told and hasn't taken up yet starts its next turn: it stays open for that.
+        f = feeds.Feed(proc, open(os.devnull, "w"))
+        f.say("More")
+        said(type="result", result="x")
+        self.assertTrue(f.open)
+        # Unless it broke off: a usage limit, say.
+        said(type="result", result="You've hit your limit", is_error=True)
+        self.assertFalse(f.open)
+
+    def test_news_reaches_an_open_session_in_the_middle_of_a_turn(self):
+        sid = f"s-mid-{uuid.uuid4()}"  # its own: a command naming it in another run of the tests would hold it up
+        from decisions import config, turns
+        bin_, step, lines = self._fake_claude()
+        target = {"session_id": sid, "agent": "claude-code", "machine": "mb", "cwd": self.tmp}
+        a, b, c = (self.create(resume=target)["id"] for _ in range(3))
+        home, state, until = self._resumer(bin_)
+        get = lambda i: self.call("GET", f"/api/decisions/{i}")["resume_state"]
+        resolve = lambda i: self.call("POST", f"/api/decisions/{i}/resolve", {"selected": ["1"]}, actor="me")
+        with mock.patch.object(config, "STATE_DIR", state), mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": home}):
+            win, say = self._window(home, sid, status="busy")
+            woken = os.path.join(self.tmp, f"{sid}-{win.pid}.woken")
+            read = lambda: open(woken).read() if os.path.exists(woken) else ""
+            until(lambda: turns.window(sid))
+            for i in (a, b, c):
+                resolve(i)
+            for i in (a, b, c):  # the user's own turn goes on, and hears of all three
+                st = until(lambda: get(i)["status"] == "started" and get(i))
+                self.assertEqual((st["detail"]["window"]["pid"], st["detail"]["during"]), (win.pid, True))
+                until(lambda: f"[decisions] {i} " in read())
+            self.assertIn("This came while you were working", read())
+            # Its window can be typed in as usual, and it's all one turn, over for each when it ends.
+            with mock.patch.object(turns, "_window", return_value=(win.pid, 1.0)):
+                self.assertIsNone(turns.prompt_hook({"session_id": sid, "prompt": "x"}))
+            say(status="idle"); time.sleep(0.2); say(status="busy")  # a message too late for it started the next
+            time.sleep(0.6)
+            self.assertEqual({get(i)["status"] for i in (a, b, c)}, {"started"})
+            self.assertEqual(turns.holding(sid)["window"]["pid"], win.pid)
+            say(status="idle")
+            for i in (a, b, c):
+                until(lambda: get(i)["status"] == "finished")
+            until(lambda: turns.holding(sid) is None)
+        self.assertEqual(lines("ran"), [])  # never beside it
+
+    def test_an_answer_reaches_a_session_started_for_a_standard_while_it_runs(self):
+        from decisions import cli, config, turns
+        bin_, step, lines = self._fake_claude()
+        gid, h = self.standard()
+        self.call("POST", f"/api/goals/{gid}/standard/condition", {"hash": h, "condition": "breached", "checks": 1},
+                  actor="resumer", expect=201)
+        client, logs, runs = cli.Client(url=self.base, token="", actor="resumer"), tempfile.mkdtemp(dir=self.tmp), cli._Runs()
+        get = lambda i: self.call("GET", f"/api/decisions/{i}")
+        def until(what):
+            deadline = time.time() + 15
+            while not (found := what()) and time.time() < deadline:
+                time.sleep(0.03)
+            return found
+        with mock.patch.object(config, "STATE_DIR", os.path.join(self.tmp, "state")), \
+                mock.patch.object(cli, "RESUME_WAIT_POLL", 0.1), \
+                mock.patch.object(cli.agents, "keep_awake", return_value=None), \
+                mock.patch.object(cli.agents, "start_command", return_value="claude -p"), \
+                mock.patch.dict(os.environ, {"PATH": bin_ + os.pathsep + os.environ["PATH"]}):
+            session = threading.Thread(target=cli._start_one, daemon=True,
+                                       args=(client, self.call("GET", f"/api/goals/{gid}"), logs, runs))
+            session.start()
+            self.assertTrue(until(lambda: lines("heard")))
+            self.assertIn(f"standard {gid}", lines("heard")[0][1])
+            sid = self.call("GET", f"/api/goals/{gid}")["standard"]["start"]["session_id"]
+            d = self.call("POST", "/api/decisions", {"title": "Merge it?", "options": ["Yes"], "resume": {
+                "session_id": sid, "cwd": self.tmp, "agent": "claude-code", "machine": "mb"}}, expect=201)["id"]
+            self.call("POST", f"/api/decisions/{d}/resolve", {"selected": ["1"]}, actor="me")
+            answer = threading.Thread(target=cli._resume_when_free, daemon=True, args=(
+                client, cli._decision_wakeup(get(d)) | {"dirs": [], "reuse": True}, "false", logs, runs))
+            answer.start()
+            self.assertTrue(until(lambda: get(d)["resume_state"]["status"] == "waiting"))
+            step()
+            self.assertTrue(until(lambda: get(d)["resume_state"]["status"] == "started"))
+            self.assertEqual(get(d)["resume_state"]["detail"]["with"], gid)
+            open(os.path.join(self.tmp, "end"), "w").close()
+            session.join(15); answer.join(15)
+            self.assertFalse(session.is_alive() or answer.is_alive())
+            self.assertEqual(get(d)["resume_state"]["status"], "finished")
+            self.assertIsNone(turns.holding(sid))
+        self.assertEqual(len(lines("ran")), 1)
+        self.assertEqual(self.call("GET", f"/api/goals/{gid}")["standard"]["start"]["status"], "ended")
+
     def test_a_session_whose_window_closed_is_resumed_in_a_process_of_its_own(self):
+        sid = f"s-w-{uuid.uuid4()}"  # its own: a command naming it in another run of the tests would hold it up
         from decisions import config, turns
         home, state = os.path.join(self.tmp, "claude"), os.path.join(self.tmp, "state")
         os.makedirs(os.path.join(home, "sessions"))
@@ -1277,7 +1578,7 @@ class DecisionsTest(unittest.TestCase):
         env = os.environ | {"DECISIONS_URL": self.base, "PYTHONPATH": ROOT, "DECISIONS_MACHINE": "mb",
                             "DECISIONS_STATE_DIR": state, "CLAUDE_CONFIG_DIR": home, "DECISIONS_RESUME_WAIT_POLL": "0.3",
                             "DECISIONS_WINDOW_POLL": "0.1", "PATH": bin_ + os.pathsep + os.environ["PATH"]}
-        target = {"session_id": "s-w", "agent": "claude-code", "machine": "mb", "cwd": self.tmp}
+        target = {"session_id": sid, "agent": "claude-code", "machine": "mb", "cwd": self.tmp}
         a, b = (self.create(resume=target)["id"] for _ in range(2))
         state_of = lambda i: self.call("GET", f"/api/decisions/{i}")["resume_state"]
         def until(i, status):
@@ -1291,9 +1592,9 @@ class DecisionsTest(unittest.TestCase):
         self.addCleanup(lambda: (resumer.terminate(), resumer.communicate(timeout=10)))
         with mock.patch.object(config, "STATE_DIR", state), mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": home}):
             resumer.stdout.readline()
-            win, say = self._window(home, "s-w")
+            win, say = self._window(home, sid)
             for _ in range(50):
-                if turns.window("s-w"):
+                if turns.window(sid):
                     break
                 time.sleep(0.1)
             self.call("POST", f"/api/decisions/{a}/resolve", {"selected": ["1"]}, actor="me")
@@ -1308,6 +1609,7 @@ class DecisionsTest(unittest.TestCase):
             self.assertEqual(fh.read().split(), [b])
 
     def test_resumer_runs_one_turn_at_a_time_in_a_session_that_is_open_elsewhere(self):
+        sid = f"sess-w-{uuid.uuid4()}"  # its own: a command naming it in another run of the tests would hold it up
         from decisions import config, turns
         home = os.path.join(self.tmp, "claude")
         os.makedirs(os.path.join(home, "sessions"))
@@ -1315,7 +1617,7 @@ class DecisionsTest(unittest.TestCase):
         state = os.path.join(self.tmp, "state")
         env = os.environ | {"DECISIONS_URL": self.base, "PYTHONPATH": ROOT, "DECISIONS_MACHINE": "mb",
                             "DECISIONS_STATE_DIR": state, "CLAUDE_CONFIG_DIR": home,
-                            "CLAUDE_CODE_SESSION_ID": "sess-w", "DECISIONS_RESUME_WAIT_POLL": "0.3"}
+                            "CLAUDE_CODE_SESSION_ID": sid, "DECISIONS_RESUME_WAIT_POLL": "0.3"}
         decide = lambda *a: subprocess.run([sys.executable, "-m", "decisions", *a], env=env, cwd=self.tmp,
                                            capture_output=True, text=True)
         get = lambda i: self.call("GET", f"/api/decisions/{i}")
@@ -1334,7 +1636,7 @@ class DecisionsTest(unittest.TestCase):
                                              env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
         def app_entry(pid, status, entrypoint="claude-desktop"):
             with open(os.path.join(home, "sessions", f"{pid}.json"), "w") as fh:
-                json.dump({"pid": pid, "sessionId": "sess-w", "entrypoint": entrypoint, "status": status,
+                json.dump({"pid": pid, "sessionId": sid, "entrypoint": entrypoint, "status": status,
                            "startedAt": 1000}, fh)
         # The session is open in the desktop app, idle.
         app = subprocess.Popen(["sleep", "60"])
@@ -1355,10 +1657,10 @@ class DecisionsTest(unittest.TestCase):
                 self.assertEqual(fh.read().splitlines(), [f"{d1}|1"])
             # What it did is kept for the open session, to hear with the next prompt there.
             with mock.patch.object(config, "STATE_DIR", state):
-                self.assertIsNone(turns.holding("sess-w"))
+                self.assertIsNone(turns.holding(sid))
                 with mock.patch.object(turns, "_window", return_value=(app.pid, 1.0)):
                     for _ in range(50):  # the resumer writes it down just after it reports the run finished
-                        if told := turns.prompt_hook({"session_id": "sess-w", "prompt": "hi"}):
+                        if told := turns.prompt_hook({"session_id": sid, "prompt": "hi"}):
                             break
                         time.sleep(0.1)
             context = told["hookSpecificOutput"]["additionalContext"]
@@ -1393,8 +1695,8 @@ class DecisionsTest(unittest.TestCase):
             app_entry(app.pid, "idle")
             self.assertEqual(until(d2, "started")["status"], "started")
             with mock.patch.object(config, "STATE_DIR", state):
-                self.assertEqual(turns.holding("sess-w")["id"], d2)
-                self.assertEqual(turns.prompt_hook({"session_id": "sess-w"})["decision"], "block")
+                self.assertEqual(turns.holding(sid)["id"], d2)
+                self.assertEqual(turns.prompt_hook({"session_id": sid})["decision"], "block")
             # Another outcome for the same session while that run goes on waits for it, and says so.
             d3 = decide("create", "--title", "Third", "-o", "Y", "-q").stdout.strip()
             d5 = decide("create", "--title", "Fifth", "-o", "Y", "-q").stdout.strip()
@@ -1423,11 +1725,11 @@ class DecisionsTest(unittest.TestCase):
             self.assertEqual(len(waits), 1)
             self.assertEqual(self.call("GET", "/api/resumer/due?machine=mb")["due"], [])
             with mock.patch.object(config, "STATE_DIR", state):
-                self.assertIsNone(turns.holding("sess-w"))
+                self.assertIsNone(turns.holding(sid))
             # Open somewhere that doesn't say whether it's mid-turn (a Codex session, say): not run beside it.
             # The state carries the message, for the user to paste there; marked resumed, it isn't run here.
             app.kill(); app.wait()
-            app = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)", "--resume=sess-w"])
+            app = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)", f"--resume={sid}"])
             d4 = decide("create", "--title", "Fourth", "-o", "Y", "-q").stdout.strip()
             self.call("POST", f"/api/decisions/{d4}/resolve", {"selected": ["1"]}, actor="me")
             st = until(d4, "waiting")
@@ -1895,7 +2197,7 @@ class DecisionsTest(unittest.TestCase):
                               env=env | {"CLAUDE_CODE_SESSION_ID": "sess-p"}, capture_output=True, text=True).stderr
         self.assertIn("unless it's still open: then it hears it there", said)
         cmd = agents.resume_command("claude-code", None, None, d["resume"]["permissions"])
-        self.assertIn('-p "$RESUME_PROMPT" --permission-mode bypassPermissions --allowedTools', cmd)
+        self.assertIn('--replay-user-messages --permission-mode bypassPermissions --allowedTools', cmd)
         # Codex: the session's sandbox.
         d = get(decide({"CODEX_THREAD_ID": "thr-p"}, "create", "--title", "P", "-o", "A", "-q"))
         self.assertEqual(d["resume"]["permissions"], "danger-full-access")
@@ -3126,7 +3428,8 @@ class DecisionsTest(unittest.TestCase):
         out = os.path.join(self.tmp, "resumed.txt")
         env = os.environ | {"DECISIONS_URL": self.base, "PYTHONPATH": ROOT, "DECISIONS_MACHINE": "mb",
                             "DECISIONS_STATE_DIR": os.path.join(self.tmp, "state")}
-        session = lambda sid: {"session_id": sid, "agent": "claude-code", "machine": "mb", "cwd": self.tmp}
+        mine = uuid.uuid4()  # its own: any command on this machine with a "b" in it would hold it up
+        session = lambda sid: {"session_id": f"{sid}-{mine}", "agent": "claude-code", "machine": "mb", "cwd": self.tmp}
         up = self.caching()
         gone = self.create(title="Which client?", depends_on=[{"decision": up["id"], "when": "redis"}], resume=session("b"))["id"]
         bare, told = (self.call("POST", "/api/decisions", {"title": t, "options": [{"label": "A"}], "resume": session(t)},
@@ -3153,7 +3456,7 @@ class DecisionsTest(unittest.TestCase):
         with open(out) as fh:
             runs = sorted(x for x in fh if "|" in x)
         self.assertEqual(len(runs), 2, runs)
-        self.assertTrue(runs[0].startswith(f'decision.cancelled|b|[decisions] {gone} "Which client?" was cancelled for you'), runs)
+        self.assertTrue(runs[0].startswith(f'decision.cancelled|b-{mine}|[decisions] {gone} "Which client?" was cancelled for you'), runs)
         self.assertIn('asked you to fill in a description of their own option "Mine"', runs[1])
 
     def test_your_own_option_without_a_description_asks_for_one(self):
@@ -4656,7 +4959,7 @@ class DecisionsTest(unittest.TestCase):
             self.assertIsNone(turns.holding(sid))
         self.assertEqual(self.call("GET", f"/api/goals/{gid}")["standard"]["start"]["status"], "ended")
         # The session is told so, since it decides when to ask.
-        self.assertIn("resumes this session when this run is over", cli._standard_prompt(
+        self.assertIn("at its next step while this run goes on, or resumes it once it's over", cli._standard_prompt(
             self.call("GET", f"/api/goals/{gid}")))
 
     def test_a_standards_sessions_start_only_in_their_hours_and_one_due_outside_them_waits(self):
@@ -5524,7 +5827,7 @@ flag = "--session-id" if "--session-id" in a else "--resume"
 sid = a[a.index(flag) + 1]
 path = os.path.join({home!r}, "projects", "p", sid + ".jsonl")
 if (flag == "--session-id") == os.path.exists(path): sys.exit("wrong way to run " + sid)
-with open({out!r}, "a") as f: f.write(json.dumps([flag, sid, os.getcwd(), a[a.index("-p") + 1], a[a.index("--permission-mode") + 1]]) + "\\n")
+with open({out!r}, "a") as f: f.write(json.dumps([flag, sid, os.getcwd(), json.loads(sys.stdin.readline())["message"]["content"], a[a.index("--permission-mode") + 1]]) + "\\n")
 open(path, "a").close()
 time.sleep(1.5)
 """)
@@ -5545,7 +5848,7 @@ time.sleep(1.5)
             sid = self.call("POST", f"/api/goals/{gid}/steward/appoint", {
                 "agent": "claude-code", "machine": "mb", "cwd": work, "permissions": "plan"}, actor="me", expect=201)["steward"]["session_id"]
             self.assertTrue(until(lambda: goal()["steward_state"]["status"] == "started"), goal()["steward_state"])
-            # A comment while it runs waits for it to end, and then resumes that same session.
+            # A comment while it runs that it doesn't get to hear waits for it to end, and then resumes that same session.
             self.call("POST", f"/api/goals/{gid}/comments", {"text": "And the newest"}, actor="me", expect=201)
             self.assertTrue(until(lambda: goal()["steward_state"]["status"] == "waiting"), goal()["steward_state"])
             self.assertTrue(until(lambda: len(ran()) == 1))
