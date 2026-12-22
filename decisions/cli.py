@@ -362,12 +362,17 @@ def cmd_skill_show(args):
     print(SKILL.read_text(), end="")
 
 
+def _read_json(path: str, what: str):
+    """What a --json flag names: a file, or `-` for stdin."""
+    try:
+        return json.loads(sys.stdin.read() if path == "-" else open(path).read())
+    except (OSError, ValueError) as exc:
+        sys.exit(f"error: --json {path}: {exc}. Give it a file holding {what} as JSON")
+
+
 def cmd_create(args):
     if args.json:
-        try:
-            body = json.loads(sys.stdin.read() if args.json == "-" else open(args.json).read())
-        except (OSError, ValueError) as exc:
-            sys.exit(f"error: --json {args.json}: {exc}. Give it a file holding the request body as JSON")
+        body = _read_json(args.json, "the request body")
         if not isinstance(body, dict):
             sys.exit(f"error: --json {args.json}: the body is a JSON object, like {{\"title\": …, \"options\": […]}}")
     else:
@@ -1736,8 +1741,7 @@ def cmd_fill(args):
     if args.options_spec:
         patch = args.options_spec
     else:
-        raw = sys.stdin.read() if args.json in (None, "-") else open(args.json).read()
-        patch = json.loads(raw)
+        patch = _read_json(args.json or "-", "the option patches")
     c = Client()
     # Images that are files here are attached to the decision first, for the options to show.
     attach = {"options": patch if isinstance(patch, list) else []}
@@ -4528,7 +4532,8 @@ def _main(argv):
             if subs and word in subs.choices:
                 at = subs.choices[word]
         at.error(f"unrecognized arguments: {' '.join(unknown)}")
-    for key in ("id", "ids", "focus", "goal", "drop_goal", "serves", "cancel"):
+    for key in ("id", "ids", "focus", "goal", "drop_goal", "depends_on", "drop_depends_on", "serves",
+                "cancel"):
         if isinstance(val := getattr(args, key, None), (str, list)):
             setattr(args, key, [_from_link(v) for v in val] if isinstance(val, list) else _from_link(val))
     args.fn(args)
