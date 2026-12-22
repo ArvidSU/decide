@@ -78,7 +78,7 @@ class Client:
         if self.token:
             headers["Authorization"] = f"Bearer {self.token}"
         if self.actor:
-            headers["X-Actor"] = self.actor
+            headers["X-Actor"] = self.actor.encode()  # bytes: a header given as text must be latin-1
         if session := agents.detect_session():
             headers["X-Session"] = session[1]
         data = json.dumps(body).encode() if body is not None else None

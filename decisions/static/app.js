@@ -147,7 +147,9 @@ const esc = (v) => String(v ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "
 
 let tokenAsk = null;
 async function api(method, path, body) {
-  const headers = { "Content-Type": "application/json", "X-Actor": S.config?.owner || "me" };
+  // A header holds bytes: a name outside latin-1 goes as UTF-8, or fetch would refuse to send anything.
+  const actor = String.fromCharCode(...new TextEncoder().encode(S.config?.owner || "me"));
+  const headers = { "Content-Type": "application/json", "X-Actor": actor };
   if (S.token) headers.Authorization = "Bearer " + S.token;
   const res = await fetch(path, { method, headers, body: body === undefined ? undefined : JSON.stringify(body) });
   if (res.status === 401) {

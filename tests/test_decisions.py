@@ -279,6 +279,17 @@ class DecisionsTest(unittest.TestCase):
         conn.commit()
         self.assertFalse(self.call("GET", "/api/events/verify")["ok"])
 
+    def test_the_log_names_an_actor_whose_name_is_not_latin_1(self):
+        d = self.create()
+        for name in ("Łukasz 🤖", "Åsa"):
+            env = os.environ | {"DECISIONS_URL": self.base, "PYTHONPATH": ROOT, "DECISIONS_ACTOR": name}
+            subprocess.run([sys.executable, "-m", "decisions", "comment", d["id"], "hi"], env=env, check=True,
+                           capture_output=True)
+            self.assertEqual(self.call("GET", f"/api/decisions/{d['id']}/events")["events"][-1]["actor"], name)
+        # A client that sends latin-1 is still read as it was.
+        self.call("POST", f"/api/decisions/{d['id']}/comments", {"text": "hi"}, actor="Åsa")
+        self.assertEqual(self.call("GET", f"/api/decisions/{d['id']}/events")["events"][-1]["actor"], "Åsa")
+
     # ---------------------------------------------------------------- webhooks
 
     def test_webhook_fires_signed_and_retries(self):
@@ -7677,6 +7688,16 @@ class EventHistoryTextTest(unittest.TestCase):
                   '\nconsole.log(sessionEventText({type: "resume.finished", data: {wait: "W-1"}}))')
         res = subprocess.run(["node", "-e", script], capture_output=True, text=True, check=True)
         self.assertEqual(res.stdout.strip(), "<strong>W-1</strong>: resumed the agent session")
+
+    @unittest.skipUnless(__import__("shutil").which("node"), "needs node to run the GUI's requests")
+    def test_an_owner_outside_latin_1_is_sent_as_utf_8(self):
+        script = ('const S = {config: {owner: "Łukasz"}}; let sent;\n'
+                  'const fetch = async (path, o) => { sent = new Headers(o.headers).get("X-Actor"); '
+                  'return {status: 200, ok: true, headers: new Headers(), text: async () => ""}; };\n'
+                  + self.block(r"^async function api\(.*?^\}$") +
+                  '\napi("GET", "/").then(() => console.log(Buffer.from(sent, "latin1").toString()))')
+        res = subprocess.run(["node", "-e", script], capture_output=True, text=True, check=True)
+        self.assertEqual(res.stdout.strip(), "Łukasz")
 
 
 @unittest.skipUnless(__import__("shutil").which("node"), "needs node to run the GUI's history text")

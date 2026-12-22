@@ -72,7 +72,13 @@ class Handler(BaseHTTPRequestHandler):
 
     @property
     def actor(self) -> str:
-        return (self.headers.get("X-Actor") or "").strip()[:100] or "api"
+        name = self.headers.get("X-Actor") or ""
+        # Headers are read as latin-1, and a name outside it is sent as UTF-8.
+        try:
+            name = name.encode("latin-1").decode()
+        except UnicodeDecodeError:
+            pass
+        return name.strip()[:100] or "api"
 
     @property
     def session(self) -> str | None:
