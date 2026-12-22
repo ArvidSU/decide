@@ -2548,6 +2548,23 @@ class DecisionsTest(unittest.TestCase):
         self.assertIn(f'{gid} "Ship it" was taken up again and is active', prompt)
         self.assertNotIn("was cancelled", prompt)
 
+    def test_decide_wait_on_several_acks_each_decision(self):
+        env = os.environ | {"DECISIONS_URL": self.base, "PYTHONPATH": ROOT, "DECISIONS_ACTOR": "agent",
+                            "DECISIONS_STATE_DIR": os.path.join(self.tmp, "state"),
+                            "CLAUDE_CODE_SESSION_ID": "sess-w"}
+        run = lambda *a: subprocess.run([sys.executable, "-m", "decisions", *a], env=env, cwd=self.tmp,
+                                        capture_output=True, text=True, timeout=30)
+        hook = {"url": "http://127.0.0.1:9/x", "require_ack": True}
+        d1, d2 = self.create(webhooks=[hook])["id"], self.create(webhooks=[hook])["id"]
+        for d in (d1, d2):
+            self.call("POST", f"/api/decisions/{d}/resolve", {"selected": ["1"]}, actor="me")
+        acked = lambda: [bool(x["acked_at"]) for d in (d1, d2)
+                         for x in self.call("GET", f"/api/deliveries?decision={d}")["deliveries"]]
+        self.assertEqual(acked(), [False, False])
+        out = run("wait", d1, d2, "--ack")
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertEqual(acked(), [True, True])
+
     # ---------------------------------------------------------------- keeping open decisions accurate
 
     def test_editing_an_open_decision_tells_those_that_depend_on_it(self):

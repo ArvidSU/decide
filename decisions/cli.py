@@ -1423,9 +1423,15 @@ def _wait_many(args, ids: list[str]):
         _gave_up(c, ", ".join(ids), again(after), any(x.upper().startswith("W") for x in given))(exc)
 
     fetch = lambda x: _as_subject(c.call("GET", f"/api/{'goals' if x.upper().startswith('G') else 'decisions'}/{x}"))
+    def ack_all():
+        for x in now if args.ack else ():
+            if x["kind"] == "decision":
+                c.call("POST", f"/api/decisions/{x['id']}/ack")
+
     while True:
         now = [fetch(x) for x in ids]
         if all(x["settled"] for x in now):
+            ack_all()
             if args.json:
                 return _print({"event": "wait.done", "subjects": now, "cursor": after})
             if not args.quiet:
@@ -1440,6 +1446,7 @@ def _wait_many(args, ids: list[str]):
             if event_matches(act, ev["type"]):
                 subject = ev["decision_id"] or ev["goal_id"]
                 now = [fetch(x) for x in ids]
+                ack_all()
                 if args.json:
                     return _print({"event": ev, "subjects": now, "cursor": after})
                 if not args.quiet:
@@ -4266,7 +4273,7 @@ def _main(argv):
     s.add_argument("--reconnect", type=float, default=600, metavar="SECONDS",
                    help="keep reconnecting this long when the server restarts or can't be reached (default 600)")
     s.add_argument("--json", action="store_true")
-    s.add_argument("--ack", action="store_true", help="ack the decision's pending webhook deliveries")
+    s.add_argument("--ack", action="store_true", help="ack the pending webhook deliveries of the decisions waited for")
     s.add_argument("--quiet", "-q", action="store_true")
     s.set_defaults(fn=cmd_wait)
 
