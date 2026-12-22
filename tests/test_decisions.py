@@ -7624,6 +7624,61 @@ const standard = (paused, pause_asked) => ({ condition: "unchecked", paused: pau
         self.assertEqual(self.js(f"[proofWaiting({goal}), proofSince({goal})]"), ["pause", "A"])
 
 
+class EventHistoryTextTest(unittest.TestCase):
+    """Every event the log can hold reads as a sentence with an icon where the GUI shows it."""
+
+    # No page's history shows these: they're about a space or a machine, not what a session asked or did.
+    UNSHOWN = ("space.", "token.")
+
+    def setUp(self):
+        with open(os.path.join(ROOT, "decisions/static/app.js"), encoding="utf-8") as f:
+            self.js = f.read()
+
+    def block(self, pattern):
+        return re.search(pattern, self.js, re.M | re.S).group(0)
+
+    def event_types(self):
+        from decisions import store as S
+        with open(os.path.join(ROOT, "decisions/store.py"), encoding="utf-8") as f:
+            src = f.read()
+        # Types built from a value: a new such family has to be listed here with its values.
+        built = {"proof": S.PROOF_RUN_EVENTS, "resume": S.Store.RESUME_EVENTS, "standard": S.CONDITIONS}
+        self.assertEqual(set(re.findall(r'f"([a-z]+)\.\{', src)), set(built))
+        types = set(re.findall(r'"([a-z]+\.[a-z_]+)"', src))
+        types |= {f"{family}.{value}" for family, values in built.items() for value in values}
+        return sorted(t for t in types if not t.startswith(self.UNSHOWN))
+
+    def test_every_event_type_has_text_and_an_icon(self):
+        decision, goal = (self.block(rf"^function {n}\(.*?^\}}$") for n in ("eventText", "goalEventText"))
+        session = self.block(r"^function sessionEventText\(.*?^\}$")
+        icons = self.block(r"^const EVENT_ICONS = \{.*?^\};$")
+        goal_icons = icons + self.block(r"^const GOAL_EVENT_ICONS = \{.*?\};$")
+        session_icons = icons + self.block(r"^function sessionEventHtml\(.*?^\}$")
+        for t in self.event_types():
+            family = t.split(".")[0]
+            if family in ("wait", "feedback"):
+                where = [(session, session_icons)]
+            elif family in ("goal", "proof", "standard", "steward"):
+                where = [(goal, goal_icons)]
+            elif family == "resume":  # about a decision, a goal or a wait
+                where = [(decision, icons), (goal, goal_icons)]
+            else:
+                where = [(decision, icons)]
+            for text, icon in where:
+                with self.subTest(type=t):
+                    self.assertIn(f'case "{t}"', text)
+                    if family != "proof":  # any other proof event has the shield
+                        self.assertIn(f'"{t}":', icon)
+
+    @unittest.skipUnless(__import__("shutil").which("node"), "needs node to run the GUI's history text")
+    def test_waking_a_waits_session_is_not_about_a_steward(self):
+        fns = [self.block(rf"^function {n}\(.*?^\}}$") for n in ("eventText", "sessionEventText")]
+        script = ("const S = {}, esc = String;\n" + "\n".join(fns) +
+                  '\nconsole.log(sessionEventText({type: "resume.finished", data: {wait: "W-1"}}))')
+        res = subprocess.run(["node", "-e", script], capture_output=True, text=True, check=True)
+        self.assertEqual(res.stdout.strip(), "<strong>W-1</strong>: resumed the agent session")
+
+
 @unittest.skipUnless(__import__("shutil").which("node"), "needs node to run the GUI's history text")
 class IssueHistoryTest(unittest.TestCase):
     """What an `issues` change reads as in the history, run in node: cut out of app.js."""

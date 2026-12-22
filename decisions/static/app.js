@@ -1079,7 +1079,8 @@ function sessionEventText(e) {
     case "feedback.ask_finished": return "finished asking the session for feedback";
     case "feedback.ask_failed": return `couldn't ask the session for feedback${quote(x.error)}`;
   }
-  return x.wait ? `<strong>${esc(x.wait)}</strong>: ${goalEventText(e)}` : esc(e.type);
+  // What's left is the resumer waking a wait's session.
+  return x.wait ? `<strong>${esc(x.wait)}</strong>: ${eventText(e)}` : esc(e.type);
 }
 
 function sessionEventHtml(e, s) {
@@ -1092,7 +1093,7 @@ function sessionEventHtml(e, s) {
     text = goalEventText(e); ic = goalEventIcon(e); tone = goalEventTone(e);
   } else {
     text = sessionEventText(e);
-    ic = { "wait.created": "clock", "wait.done": "check", "wait.cancelled": "ban", "feedback.sent": "message", "feedback.updated": "message" }[e.type] || EVENT_ICONS[e.type] || "sparkle";
+    ic = { "wait.created": "clock", "wait.done": "check", "wait.cancelled": "ban", "feedback.sent": "message", "feedback.updated": "message", "feedback.asked": "help", "feedback.ask_finished": "check", "feedback.ask_failed": "ban" }[e.type] || EVENT_ICONS[e.type] || "sparkle";
     tone = e.type === "resume.failed" || e.type === "feedback.ask_failed" ? "bad" : "";
   }
   const title = about && (s.decisions.find((y) => y.id === about) || s.goals.find((y) => y.id === about))?.title;
