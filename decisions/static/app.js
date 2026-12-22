@@ -1944,7 +1944,10 @@ function resumeHtml(d) {
   switch (st?.status === "skipped" ? "armed" : st?.status) {
     case "held": ({ cls = "", ic = "clock", title, text, actions = "" } = heldParts(st.wait, agent)); break;
     case "armed":
-      if (rs.online) { title = "Resumes automatically"; text = `The ${agent} session${where} picks back up when you decide or it expires.`; }
+      if (d.status !== "open") {  // cancelled, or an outcome it wasn't told or heard live
+        title = "Not resumed for this";
+        text = `${d.status === "cancelled" ? `A cancellation doesn't wake the ${agent} session${where}` : st.status === "skipped" ? `The ${agent} session${where} heard this live` : `The ${agent} session${where} wasn't told`}. It hears what you send it below, and what you decide if you reopen this${rs.online ? "" : ", once that machine's resumer is back"}.`;
+      } else if (rs.online) { title = "Resumes automatically"; text = `The ${agent} session${where} picks back up when you decide or it expires.`; }
       else { cls = "warn"; ic = "help"; title = "Won't resume automatically"; text = `The resumer${where} is offline. Start it with <code>decide resumer run</code>, or resume the session yourself after deciding.`; actions = copyBtn(false); }
       break;
     case "pending":
