@@ -6502,6 +6502,13 @@ class SpacesTest(unittest.TestCase):
         # ...and none of it changed anything.
         self.assertEqual(self.call("GET", f"/api/decisions/{p['id']}", token="tok-private")["status"], "open")
 
+    def test_another_spaces_goal_gets_no_listener(self):
+        session = {"session_id": "s1", "agent": "claude-code", "machine": "mac", "cwd": "/tmp"}
+        d = self.create("tok-private", resume=session)
+        goal = self.call("POST", "/api/goals", {"title": "g"}, token="tok-private", expect=201)
+        # Waiting on another space's goal leaves no listener on it.
+        self.call("GET", f"/api/events?goal={goal['id']}&wait=1", token="tok-work", expect=404)
+        self.assertEqual(self.call("GET", f"/api/goals/{goal['id']}/listeners", token="tok-private")["listeners"], [])
     def test_event_feed_is_scoped(self):
         w = self.create("tok-work")
         p = self.create("tok-private")

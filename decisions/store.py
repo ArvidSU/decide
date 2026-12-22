@@ -4835,6 +4835,9 @@ class Store:
     def wait_events(self, after=0, decision_id=None, types=None, timeout=0.0, limit=200,
                     scope: Scope = ALL, goal_id=None, actor: str = "api", session: str | None = None) -> list[dict]:
         # A long-poll on one goal (`decide goal wait`) is a live session the resumer shouldn't also wake.
+        if goal_id:  # before it's counted: another space's goal must not get a listener
+            with self.lock:
+                self._goal_row(norm_goal_id(goal_id), scope)
         tracked = goal_id and timeout > 0 and (norm_goal_id(goal_id), actor, tuple(types or ("*",)), session)
         with self._waiting(tracked) if tracked else nullcontext():
             deadline = time.monotonic() + timeout
