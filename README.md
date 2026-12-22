@@ -187,7 +187,7 @@ X-Decisions-Signature: sha256=<hex HMAC-SHA256(secret, raw body)>
  "decision": { …full decision snapshot at event time… }}
 ```
 
-**So none are missed:** non-2xx or network errors are retried with exponential backoff (`webhook_backoff_base` × 2ⁿ, capped at `webhook_backoff_max`, up to `webhook_max_attempts`; 0 = forever). With `require_ack: true`, a 2xx isn't enough: the delivery **re-fires every `refire_interval` seconds until the receiver POSTs to `ack_url`**. Use this when "received" and "acted on" differ, e.g. resuming an agent session. Any delivery can be re-fired manually from the GUI. A webhook registered on a decision that is already resolved/cancelled gets that event replayed (`delivery.replayed: true`; opt out with `"replay": false`). Deliveries carry a stable `delivery.id`, so receivers can dedupe.
+**So none are missed:** non-2xx or network errors are retried with exponential backoff (`webhook_backoff_base` × 2ⁿ, capped at `webhook_backoff_max`, up to `webhook_max_attempts`; 0 = forever). With `require_ack: true`, a 2xx isn't enough: the delivery **re-fires every `refire_interval` seconds until the receiver POSTs to `ack_url`**, or it has had `max_attempts`. Use this when "received" and "acted on" differ, e.g. resuming an agent session. Any delivery can be re-fired manually from the GUI. A webhook registered on a decision that is already resolved/cancelled gets that event replayed (`delivery.replayed: true`; opt out with `"replay": false`). Deliveries carry a stable `delivery.id`, so receivers can dedupe.
 
 ## Agents: acting on a decision
 
