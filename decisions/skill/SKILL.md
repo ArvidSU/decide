@@ -257,7 +257,7 @@ The user can also comment without telling you (`decision.commented` / `goal.comm
 
 ## 4. Act on the decision
 
-`decide get D-12 --json` returns `resolution.selected` (option IDs), `selected_options`, `resolution.note`, and the `goals` it serves. The note is the user's rationale or extra instructions; follow it. Where you act on the decision (commit, PR, Linear comment, a written summary), reference it as `[D-12: title](url)`.
+`decide get D-12 --json` returns `resolution.selected` (option IDs), `selected_options`, `resolution.note`, and the `goals` it serves. The note is the user's rationale or extra instructions; follow it. To send someone a write-up of it, `decide get D-12 --markdown` prints one, and `--include title,context,options` only those parts. Where you act on the decision (commit, PR, Linear comment, a written summary), reference it as `[D-12: title](url)`.
 
 If the work is tracked in an issue (Linear, Jira, GitHub, …), whether you created it or found it, link it back so the decision shows where it's being carried out:
 

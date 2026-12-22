@@ -1,6 +1,8 @@
 """Markdown summary of a decision, for pasting into Slack, Linear, PRs, etc."""
 from __future__ import annotations
 
+import re
+
 
 def _fmt(value) -> str:
     if isinstance(value, bool):
@@ -21,6 +23,20 @@ def parse_include(raw: str | None) -> tuple[str, ...]:
     if unknown:
         raise ValueError(f"unknown field {', '.join(unknown)}; choose from {', '.join(FIELDS)}")
     return tuple(names) or FIELDS
+
+
+def _context(d: dict) -> str:
+    """The context, with each visual it places named instead: its path leads nowhere outside the app."""
+    shown = {v["path"]: v for v in d.get("visuals") or []}
+
+    def name(m):
+        if m["code"] or m["path"] not in shown:
+            return m[0]
+        return f"_(visual: {m['alt'] or shown[m['path']]['caption'] or m['path']})_"
+
+    # Code is matched first, so what it quotes stays as it is.
+    return re.sub(r"(?P<code>^ *(`{3,}).*?^ *\2`*[ \t]*$|`[^`\n]*`)|!\[(?P<alt>[^\]]*)\]\((?P<path>[^)\s]+)\)",
+                  name, d["context"].strip(), flags=re.M | re.S)
 
 
 def decision_markdown(d: dict, include=FIELDS) -> str:
@@ -63,7 +79,7 @@ def decision_markdown(d: dict, include=FIELDS) -> str:
         if len(lines) > start:
             lines.append("")
     if has("context") and d["context"]:
-        lines += [d["context"].strip(), ""]
+        lines += [_context(d), ""]
 
     by_id = {o["id"]: o for o in d["options"]}
     # What was picked is part of the outcome: left out, the table doesn't give it away either.
@@ -74,6 +90,10 @@ def decision_markdown(d: dict, include=FIELDS) -> str:
         if res.get("note"):
             lines += ["", f"> {res['note']}"]
         lines.append("")
+    if has("outcome") and d["status"] == "cancelled" and (x := d.get("closed")):
+        lines += [f"**Cancelled:** by {x['by']} at {x['at'][:16].replace('T', ' ')} UTC", ""]
+        if x["note"]:
+            lines += [f"> {x['note']}", ""]
 
     keys = list(dict.fromkeys([*d["attribute_defs"], *(k for o in d["options"] for k in o["attributes"])]))
     if has("options") and d["options"]:

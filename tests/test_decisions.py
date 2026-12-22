@@ -181,6 +181,17 @@ class DecisionsTest(unittest.TestCase):
         with open(os.path.join(ROOT, "decisions/static/app.js"), encoding="utf-8") as f:
             self.assertEqual(tuple(re.findall(r'^  \["(\w+)", ', f.read(), re.M)), FIELDS)
 
+    def test_markdown_says_why_a_decision_was_cancelled_and_names_the_visuals_it_places(self):
+        context = "![](a.svg)\n\nThen ![The flow](a.svg), not ![x](https://example.com/x.png) or `![y](a.svg)`.\n```\n![z](a.svg)\n```"
+        d = self.create(context=context, visuals=[self.visual("a.svg", b"<svg/>", "Layout A")])
+        self.call("POST", f"/api/decisions/{d['id']}/cancel", {"note": "We kept the old one"}, actor="arvid")
+        path = f"/api/decisions/{d['id']}/markdown"
+        self.assertEqual(self.call("GET", path + "?include=context"),
+                         "_(visual: Layout A)_\n\nThen _(visual: The flow)_, not ![x](https://example.com/x.png) or "
+                         "`![y](a.svg)`.\n```\n![z](a.svg)\n```\n")
+        out = self.call("GET", path + "?include=outcome")
+        self.assertRegex(out, r"^\*\*Cancelled:\*\* by arvid at [\d-]+ [\d:]+ UTC\n\n> We kept the old one\n$")
+
     def test_the_demo_seed_runs(self):
         env = {k: v for k, v in os.environ.items() if not k.startswith("DECISIONS_")}
         res = subprocess.run([sys.executable, os.path.join(ROOT, "examples/seed.py")], capture_output=True, text=True,
