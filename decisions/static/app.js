@@ -2307,7 +2307,7 @@ function composerHtml(what, note = "") {
 function activityHtml(d) {
   const evs = [...S.events].reverse();
   return `<div class="block-head"><h2>Activity</h2><span class="count" title="Append-only, SHA-256 hash-chained">${S.events.length} event${S.events.length === 1 ? "" : "s"} · tamper-evident</span></div>
-    ${composerHtml("decision")}
+    ${composerHtml("decision", d.resume ? "" : `<p class="section-note">No agent session is recorded on this decision, so only an agent waiting on it live (or a webhook) hears what you send now.</p>`)}
     <ul class="timeline">${evs.map((e) => `<li>
       <span class="ic ${EVENT_TONE[e.type] || ""}">${icon(EVENT_ICONS[e.type] || "sparkle", 14)}</span>
       <div class="ev"><span class="who">${esc(e.actor)}</span> <span class="what">${eventText(e)}</span><span class="when" title="${esc(fullTime(e.ts))}">${ago(e.ts)}</span>
