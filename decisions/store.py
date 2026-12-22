@@ -2412,7 +2412,7 @@ class Store:
             raise ApiError(400, f"kind must be one of {', '.join(GOAL_KINDS)}")
         status = _opt_type(body, "status", str, "active")
         if status not in KIND_STATUSES[kind]:
-            raise ApiError(400, f"a {kind}'s status is one of {', '.join(KIND_STATUSES[kind])}")
+            raise ApiError(400, f"{'an' if kind == 'outcome' else 'a'} {kind}'s status is one of {', '.join(KIND_STATUSES[kind])}")
         steward = _resume(body.get("steward"))
         with self.tx():
             num = self.conn.execute("SELECT COALESCE(MAX(num), 0) + 1 FROM goals").fetchone()[0]
@@ -2525,7 +2525,7 @@ class Store:
                 sets |= {"kind": kind, "condition": "unchecked" if kind == "standard" else None}
             status = _opt_type(body, "status", str, row["status"])
             if status not in KIND_STATUSES[kind]:
-                raise ApiError(400, f"a {kind}'s status is one of {', '.join(KIND_STATUSES[kind])}")
+                raise ApiError(400, f"{'an' if kind == 'outcome' else 'a'} {kind}'s status is one of {', '.join(KIND_STATUSES[kind])}")
             note = _opt_type(body, "note", str, "")
             ts = now_iso()
             if status != row["status"]:

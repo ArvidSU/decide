@@ -3597,6 +3597,9 @@ class DecisionsTest(unittest.TestCase):
         self.assertEqual((g["kind"], g["standard"]["condition"], g["standard"]["start"]), ("standard", "unchecked", {"status": "none"}))
         self.call("POST", "/api/goals", {"title": "Nope", "kind": "standard", "status": "achieved"}, expect=400)
         self.call("PATCH", f"/api/goals/{gid}", {"status": "achieved"}, expect=400)
+        once = self.goal("Once")["id"]
+        self.assertIn("an outcome's status is one of", self.call("PATCH", f"/api/goals/{once}", {"status": "retired"},
+                                                                expect=400)["error"])
         # Its proof is a check that runs on its own: a command, not judged, at most hourly.
         check = {"success": "holds", "machine": "mb", "command": "true"}
         self.call("PUT", f"/api/goals/{gid}/proof", check | {"command": "", "judged": True}, expect=400)
