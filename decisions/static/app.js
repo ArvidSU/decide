@@ -2520,13 +2520,16 @@ function layoutMap(g, heightOf = () => MAP.h) {
   };
 }
 const num = (id) => Number(String(id).replace(/\D/g, ""));
+// How a decision on the map or a goal's page came out, or what it waits for.
+const outcomeWords = (d) => d.status === "resolved" ? `→ ${d.outcome.join(", ") || "nothing"}`
+  : isWaiting(d) ? `after ${d.waiting_on.join(", ")}` : d.status === "open" ? "Undecided"
+  : d.status[0].toUpperCase() + d.status.slice(1) + (d.outcome.length ? ` → ${d.outcome.join(", ")}` : "");
 
 function mapNodeHtml(n, p, focus, tray = []) {
   const goal = n.kind === "goal";
   const kept = goal && n.condition && n.status === "active";
   const sub = goal ? (kept ? CONDITION[condOf(n)][0] : n.status === "active" ? "" : GOAL_STATUS[n.status])
-    : n.status === "resolved" ? `→ ${n.outcome.join(", ")}`
-    : isWaiting(n) ? `after ${n.waiting_on.join(", ")}` : n.status === "open" ? "Undecided" : n.status[0].toUpperCase() + n.status.slice(1);
+    : outcomeWords(n);
   const cls = `${n.kind} ${esc(n.status)} ${kept ? `cond-${esc(condOf(n))}` : ""} ${n.id === focus ? "focus" : ""} ${n.context ? "context" : ""}`;
   const attrs = `href="/${goal ? "g" : "d"}/${esc(n.id)}" data-nav draggable="false" title="${esc(`${n.id}: ${n.title}${n.context ? " (doesn't have the tag: shown because what does leads up to it)" : ""}`)}"`;
   const inner = `<span class="mn-top">${goal ? icon(n.condition ? "shield" : "target", 12) : statusIcon(n, 12)}<span>${goal ? (n.condition ? "Standard " : "Goal ") : ""}${esc(n.id)}</span>
@@ -2541,8 +2544,7 @@ function mapNodeHtml(n, p, focus, tray = []) {
 }
 
 function trayRowHtml(d, focus) {
-  const sub = d.status === "resolved" ? `→ ${d.outcome.join(", ")}` : isWaiting(d) ? `after ${d.waiting_on.join(", ")}`
-    : d.status === "open" ? "Undecided" : d.status[0].toUpperCase() + d.status.slice(1);
+  const sub = outcomeWords(d);
   return `<a href="/d/${esc(d.id)}" data-nav draggable="false" class="trow ${esc(d.status)} ${d.id === focus ? "focus" : ""} ${d.context ? "context" : ""}" data-node="${esc(d.id)}"
       title="${esc(`${d.id}: ${d.title}\n${sub}${d.changed ? `\nChanged its mind ${d.changed} time${d.changed > 1 ? "s" : ""}` : ""}`)}">${statusIcon(d, 12)}<span class="tr-id">${esc(d.id)}</span><span class="tr-title">${esc(d.title)}</span>${d.changed ? `<span class="mn-changed">${icon("rotate", 11)}${d.changed}</span>` : ""}</a>`;
 }
@@ -3404,8 +3406,7 @@ function renderGoal() {
       <span class="dep-effect ${effect[0]}">${esc(effect[1])}</span>${remove || ""}</div>`;
   const x = (action, id, what) => `<button class="icon-btn" data-action="${action}" data-id="${esc(id)}" title="${esc(what)}" aria-label="${esc(what)}">${icon("x", 14)}</button>`;
   const goalEffect = (s) => [s.status === "achieved" ? "ok" : "", GOAL_STATUS[s.status]];
-  const decisionEffect = (d) => d.status === "resolved" ? ["ok", `→ ${d.outcome.join(", ")}`] : d.status === "open"
-    ? (d.waiting_on.length ? ["", `After ${d.waiting_on.join(", ")}`] : ["warn", "Undecided"]) : ["", d.status[0].toUpperCase() + d.status.slice(1)];
+  const decisionEffect = (d) => [d.status === "resolved" ? "ok" : d.status === "open" && !d.waiting_on.length ? "warn" : "", outcomeWords(d)];
   main.innerHTML = `<div class="page">
     <nav class="crumbs" aria-label="Breadcrumb"><a href="/map" data-nav class="muted">Map</a>${icon("chevron", 14)}<span>${esc(g.id)}</span></nav>
     ${head}

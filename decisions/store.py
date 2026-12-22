@@ -2376,11 +2376,9 @@ class Store:
                               [(gid, up, i) for i, up in enumerate(ids)])
 
     def _outcome(self, row) -> list[str]:
-        """Labels of what a decision picked, if it's resolved."""
-        if row["status"] != "resolved" or not row["resolution"]:
-            return []
+        """Labels of what a decision came out as: what was picked or, when it expired, the fallback."""
         labels = dict(self.conn.execute("SELECT id, label FROM options WHERE decision_id=?", (row["id"],)).fetchall())
-        return [labels.get(s, s) for s in json.loads(row["resolution"])["selected"]]
+        return [labels.get(s, s) for s in self._picked(row)]
 
     def _goal_dict(self, gid: str, row=None) -> dict:
         row = row or self._goal_row(gid)

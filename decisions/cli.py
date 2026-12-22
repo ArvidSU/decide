@@ -1295,7 +1295,8 @@ def cmd_map(args):
         picked = f" -> {', '.join(n['outcome'])}" if n.get("outcome") else ""
         changed = f"  (changed {n['changed']}x)" if n.get("changed") else ""
         context = "  (context: it leads up to what matches)" if n.get("context") else ""
-        print(f"{n['id']:>6}  {n['status']:<9} {n['title']}{picked}{changed}{context}")
+        cond = f"  ({'paused, ' if n.get('paused') else ''}{n['condition']})" if n.get("condition") and n["status"] == "active" else ""
+        print(f"{n['id']:>6}  {n['status']:<9} {n['title']}{cond}{picked}{changed}{context}")
         for e in out.get(n["id"], []):
             print(f"{'':>8}{e}")
 

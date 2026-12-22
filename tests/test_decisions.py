@@ -3341,6 +3341,9 @@ class DecisionsTest(unittest.TestCase):
             self.overdue(did)
         self.assertEqual(self.store.expire_due(), list(ids))
         self.call("PATCH", f"/api/goals/{keep['id']}", {"status": "retired"}, expect=200)
+        nodes = self.call("GET", "/api/graph")["nodes"]  # the map says so too
+        self.assertEqual({ids[n["id"]]: n["outcome"] for n in nodes if n["id"] in ids},
+                         {"same": ["A same"], "other": ["B other"], "none": []})
         i = self.call("GET", "/api/insights")
         self.assertEqual({ids[x["decision"]]: (x["to"], x["withdrawn"]) for x in i["reversals"]},
                          {"other": (["B other"], False), "none": ([], True)})
@@ -5310,6 +5313,8 @@ time.sleep(1.5)
         out = run("goal", "set", sub, "--status", "abandoned", "--note", "nope")
         self.assertEqual(json.loads(out.stdout)["status"], "abandoned", out.stderr)
         self.assertIn("1 decision went into it  — nope", run("insights").stdout)
+        std = run("goal", "create", "Keep it up", "--kind", "standard", "-q").stdout.strip()
+        self.assertIn(f"{std}  active    Keep it up  (unchecked)", run("map").stdout)
 
     def test_issues_record_where_a_decision_is_acted_on(self):
         d = self.create(issues=["https://linear.app/acme/issue/LIN-42/cache-search"])
@@ -7657,6 +7662,22 @@ const api = async (method, path, body) => method === "GET" ? {{ goals: [{{ goal:
 relinkGoals("D-2", (goals) => goals.filter((g) => g !== "G-3")).then(() => console.log(JSON.stringify(sent)));"""
         res = subprocess.run(["node", "-e", script], capture_output=True, text=True, check=True)
         self.assertEqual(json.loads(res.stdout), [["PATCH", "/api/decisions/D-2", {"goals": ["G-4"]}]])
+
+
+@unittest.skipUnless(__import__("shutil").which("node"), "needs node to run the GUI's map")
+class MapOutcomeTest(unittest.TestCase):
+    """What the map and a goal's page say of a decision, run in node: cut out of app.js."""
+
+    def test_a_decision_with_nothing_picked_and_an_expired_one_say_how_they_came_out(self):
+        with open(os.path.join(ROOT, "decisions/static/app.js"), encoding="utf-8") as f:
+            js = f.read()
+        fns = [re.search(rf"^const {name} = .*?;$", js, re.M | re.S).group(0) for name in ("isWaiting", "outcomeWords")]
+        ds = [{"status": "resolved", "outcome": []}, {"status": "resolved", "outcome": ["a", "b"]},
+              {"status": "expired", "outcome": ["a"]}, {"status": "expired", "outcome": []},
+              {"status": "open", "outcome": [], "waiting_on": ["D-1"]}, {"status": "open", "outcome": []}]
+        res = subprocess.run(["node", "-e", "\n".join(fns) + f"\nconsole.log(JSON.stringify({json.dumps(ds)}.map(outcomeWords)))"],
+                             capture_output=True, text=True, check=True)
+        self.assertEqual(json.loads(res.stdout), ["→ nothing", "→ a, b", "Expired → a", "Expired", "after D-1", "Undecided"])
 
 
 @unittest.skipUnless(__import__("shutil").which("node"), "needs node to run the GUI's map")
