@@ -6970,6 +6970,23 @@ class SidebarTagFilterTest(unittest.TestCase):
         self.assertEqual(shown(["a"], ["b"]), [["a"]])  # excluding wins
 
 
+@unittest.skipUnless(__import__("shutil").which("node"), "needs node to run the GUI's history text")
+class IssueHistoryTest(unittest.TestCase):
+    """What an `issues` change reads as in the history, run in node: cut out of app.js."""
+
+    def test_says_what_changed_even_when_only_a_key_did(self):
+        with open(os.path.join(ROOT, "decisions/static/app.js"), encoding="utf-8") as f:
+            js = f.read()
+        fn = re.search(r"^function issueChangeText\(.*?^\}$", js, re.M | re.S).group(0)
+        a, b = {"url": "https://x.example/a", "key": "A"}, {"url": "https://x.example/b", "key": "B"}
+        changes = [[[a], [a, b]], [[a, b], [b]], [[a], [a | {"key": "A2"}]], [[a, b], [b, a]]]
+        script = f"const esc = (v) => String(v);\n{fn}\nconsole.log(JSON.stringify({json.dumps(changes)}.map(issueChangeText)))"
+        res = subprocess.run(["node", "-e", script], capture_output=True, text=True, check=True)
+        self.assertEqual(json.loads(res.stdout), [
+            "linked the issue <strong>B</strong>", "unlinked the issue <strong>A</strong>",
+            "renamed the issue A to <strong>A2</strong>", "reordered the issues"])
+
+
 @unittest.skipUnless(__import__("shutil").which("node"), "needs node to run the GUI's map layout")
 class MapTraysTest(unittest.TestCase):
     """The map's goal cards, which list the decisions toward them, run in node: cut out of app.js."""

@@ -2872,11 +2872,16 @@ async function loadGoal(id) {
 }
 
 // "linked the issue LIN-42 and unlinked the issue OPS-7", from an `issues` change [was, now].
-function issueChangeText([was, now] = [[], []]) {
+function issueChangeText(change) {
+  if (!change) return "";
+  const [was, now] = change;
   const keys = (from, to) => from.filter((i) => !to.some((j) => j.url === i.url)).map((i) => i.key);
   const linked = keys(now, was), unlinked = keys(was, now);
+  const renamed = now.flatMap((i) => was.filter((j) => j.url === i.url && j.key !== i.key)
+    .map((j) => `renamed the issue ${esc(j.key)} to <strong>${esc(i.key)}</strong>`));
   return [linked.length ? `linked the issue <strong>${esc(linked.join(", "))}</strong>` : "",
-          unlinked.length ? `unlinked the issue <strong>${esc(unlinked.join(", "))}</strong>` : ""].filter(Boolean).join(" and ");
+          unlinked.length ? `unlinked the issue <strong>${esc(unlinked.join(", "))}</strong>` : "",
+          ...renamed].filter(Boolean).join(" and ") || "reordered the issues";
 }
 
 const GOAL_EVENT_ICONS = { "goal.created": "sparkle", "goal.updated": "pencil", "goal.achieved": "check", "goal.abandoned": "ban", "goal.retired": "ban", "goal.reactivated": "rotate", "goal.commented": "message", "goal.told": "send", "proof.requested": "play", "proof.started": "play", "proof.passed": "check", "proof.failed": "ban",
