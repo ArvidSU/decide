@@ -190,7 +190,7 @@ Cancel only when the user asks for it in their own words, and say so in the note
 Run this **in the background** if your agent can (e.g. Claude Code's `run_in_background: true`), so you are re-invoked when it exits and can keep working meanwhile. Otherwise run it in the foreground; it has no time limit:
 
 ```sh
-decide wait D-12 --on decision.resolved,decision.cancelled,decision.expired,decision.told,attributes.requested,options.suggested
+decide wait D-12 --on decision.resolved,decision.cancelled,decision.expired,decision.told,dependency.edited,attributes.requested,options.suggested
 ```
 
 It exits `0` whenever something you're waiting for happens. Read the first output line to see what happened:
@@ -199,6 +199,7 @@ It exits `0` whenever something you're waiting for happens. Read the first outpu
 - `event: decision.expired` → nobody decided before the deadline. Go with the `fallback` you gave, unless the user excluded that option; without one, use your own best judgement where the task needs an answer, or drop that part. With no `due_reason`, treat it as not important enough to block on. With one, only the time ran out: that says nothing about how much it matters. If it was high priority, do nothing that can't be undone or needs the user's say-so, and put what's still undecided first in your final message. Say what you did and why. Don't create the same decision again unless the user asks.
 - `event: attributes.requested` or `event: options.suggested` → go to step 3.
 - `event: decision.told` → the user commented on the decision as a whole, for you; the next line is the comment. See "Comments from the user" below.
+- `event: dependency.edited` → a decision yours depends on was edited: the diff follows. Check that yours still fits (see "Decisions that depend on each other").
 
 Any non-zero exit is a real error (`124` = the timeout you set). A server restart isn't: `decide wait` reconnects by itself for up to 10 minutes and picks up where it left off. If it gives up anyway, its output says the decision is unaffected, whether this machine's resumer will still resume you, and the exact command to wait again; run that once, in the background, rather than telling the user you may not be resumed. While the decision is still open, the output ends with a `to keep waiting: decide wait …` line. Run exactly that line next, again in the background. While you wait, the user sees your actor name in the decision's Listening panel. For the full JSON, use `decide get D-12 --json`.
 

@@ -196,7 +196,7 @@ Decisions are async. There are three ways to act when one is made:
 **1. Block during a session (long-poll, no inbound port):**
 ```sh
 decide wait D-12 --timeout 3600   # exit 0 when a watched event happens (first line names it; a comment, the next) · 124 timeout · 1 error
-decide wait D-12 --on decision.resolved,decision.expired,attributes.requested,options.suggested   # also wake to fill values in
+decide wait D-12 --on decision.resolved,decision.cancelled,decision.expired,decision.told,dependency.edited,attributes.requested,options.suggested   # also wake to fill values in (--on replaces the default list)
 ```
 Agents that can run commands in the background (e.g. Claude Code's `run_in_background`) are re-invoked when it exits, so they can keep working meanwhile. When the server restarts or can't be reached, `decide wait` (and `decide goal wait`) reconnects with backoff for up to 10 minutes (`--reconnect SECONDS`) and carries on from its cursor, so nothing that happened meanwhile is missed. If it gives up, it says the decision is unaffected, whether this machine's resumer will still resume the session, and the command to wait again.
 
