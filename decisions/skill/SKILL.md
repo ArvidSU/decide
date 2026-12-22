@@ -152,7 +152,7 @@ The user's attention is the scarce resource. Never make them decide something th
    ```json
    "depends_on": [{"decision": "D-12", "when": ["redis"], "note": "Only matters if we run Redis"}]
    ```
-   or `decide create … --depends-on D-12=redis`. Your decision stays locked, out of the user's way, until D-12 is decided, and its deadline starts then. With `when`, it only applies if D-12 picks one of those options. Otherwise it's **cancelled for you** (`decision.cancelled` by actor `dependency`; the note says why), so you stop that branch. Leave out `when` if any outcome of D-12 just changes the trade-offs. If you need to revise your options once it unlocks, also wait for `decision.unblocked`.
+   or `decide create … --depends-on D-12=redis`. Your decision stays locked, out of the user's way, until D-12 is decided, and its deadline starts then. With `when`, it only applies if D-12 picks one of those options. Otherwise it's **cancelled for you** (`decision.cancelled` by actor `dependency`; the note says why), so you stop that branch. A cancellation doesn't resume your session: only a live `decide wait` or a `decide after` wait hears it, so record one if you have to act when that happens. Leave out `when` if any outcome of D-12 just changes the trade-offs. If you need to revise your options once it unlocks, also wait for `decision.unblocked`.
 
 Say in `context` how the decisions relate, so the user sees it while deciding the upstream one.
 
