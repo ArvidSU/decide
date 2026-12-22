@@ -1608,7 +1608,10 @@ def _receive(host, port, secret, events, exec_cmd, once, on_ready=None, emit=Non
             if not events or any(event_matches([e], payload["event"]["type"]) for e in events):
                 threading.Thread(target=handle, args=(payload,), daemon=True).start()
 
-    httpd = ThreadingHTTPServer((host, port), H)
+    try:
+        httpd = ThreadingHTTPServer((host, port), H)
+    except OSError as e:
+        sys.exit(f"error: can't listen on {host}:{port} ({e.strerror}): pick another port with --port")
     httpd.daemon_threads = True
     threading.Thread(target=httpd.serve_forever, daemon=True).start()
     try:

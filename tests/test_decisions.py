@@ -360,6 +360,15 @@ class DecisionsTest(unittest.TestCase):
         self.assertEqual({x["state"] for x in items}, {"success"})
         self.assertEqual({x["title"] for x in items}, {f"{d['id']} · decision.resolved", "goal.created"})
 
+    def test_cli_listen_on_a_taken_port_says_to_pick_another(self):
+        rx = Receiver()
+        port = rx.url.rstrip("/").rsplit(":", 1)[1]
+        res = subprocess.run([sys.executable, "-m", "decisions", "listen", "--port", port], capture_output=True,
+                             text=True, env=os.environ | {"DECISIONS_URL": self.base, "PYTHONPATH": ROOT}, timeout=15)
+        self.assertEqual(res.returncode, 1)
+        self.assertIn("pick another port with --port", res.stderr)
+        self.assertNotIn("Traceback", res.stderr)
+
     def test_global_webhook_and_event_filter(self):
         rx = Receiver()
         self.call("POST", "/api/webhooks", {"url": rx.url, "events": ["decision.*"]}, expect=201)
