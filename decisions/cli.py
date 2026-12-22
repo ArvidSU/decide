@@ -181,7 +181,8 @@ def _summary(d: dict) -> str:
     for x in d.get("depends_on", []):
         cond = f", only applies if it picks {' or '.join(x['when'])}" if x["when"] else ""
         state = {"waiting": "locked until it's decided", "met": "settled", "unmet": "doesn't apply"}[x["state"]]
-        lines.append(f"  depends on {x['decision']} [{x['status']}] {x['title']}{cond}: {state}")
+        note = f" ({x['note']})" if x.get("note") else ""
+        lines.append(f"  depends on {x['decision']} [{x['status']}] {x['title']}{cond}: {state}{note}")
     for x in d.get("affects", []):
         cond = f" (only if this picks {' or '.join(x['when'])})" if x["when"] else ""
         lines.append(f"  affects {x['decision']} [{x['status']}] {x['title']}{cond}")

@@ -69,7 +69,8 @@ def decision_markdown(d: dict, include=FIELDS) -> str:
             lines.append(f"**Toward:** {g['goal']}: {g['title']}" + (f" ({g['status']})" if g["status"] != "active" else ""))
         for x in d.get("depends_on", []):
             cond = f" — only if it picks {' or '.join(x['when_labels'])}" if x["when"] else ""
-            lines.append(f"**Depends on:** {x['decision']}: {x['title']} ({x['status']}){cond}")
+            note = f": {x['note']}" if x.get("note") else ""
+            lines.append(f"**Depends on:** {x['decision']}: {x['title']} ({x['status']}){cond}{note}")
         for x in d.get("affects", []):
             labels = {o["id"]: o["label"] for o in d["options"]}
             cond = f" — only if this picks {' or '.join(labels.get(w, w) for w in x['when'])}" if x["when"] else ""

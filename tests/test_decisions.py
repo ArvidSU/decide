@@ -2878,6 +2878,11 @@ class DecisionsTest(unittest.TestCase):
         self.assertEqual(self.call("GET", f"/api/decisions/{did}")["depends_on"][0]["when"], ["redis"])
         shown = run("get", did).stdout
         self.assertIn(f"depends on {up['id']} [open] Which cache?, only applies if it picks redis", shown)
+        self.call("PATCH", f"/api/decisions/{did}",
+                  {"depends_on": [{"decision": up["id"], "when": ["redis"], "note": "only with Redis"}]}, expect=200)
+        self.assertIn("locked until it's decided (only with Redis)", run("get", did).stdout)
+        self.assertIn("only if it picks Redis: only with Redis",
+                      self.call("GET", f"/api/decisions/{did}/markdown"))
         self.assertIn(f"waiting on {up['id']}", shown)
         self.assertIn(f"[waiting on {up['id']}]", run("list").stdout)
         self.assertIn(f"affects {did}", run("get", up["id"]).stdout)
