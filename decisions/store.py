@@ -1244,6 +1244,13 @@ def _option_line(sign: str, o: dict, whose: str = "") -> str:
     return line
 
 
+def attribute_keys(defs: dict, options: list[dict]) -> list[str]:
+    """The attributes a decision compares its options on: the defined ones, then those an option has a value for
+    or says it couldn't find one for."""
+    return list(dict.fromkeys([*defs, *(k for o in options for k in o["attributes"]),
+                               *(k for o in options for k, m in o["attribute_meta"].items() if m.get("unknown"))]))
+
+
 def decision_edit_diff(changes: dict) -> list[str]:
     """What an edit (`decision.updated` changes) changed in what's being decided, as lines for an agent to read.
     Changes elsewhere (the deadline, tags, the resume target) aren't news for the decisions that depend on it."""
@@ -1524,7 +1531,7 @@ class Store:
         resolution = json.loads(row["resolution"]) if row["resolution"] else None
         # Values the requester was asked for: a requested attribute on every option, and every attribute on an
         # option the user suggested. A value counts as answered once it's filled in or marked unknown.
-        keys = list(dict.fromkeys([*defs, *(k for o in options for k in o["attributes"])]))
+        keys = attribute_keys(defs, options)
         pending = {}
         for key in keys:
             missing = [o["id"] for o in options

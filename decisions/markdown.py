@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import re
 
+from .store import attribute_keys
+
 
 def _fmt(value) -> str:
     if isinstance(value, bool):
@@ -96,7 +98,7 @@ def decision_markdown(d: dict, include=FIELDS) -> str:
         if x["note"]:
             lines += [f"> {x['note']}", ""]
 
-    keys = list(dict.fromkeys([*d["attribute_defs"], *(k for o in d["options"] for k in o["attributes"])]))
+    keys = attribute_keys(d["attribute_defs"], d["options"])
     if has("options") and d["options"]:
         header = ["", "Option", *(d["attribute_defs"].get(k, {}).get("label", k) for k in keys)]
         lines.append("| " + " | ".join(header) + " |")

@@ -617,6 +617,12 @@ class DecisionsTest(unittest.TestCase):
         o = patch(attributes={"price": 2400}, attribute_meta={"price": {"estimate": True}})
         self.assertEqual(o["attribute_meta"]["price"], {"estimate": True})
 
+    def test_an_attribute_nobody_has_a_value_for_is_still_compared(self):
+        did = self.create(options=[{"label": "A", "attribute_meta": {"rating": {"unknown": True}}}])["id"]
+        self.assertIn("| rating |", self.call("GET", f"/api/decisions/{did}/markdown"))
+        d = self.call("POST", f"/api/decisions/{did}/options", {"label": "B", "suggested": True}, actor="me", expect=201)
+        self.assertEqual(d["pending_attribute_requests"]["rating"]["missing"], ["2"])
+
     def test_listeners_show_long_pollers_and_webhooks(self):
         d = self.create(webhooks=[{"url": "http://127.0.0.1:9/"}])
         t = threading.Thread(target=lambda: self.call("GET", f"/api/decisions/{d['id']}/wait?timeout=3", actor="haiku"))

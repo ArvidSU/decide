@@ -485,6 +485,7 @@ function md(src, visual) {
 function attrKeys(d) {
   const keys = new Set(Object.keys(d.attribute_defs));
   for (const o of d.options) for (const k of Object.keys(o.attributes)) keys.add(k);
+  for (const o of d.options) for (const [k, m] of Object.entries(o.attribute_meta)) if (m.unknown) keys.add(k);
   return [...keys];
 }
 
