@@ -1901,6 +1901,8 @@ def cmd_listeners(args):
         print("\n".join(_listener_line(x, s["id"]) for x in s["listeners"]) or "  nobody is listening")
     if not subjects:
         print("no active goals or open decisions")
+    elif not args.id and not all(s["listeners"] for s in subjects):
+        print("(webhooks that hear every goal and decision aren't listed here: name one to see them)")
 
 
 def cmd_feedback_list(args):

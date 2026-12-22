@@ -752,6 +752,10 @@ class DecisionsTest(unittest.TestCase):
         self.assertEqual(out.returncode, 0, out.stderr)
         self.assertIn("claude-code session s1 on mb (its steward)\n      hears proof.agreed, ", out.stdout)
         self.assertTrue(out.stdout.rstrip().endswith("nobody is listening"), out.stdout)
+        # Without ids the webhooks that hear everything are left out, so "nobody" says that.
+        out = subprocess.run([sys.executable, "-m", "decisions", "listeners"], capture_output=True, text=True,
+                             env=os.environ | {"DECISIONS_URL": self.base, "PYTHONPATH": ROOT})
+        self.assertIn("webhooks that hear every goal and decision aren't listed", out.stdout)
 
     def test_a_standard_says_which_session_a_breach_starts(self):
         gid = self.call("POST", "/api/goals", {"title": "Never behind", "kind": "standard", "steward": {
