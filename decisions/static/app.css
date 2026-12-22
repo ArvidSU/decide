@@ -1026,4 +1026,8 @@ table.heard-table { table-layout: fixed; }
 .session-settled > summary::before { content: "▸"; color: var(--muted); }
 .session-settled[open] > summary::before { content: "▾"; }
 .timeline .ev .chip.ref { margin-right: 2px; }
+/* A long directory or session id wraps instead of widening the page. */
+.session-page .status-row .item { min-width: 0; max-width: 100%; }
+.session-page .status-row code { min-width: 0; overflow-wrap: anywhere; }
+.session-now a { white-space: nowrap; }  /* D-15 doesn't break at its hyphen in a narrow column */
 @media (max-width: 640px) { .session-stats { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
