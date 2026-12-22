@@ -2212,7 +2212,7 @@ const HEARD = {
   "decision.resolved": "Decided", "decision.expired": "Expired", "decision.cancelled": "Cancelled", "decision.reopened": "Reopened",
   "decision.told": "Your comment", "goal.told": "Your comment", "options.suggested": "Your own option", "attributes.requested": "Attribute you ask for",
   "dependency.edited": "Edit to what it depends on", "proof.agreed": "Proof agreed to", "proof.passed": "Proof passed", "proof.failed": "Proof failed",
-  "goal.achieved": "Achieved", "goal.abandoned": "Abandoned", "goal.retired": "Retired", "standard.breached": "Breached", "standard.notice": "Notice",
+  "goal.reactivated": "Reactivated", "proof.removed": "Proof removed", "goal.achieved": "Achieved", "goal.abandoned": "Abandoned", "goal.retired": "Retired", "standard.breached": "Breached", "standard.notice": "Notice",
   "standard.paused": "Paused", "standard.pause_declined": "Pause declined", "standard.unpaused": "Pause over",
 };
 const heardHtml = (events) => `<div class="hears">${events.map((e) => `<span class="ev-chip" title="${esc(e)}">${esc(HEARD[e] || e)}</span>`).join("")}</div>`;
@@ -4096,7 +4096,9 @@ async function resolve() {
   const { metas } = partition();
   const filters = describeFilters(metas) || undefined;
   const silence = [...S.silenced];
-  const told = (S.listeners || []).filter((l) => !S.silenced.has(l.id) && l.events.some((e) => ["*", "decision.*", "decision.resolved"].includes(e))).length;
+  // A wait that still waits for something else isn't told yet.
+  const told = (S.listeners || []).filter((l) => !S.silenced.has(l.id) && !(l.left || []).some((x) => x !== d.id)
+    && l.events.some((e) => ["*", "decision.*", "decision.resolved"].includes(e))).length;
   S.resolving = true;
   renderDecision();
   S.resolveError = null;
