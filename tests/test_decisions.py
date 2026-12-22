@@ -7359,6 +7359,27 @@ relinkGoals("D-2", (goals) => goals.filter((g) => g !== "G-3")).then(() => conso
         self.assertEqual(json.loads(res.stdout), [["PATCH", "/api/decisions/D-2", {"goals": ["G-4"]}]])
 
 
+@unittest.skipUnless(__import__("shutil").which("node"), "needs node to run the GUI's map")
+class FocusedMapTest(unittest.TestCase):
+    """What the map page asks the server for, run in node: cut out of app.js."""
+
+    def graph_query(self, search):
+        with open(os.path.join(ROOT, "decisions/static/app.js"), encoding="utf-8") as f:
+            js = f.read()
+        fn = re.search(r"^async function renderMap\(.*?^\}$", js, re.M | re.S).group(0)
+        script = f"""const S = {{ space: "home" }}, asked = [], mapTags = () => [];
+const location = {{ pathname: "/map", search: {json.dumps(search)} }};
+const api = async (method, path) => {{ asked.push(path); location.pathname = "/left"; }};
+{fn}
+renderMap().then(() => console.log(JSON.stringify(asked)));"""
+        res = subprocess.run(["node", "-e", script], capture_output=True, text=True, check=True)
+        return json.loads(res.stdout)[0]
+
+    def test_a_focused_map_is_not_narrowed_to_the_sidebars_space(self):
+        self.assertEqual(self.graph_query(""), "/api/graph?space=home")
+        self.assertEqual(self.graph_query("?focus=D-8"), "/api/graph?focus=D-8")
+
+
 @unittest.skipUnless(__import__("shutil").which("node"), "needs node to run the GUI's history text")
 class IssueHistoryTest(unittest.TestCase):
     """What an `issues` change reads as in the history, run in node: cut out of app.js."""

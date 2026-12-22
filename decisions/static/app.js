@@ -2805,7 +2805,9 @@ async function renderMap() {
   const all = params.get("all") === "1";
   const tags = mapTags();
   const q = new URLSearchParams(), iq = new URLSearchParams();
-  if (S.space) { q.set("space", S.space); iq.set("space", S.space); }
+  // A focused map is what's connected to one thing, whatever space the sidebar shows: links never leave a space.
+  if (S.space && !focus) q.set("space", S.space);
+  if (S.space) iq.set("space", S.space);
   if (tags.length) { q.set("tags", tags.join(",")); iq.set("tags", tags.join(",")); }
   if (focus) q.set("focus", focus);
   if (all) q.set("all", "1");
