@@ -1037,7 +1037,8 @@ def _proof(body: dict, standard: bool = False) -> tuple[dict, dict]:
             raise ApiError(400, f"every must be at least {MIN_CHECK_EVERY} seconds ({duration_words(MIN_CHECK_EVERY)})")
         proof["every"] = int(every)
     elif "every" in body:
-        raise ApiError(400, "only a standard's proof runs on a schedule (every); an outcome's runs when the user asks")
+        raise ApiError(400, "only a standard's proof runs on a schedule (every); an outcome's runs once it's agreed "
+                            "on and the goal is flagged ready")
     return proof | {"hash": proof_hash(proof)}, files
 
 
@@ -3074,7 +3075,8 @@ class Store:
         with self.tx():
             row, proof = self._proof_row(gid, scope)
             if row["kind"] != "standard":
-                raise ApiError(409, f"{gid} is an outcome: its proof runs when the user asks for it")
+                raise ApiError(409, f"{gid} is an outcome: its proof runs once it's agreed on and "
+                                    "flagged ready, not as a check")
             if row["status"] != "active":
                 raise ApiError(409, f"{gid} is {row['status']}: it isn't checked any more")
             if not proof["agreed"] or body.get("hash") != proof["hash"]:

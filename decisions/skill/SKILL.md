@@ -92,7 +92,7 @@ A steward doesn't stay running: end your turn when it's the user's turn, and you
 
 ### Proving a goal is achieved
 
-When you take on a goal whose outcome can be checked, agree with the user up front on what success looks like, then let them verify it with one click (by a command, or by looking at the result: see "Show it, and let the user judge it" below):
+When you take on a goal whose outcome can be checked, agree with the user up front on what success looks like, so that whether it's achieved is shown rather than claimed (by a command, or by looking at the result: see "Show it, and let the user judge it" below):
 
 1. **Propose the proof early**, before doing the work, from the project directory on the machine where it should run:
    ```sh

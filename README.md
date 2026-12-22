@@ -28,7 +28,7 @@ Traffic is plain HTTP, so keep a networked server on a trusted network or a tail
 
 A general-purpose decision log. Agents and external apps **create decisions over REST**; you **resolve them in a fast GUI** by filtering out what isn't viable and selecting one or more options; a **webhook fires** so the requester can act. Every change is recorded in an **immutable, hash-chained log** for provenance.
 
-It doesn't care what is being decided: a jacket to buy, the next feature to build, a database to use. Options carry arbitrary attributes; you can ask the requester for more attributes and it fills them in, best effort. Decisions are steps toward **goals**, and an agent can propose a **proof** that a goal is achieved, which you agree to and then run with one button.
+It doesn't care what is being decided: a jacket to buy, the next feature to build, a database to use. Options carry arbitrary attributes; you can ask the requester for more attributes and it fills them in, best effort. Decisions are steps toward **goals**, and an agent can propose a **proof** that a goal is achieved, which you agree to and which then runs by itself once the agent says the goal is achieved.
 
 Zero dependencies: Python ≥ 3.11 stdlib + SQLite + a vanilla-JS GUI.
 

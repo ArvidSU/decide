@@ -4104,7 +4104,8 @@ def _main(argv):
     r.add_argument("--remove", action="store_true", help="unlink it instead")
     r.set_defaults(fn=cmd_issue, kind="goals")
     r = gsub.add_parser("proof", help="propose (or change) how a goal is proved achieved: a command the resumer "
-                                      "runs here, in this directory, when the user asks for it")
+                                      "runs here, in this directory, by itself, once the user agreed to it and the goal is "
+                                      "flagged ready (a standard's: on a schedule, once agreed to)")
     r.add_argument("id")
     r.add_argument("--command", help="shell command: exit 0 = the goal is achieved (with --judged: the result is "
                                      "ready for the user to judge). With --judged it may be left out")
