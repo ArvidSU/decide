@@ -851,10 +851,11 @@ def _links(value) -> list:
 def _issue_key(url: str) -> str:
     """What to call an issue by its URL: ABC-123 (Linear, Jira, …), repo#42 (GitHub, GitLab), else the host."""
     parts = urllib.parse.urlsplit(url)
+    # A numbered path goes first: a repo may be named like a ticket (UTF-8).
+    if m := re.search(r"/([^/]+)/(?:-/)?(issues|work_items|pull|merge_requests)/(\d+)", parts.path):
+        return f"{m.group(1)}{'!' if m.group(2) == 'merge_requests' else '#'}{m.group(3)}"
     if m := re.search(r"\b([A-Z][A-Z0-9]*-\d+)\b", parts.path + "?" + parts.query):
         return m.group(1)
-    if m := re.search(r"/([^/]+)/(?:-/)?(issues|pull|merge_requests)/(\d+)", parts.path):
-        return f"{m.group(1)}{'!' if m.group(2) == 'merge_requests' else '#'}{m.group(3)}"
     return parts.hostname or url
 
 

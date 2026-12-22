@@ -4818,10 +4818,13 @@ time.sleep(1.5)
             "https://github.com/ArvidSU/decide/issues/12",
             "https://github.com/ArvidSU/decide/pull/13",
             "https://gitlab.com/acme/api/-/merge_requests/5",
+            "https://gitlab.com/acme/api/-/work_items/6",
+            "https://github.com/acme/UTF-8/issues/3",
             {"url": "https://tracker.example/t/991", "key": "Ticket 991"},
             "https://tracker.example/t/992",
             "https://github.com/ArvidSU/decide/issues/12",  # the same issue twice counts once
-        ]), ["OPS-7", "OPS-8", "decide#12", "decide#13", "api!5", "Ticket 991", "tracker.example"])
+        ]), ["OPS-7", "OPS-8", "decide#12", "decide#13", "api!5", "api#6", "UTF-8#3", "Ticket 991",
+              "tracker.example"])
         for bad in (["javascript:alert(1)"], [{"key": "LIN-1"}], "https://linear.app/x"):
             self.call("PATCH", f"/api/decisions/{did}", {"issues": bad}, expect=400)
         # Linking one is a logged change, and doesn't reopen or otherwise touch the decision.
