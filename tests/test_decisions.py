@@ -7252,6 +7252,21 @@ class IssueHistoryTest(unittest.TestCase):
             "renamed the issue A to <strong>A2</strong>", "reordered the issues"])
 
 
+
+@unittest.skipUnless(__import__("shutil").which("node"), "needs node to run the GUI's deadline default")
+class SpaceDeadlineGuiTest(unittest.TestCase):
+    """The deadline the decision page offers is the one its space has, not the server's."""
+
+    def test_the_default_deadline_is_the_spaces_own(self):
+        with open(os.path.join(ROOT, "decisions/static/app.js"), encoding="utf-8") as f:
+            fn = re.search(r"^const deadlineDays = .*$", f.read(), re.M).group(0)
+        js = ('const S = {config: {deadline_days: 4, spaces: [{name: "work", deadline_days: 10},'
+              ' {name: "home", deadline_days: 0}]}};\n' + fn +
+              '\nconsole.log(JSON.stringify(["work", "home", "gone"].map((space) => deadlineDays({space}))))')
+        res = subprocess.run(["node", "-e", js], capture_output=True, text=True, check=True)
+        self.assertEqual(json.loads(res.stdout), [10, 0, 4])
+
+
 @unittest.skipUnless(__import__("shutil").which("node"), "needs node to run the GUI's map layout")
 class MapTraysTest(unittest.TestCase):
     """The map's goal cards, which list the decisions toward them, run in node: cut out of app.js."""

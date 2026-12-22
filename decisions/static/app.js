@@ -639,6 +639,8 @@ const multiSpace = () => (S.config?.spaces || []).length > 1;
 const inSpace = (d) => !S.space || d.space === S.space;
 // Each space has a color (one of SPACE_COLORS; app.css has its shades under [data-accent]).
 const spaceColor = (name) => (S.config?.spaces || []).find((s) => s.name === name)?.color || "indigo";
+// The default deadline where a decision is: its space's own, or the server's.
+const deadlineDays = (d) => (S.config?.spaces || []).find((s) => s.name === d.space)?.deadline_days ?? S.config?.deadline_days;
 const spaceDot = (name) => `<span class="space-dot" data-accent="${esc(spaceColor(name))}"></span>`;
 const spaceChip = (d) => multiSpace() ? `<span class="chip space" title="Space">${spaceDot(d.space)}${esc(d.space)}</span>` : "";
 
@@ -1530,7 +1532,7 @@ function outcomeHtml(d) {
       <div class="o-pick">${ev?.actor === "dependency" ? esc(ev.data.note) : `Withdrawn without a choice${ev?.data.note ? `: “${esc(ev.data.note)}”` : ""}`}</div>
       ${ev ? `<div class="note" title="${esc(fullTime(ev.ts))}">by ${esc(ev.actor)} · ${ago(ev.ts)}</div>` : ""}</div></div>`;
   }
-  const days = S.config?.deadline_days, f = d.fallback;
+  const days = deadlineDays(d), f = d.fallback;
   return `<div class="outcome expired">${icon("clock", 20)}<div>
     <div class="o-label">Expired</div>
     <div class="o-pick">Nobody decided before the deadline${d.due_at ? ` (<span title="${esc(fullTime(d.due_at))}">${ago(d.due_at)}</span>)` : ""}, so the requester ${f?.option && !f.excluded ? `went with its fallback: ${esc(f.label)}` : "carried on without it"}.</div>
@@ -1700,7 +1702,7 @@ function deadlineHtml(d) {
         <div class="small">It doesn't expire: ${who} waits until you decide.${last ? ` Last reminder <span title="${esc(fullTime(last.ts))}">${ago(last.ts)}</span>.` : ""}</div>
         ${fallbackHtml(d)}</div></div>`;
   }
-  const days = S.config?.deadline_days || 4;
+  const days = deadlineDays(d) || 4;
   const u = isHigh(d) ? "urgent" : urgency(d) || (d.due_reason || d.fallback ? "plain" : "");
   return `<div class="callout deadline ${u || "slim"}">${icon(isHigh(d) ? "flag" : "clock", u ? 18 : 16)}
     <div class="callout-main"><div>${isHigh(d) ? `<span class="deadline-left">High priority</span> <span class="muted">·</span> ` : ""}<span class="deadline-left">${until(d.due_at) === "now" ? "Expiring now" : `${until(d.due_at)} left`}</span> <span class="muted">· ${d.due_reason ? "best before" : "until"}</span> <span title="${esc(fullTime(d.due_at))}">${esc(whenTime(d.due_at))}</span>${d.due_reason ? `<span class="muted">:</span> ${esc(d.due_reason)}` : u ? "" : `<span class="muted">,</span>`}</div>
@@ -3699,7 +3701,7 @@ document.addEventListener("click", async (e) => {
     }
     case "reopen": {
       // The server restarts a deadline that has already passed.
-      const days = S.config?.deadline_days;
+      const days = deadlineDays(d);
       const restarts = days && !isHigh(d) && (!d.due_at || new Date(d.due_at) <= Date.now());
       const note = await ask({ title: `Reopen ${d.id}?`, body: `<p>It goes back to open${restarts ? ` with a new ${days}-day deadline` : ""}, and its listeners hear <code>decision.reopened</code>.</p>`,
         field: "Note (optional)", ok: "Reopen" });

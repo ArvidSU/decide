@@ -3966,7 +3966,7 @@ def _main(argv):
     s.add_argument("--meta", action="append", help="metadata key=value (repeatable)")
     _importance_flags(s, "best-before: when an answer stops being useful, and the undecided decision expires: 36h, 2d, "
                          "1w, or an ISO timestamp. Needs --due-reason. Not for urgency: that's --priority high (default: "
-                         "the server's deadline_days, normally 4 days; none for high priority)")
+                         "the space's deadline_days, normally 4 days; none for high priority)")
     s.add_argument("--goal", action="append", metavar="G-N", help="a goal this decision is a step toward (repeatable)")
     s.add_argument("--issue", action="append", metavar="URL",
                    help="an issue (Linear, Jira, GitHub, …) where it's being acted on (repeatable)")
