@@ -1424,6 +1424,14 @@ function crumbsHtml(d) {
   return `<nav class="crumbs" aria-label="Breadcrumb"><a href="/" data-nav class="muted">Decisions</a>${icon("chevron", 14)}<span>${esc(d.id)}</span></nav>`;
 }
 
+// How many to pick, as the rule over the options and as what's still needed while nothing is picked.
+function pickWords(min, max) {
+  if (max === 1) return min ? { rule: "Pick one", need: "Pick an option" } : { rule: "Pick one or none", need: "Nothing selected" };
+  if (max === null) return min ? { rule: `Pick ${min} or more`, need: `Pick at least ${min}` } : { rule: "Pick any number", need: "Nothing selected" };
+  const range = min === max ? `${min}` : `${min}–${max}`;
+  return { rule: `Pick ${range}`, need: `Pick ${range}` };
+}
+
 function renderDecision() {
   const d = S.d;
   if (d.status !== "open") return renderClosed(d);
@@ -1433,7 +1441,7 @@ function renderDecision() {
   // Cards by default for images, and on phones where a wide table would scroll sideways.
   const view = u.view || (d.options.some((o) => o.image) || matchMedia("(max-width: 860px)").matches ? "cards" : "table");
   const single = d.max_select === 1;
-  const rule = single ? "Pick one" : `Pick ${d.min_select}${d.max_select === null ? " or more" : d.max_select === d.min_select ? "" : "–" + d.max_select}`;
+  const { rule } = pickWords(d.min_select, d.max_select);
 
   const main = $("#main");
   const scroll = main.scrollTop;
@@ -2134,7 +2142,7 @@ function decideBarHtml(d, single, { visible }) {
   const chosen = d.options.filter((o) => S.selection.has(o.id));
   const labels = chosen.map((o) => o.label);
   const hidden = chosen.filter((o) => !visible.includes(o));
-  const need = single ? "Pick an option" : max === null ? `Pick at least ${min}` : min === max ? `Pick ${min}` : `Pick ${min}–${max}`;
+  const { need } = pickWords(min, max);
   // Say which limit applies before the button refuses.
   const limit = single ? "" : n < min ? `${min - n} more needed` : max !== null ? (n >= max ? "limit reached" : `up to ${max}`) : "";
   const why = valid ? "" : n < min ? (min === 1 ? "Select an option first" : `Select at least ${min} options`) : `Select at most ${max} options`;
@@ -2260,7 +2268,8 @@ function eventText(e, d = S.d) {
       const deps = x.changes.depends_on && x.changes.depends_on[1].map((y) => y.decision);
       const [was, now] = x.changes.goals || [[], []];
       const linked = now.filter((g) => !was.includes(g)), unlinked = was.filter((g) => !now.includes(g));
-      const other = rest.filter((k) => !["depends_on", "goals", "issues"].includes(k));
+      const other = [...new Set(rest.filter((k) => !["depends_on", "goals", "issues"].includes(k))
+        .map((k) => ["min_select", "max_select"].includes(k) ? "pick rule" : k))];
       return [priority ? `made it <strong>${esc(priority)} priority</strong>${x.changes.due_at && !due ? ", so it no longer expires" : ""}` : "",
               due ? `moved the deadline to <strong title="${esc(fullTime(due))}">${esc(whenTime(due))}</strong>${why ? ` (${esc(why)})` : ""}` : why ? `gave a reason for the deadline: ${esc(why)}` : "",
               deps ? (deps.length ? `made it depend on <strong>${esc(deps.join(", "))}</strong>` : "removed its dependencies") : "",

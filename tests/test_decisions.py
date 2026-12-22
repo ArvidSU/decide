@@ -7456,6 +7456,20 @@ class SpaceDeadlineGuiTest(unittest.TestCase):
         self.assertEqual(json.loads(res.stdout), [10, 0, 4])
 
 
+@unittest.skipUnless(__import__("shutil").which("node"), "needs node to run the GUI's pick rule")
+class PickRuleTest(unittest.TestCase):
+    """What the GUI says about how many options to pick, run in node."""
+
+    def test_nothing_is_asked_for_when_none_is_needed(self):
+        with open(os.path.join(ROOT, "decisions/static/app.js"), encoding="utf-8") as f:
+            fn = re.search(r"^function pickWords\(.*?^\}$", f.read(), re.M | re.S).group(0)
+        res = subprocess.run(["node", "-e", fn + "\nconsole.log(JSON.stringify([[1,1],[0,1],[2,null],[0,null],[0,3],[2,2]]"
+                              ".map(([a, b]) => Object.values(pickWords(a, b)))))"], capture_output=True, text=True, check=True)
+        self.assertEqual(json.loads(res.stdout), [
+            ["Pick one", "Pick an option"], ["Pick one or none", "Nothing selected"], ["Pick 2 or more", "Pick at least 2"],
+            ["Pick any number", "Nothing selected"], ["Pick 0–3", "Pick 0–3"], ["Pick 2", "Pick 2"]])
+
+
 @unittest.skipUnless(__import__("shutil").which("node"), "needs node to run the GUI's map layout")
 class MapTraysTest(unittest.TestCase):
     """The map's goal cards, which list the decisions toward them, run in node: cut out of app.js."""
