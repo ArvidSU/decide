@@ -1310,7 +1310,7 @@ function machinesSetting(cfg, tokens, resumers) {
   const others = resumers.filter((r) => !tokenOf.has(r.machine));
   return `<section class="setting">
     <header><h2>Machines</h2><p>Each machine gets its own token for one space. Its install command sets up the <code>decide</code> CLI, the agent skill and the resumer, so agent sessions pick back up when you decide.</p>
-      <p>A machine that asks for <a href="/feedback" data-nav>feedback</a> has its resumer fork each session once everything it waited on has happened, and ask the fork what would make Decisions better.</p></header>
+      <p>A machine that asks for <a href="/feedback" data-nav>feedback</a> has its resumer fork each session in which <code>decide</code> commands failed, once everything it waited on has happened, and ask the fork which of them were Decisions' doing.</p></header>
     <div>
       <div class="panel">${tokens.length ? `<div class="table-scroll"><table class="plain"><tr><th>Machine</th>${multiSpace() ? "<th>Space</th>" : ""}<th class="nowrap">Last used</th><th>Resumer</th><th>Feedback</th><th><span class="sr-only">Actions</span></th></tr>
         ${tokens.map((t) => `<tr><td><strong>${esc(t.name)}</strong><div class="muted small mono">${esc(t.id)}</div></td>
