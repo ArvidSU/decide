@@ -2404,6 +2404,16 @@ class DecisionsTest(unittest.TestCase):
                   {"until": (datetime.now(timezone.utc) + timedelta(days=3)).isoformat(), "reason": "moving"}, expect=201)
         self.assertEqual(asks(), ("pause", "asks_you"))
         self.assertIn("waits for the user to agree to a pause", shown())
+        # The check removed, there's nothing left to pause; but a pause in effect can be given another end.
+        self.call("DELETE", f"/api/goals/{gid}/proof")
+        self.assertEqual(asks()[0], None)
+        until = lambda days: {"until": (datetime.now(timezone.utc) + timedelta(days=days)).isoformat(), "reason": "moving"}
+        proof = self.call("PUT", f"/api/goals/{gid}/proof", {"success": "x", "command": "true", "machine": "mb"}, expect=200)["proof"]
+        self.call("POST", f"/api/goals/{gid}/proof/agree", {"hash": proof["hash"]}, actor="me")
+        self.call("POST", f"/api/goals/{gid}/pause/agree", until(1), actor="me", expect=200)
+        self.call("POST", f"/api/goals/{gid}/pause", until(3), expect=201)
+        self.call("DELETE", f"/api/goals/{gid}/proof")
+        self.assertEqual(asks(), ("pause", "asks_you"))
 
     def test_a_session_appointed_as_steward_is_to_be_started_not_resumed(self):
         gid = self.goal("Ship it")["id"]

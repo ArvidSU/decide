@@ -4334,11 +4334,13 @@ class Store:
             active = row["status"] == "active"
             # What the goal waits on the user for, as the GUI's inbox has it (`proofWaiting`). A wrong proof is the
             # agent's to propose anew; a run that never reported back is the user's to run again.
-            ask = None
-            if active and p:
+            ask, paused = None, active and row["kind"] == "standard" and self._pause(row) or {}
+            if active and not p:  # only a pause in effect can be given another end
+                ask = "pause" if paused.get("now") and paused.get("asked") else None
+            elif active:
                 ask = ("judge" if p["awaiting_verdict"] else (None if p["wrong_proof"] else "agree") if not p["agreed"]
                        else "rerun" if p["ready"] and not p["busy"] and not _proved(p)
-                       else "pause" if row["kind"] == "standard" and self._pause(row).get("asked") else None)
+                       else "pause" if paused.get("asked") else None)
             goals.append({"id": row["id"], "space": row["space"], "title": row["title"], "status": row["status"],
                           "created_at": row["created_at"], "updated_at": row["updated_at"],
                           "proof": p and {"agreed": p["agreed"], "awaiting_verdict": p["awaiting_verdict"],
