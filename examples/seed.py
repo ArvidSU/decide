@@ -224,6 +224,11 @@ call("POST", f"/api/goals/{settings}/proof/agree", {"hash": mock["hash"]}, ME)
 call("POST", f"/api/goals/{settings}/proof/ready", {"note": "Built on staging", "visuals": [
     visual("shots/settings.html", page("Settings", tabs + f"<main>{form}</main>"), "Staging, Profile tab")]})
 
+# A comment on a decision as a whole, sent to the agent, and its answer on the page.
+call("POST", f"/api/decisions/{tenancy}/comments", {"text": "Less text, please: can you show this as a table?"}, ME)
+call("POST", f"/api/decisions/{tenancy}/comments", {"text": "The options table compares cost and isolation "
+                                                             "side by side.", "quiet": True}, AGENT)
+
 # ---------------------------------------------------------------------------- feedback: what agents say about Decisions
 
 
