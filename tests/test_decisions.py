@@ -4437,6 +4437,34 @@ class DecisionsTest(unittest.TestCase):
                       actor="me", expect=201)
         self.assertIn(show, _goal_resume_prompt(g))
 
+    def test_the_dashboard_says_where_a_proof_stands_as_it_is_now(self):
+        import contextlib
+        import importlib.util
+        import io
+        spec = importlib.util.spec_from_file_location("dash", os.path.join(ROOT, ".dash-bored/scripts/decisions-api.py"))
+        dash = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(dash)
+        dash.get = lambda path, timeout=4: self.call("GET", "/api" + path)
+        gid = self.goal("Fleet upgrades itself")["id"]
+
+        def says():
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                dash.goals_list()
+            return next(i["detail"] for i in json.loads(out.getvalue()) if i["id"] == gid)
+
+        proof = {"success": "Upgrades", "command": "./prove.sh", "machine": "mb"}
+        p = self.call("PUT", f"/api/goals/{gid}/proof", proof, expect=200)["proof"]
+        self.assertIn("proof to agree on", says())
+        self.call("POST", f"/api/goals/{gid}/proof/agree", {"hash": p["hash"]}, actor="me", expect=200)
+        seq = self.call("POST", f"/api/goals/{gid}/proof/ready", {}, expect=200)["proof"]["run"]["seq"]
+        self.assertIn("proof running", says())
+        self.call("POST", f"/api/goals/{gid}/proof/events", {"request_seq": seq, "status": "failed", "exit_code": 1},
+                  actor="resumer", expect=201)
+        self.assertIn("proof failed", says())
+        self.call("PUT", f"/api/goals/{gid}/proof", proof | {"command": "./better.sh"}, expect=200)
+        self.assertIn("proof to agree on", says())  # the failed run was of the version before
+
     def test_the_agent_hears_the_users_verdict_and_reason(self):
         from decisions.cli import _goal_resume_prompt
         gid = self.goal("Settings page")["id"]

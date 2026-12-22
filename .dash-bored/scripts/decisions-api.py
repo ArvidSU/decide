@@ -230,10 +230,11 @@ def goals_list():
                 bits.append("session " + st["start"]["status"])
         if g.get("proof") and not st:
             p = g["proof"]
+            # `run` can be of an earlier version of the proof: only `proved` says it passed as it is now.
             bits.append("proof " + ("waiting for your verdict" if p.get("awaiting_verdict")
-                                    else p["run"] if p["run"] in ("passed", "failed") else "running" if p["run"]
-                                    else "ready" if p["agreed"] and p["ready"] else "agreed" if p["agreed"]
-                                    else "to agree on"))
+                                    else "passed" if p["proved"] else "has to change" if p["wrong_proof"]
+                                    else "to agree on" if not p["agreed"] else "running" if p["busy"]
+                                    else "ready" if p["ready"] else "failed" if p["run"] == "failed" else "agreed"))
         if g["status"] == "active" and not g["steward"]:
             bits.append("no steward")
         elif g["steward"] and g["steward"]["status"] != "armed":
