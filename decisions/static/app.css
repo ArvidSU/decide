@@ -722,7 +722,7 @@ table.heard-table { table-layout: fixed; }
   .d-top .d-title { flex: none; }
   .d-actions { order: 5; margin: 14px 0 0 -4px; }
   .card img.hero { aspect-ratio: 16 / 10; }
-  .callout-actions { width: 100%; padding-left: 28px; margin-left: 0; }
+  .callout-actions { width: 100%; flex-wrap: wrap; padding-left: 28px; margin-left: 0; }
   .btn { height: 40px; }
   .btn.small { height: 36px; }
   .decide-bar { bottom: calc(8px + env(safe-area-inset-bottom)); flex-wrap: wrap; padding: 6px 6px 6px 10px; gap: 8px; border-radius: 12px; min-height: 56px; }
