@@ -5052,6 +5052,21 @@ time.sleep(1.5)
         self.assertIn("The error lists them.", decide("get", "F-3").stdout)
         self.assertIn("dismissed", decide("set", "F-3", "--status", "dismissed", "--note", "by design").stdout)
         self.assertEqual(self.call("GET", "/api/feedback/F-3")["status_note"], "by design")
+        # A body that can't be read is an error that says what to do, noted like any failed command.
+        unread = decide("send", "x", "--kind", "bug", "--body-file", "missing.md")
+        self.assertEqual(unread.returncode, 1)
+        self.assertIn("--body", unread.stderr)
+        self.assertNotIn("Traceback", unread.stderr)
+        # The session's history has what became of its feedback, and `decide session` says which piece.
+        self.call("POST", "/api/feedback", {"kind": "bug", "title": "someone else's"}, expect=201)
+        self.call("PATCH", "/api/feedback/F-4", {"status": "done"}, actor="me")
+        history = self.call("GET", "/api/sessions/sess-cli")["history"]
+        self.assertEqual([(e["type"], e["actor"]) for e in history],
+                         [("feedback.updated", "claude-code"), ("feedback.sent", "claude-code")])
+        shown = subprocess.run([sys.executable, "-m", "decisions", "session"], env=env, cwd=work,
+                               capture_output=True, text=True)
+        self.assertEqual([ln.split()[2:4] for ln in shown.stdout.split("newest first:\n")[1].splitlines()],
+                         [["F-3", "feedback.updated"], ["F-3", "feedback.sent"]], shown.stderr)
 
     def test_a_session_is_due_for_feedback_once_everything_it_waited_on_has_happened(self):
         from unittest import mock

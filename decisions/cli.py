@@ -1701,7 +1701,11 @@ def cmd_feedback_send(args):
     """Feedback on Decisions itself. Inside an agent session, it records which session it came from."""
     body = {"kind": args.kind, "title": args.title}
     if args.body_file:
-        body["body"] = sys.stdin.read() if args.body_file == "-" else open(args.body_file).read()
+        try:
+            body["body"] = sys.stdin.read() if args.body_file == "-" else open(args.body_file, encoding="utf-8").read()
+        except (OSError, UnicodeDecodeError) as exc:
+            sys.exit(f"error: can't read the body in {args.body_file}: {exc}. Write the file first, or give "
+                     "the text with --body")
     elif args.body:
         body["body"] = args.body
     if args.space or os.environ.get("DECISIONS_SPACE"):
