@@ -26,6 +26,7 @@ os.environ["DECISIONS_STATE_DIR"] = tempfile.mkdtemp()
 os.environ["CLAUDE_CONFIG_DIR"] = tempfile.mkdtemp()
 os.environ["CODEX_HOME"] = tempfile.mkdtemp()
 
+from decisions import cli  # noqa: E402
 from decisions.config import Config  # noqa: E402
 from decisions.server import make_server  # noqa: E402
 from decisions.webhooks import verify  # noqa: E402
@@ -2689,6 +2690,35 @@ class DecisionsTest(unittest.TestCase):
                   actor="resumer", expect=201)
         self.assertEqual(proof_state()["status"], "finished")
         self.call("POST", "/api/goals/G-99/comments", {"text": "x"}, expect=404)
+
+    def test_a_comment_on_a_closed_decision_or_goal_says_where_it_stands(self):
+        resume = {"session_id": "sess-c", "agent": "claude-code", "machine": "mb", "cwd": self.tmp}
+        def prompt(did):
+            self.call("POST", f"/api/decisions/{did}/comments", {"text": "Now do X"}, actor="me", expect=201)
+            return cli._resume_prompt(self.call("GET", f"/api/decisions/{did}"))
+        # Nothing wakes a session with a cancellation, so it may well not know.
+        cancelled = self.create(resume=resume)["id"]
+        self.call("POST", f"/api/decisions/{cancelled}/cancel", {"note": "not needed"}, actor="me")
+        said = prompt(cancelled)
+        self.assertIn("It was cancelled by me: not needed.", said)
+        self.assertNotIn("heard that already", said)
+        # Nor with a resolution that was kept from the resumer.
+        silenced = self.create(resume=resume)["id"]
+        self.call("POST", f"/api/decisions/{silenced}/resolve", {"selected": ["1"], "note": "go",
+                                                                  "silence": ["resumer"]}, actor="me")
+        said = prompt(silenced)
+        self.assertIn("It was resolved by me: ", said)
+        self.assertIn("Note: go.", said)
+        self.assertNotIn("heard that already", said)
+        # A goal that's no longer active has nothing left to prove.
+        gid = self.goal("Ship the beta")["id"]
+        self.call("PUT", f"/api/goals/{gid}/proof", {
+            "success": "x", "command": "true", "machine": "mb", "cwd": self.tmp, "steward": resume}, expect=200)
+        self.call("PATCH", f"/api/goals/{gid}", {"status": "abandoned"}, actor="me")
+        self.call("POST", f"/api/goals/{gid}/comments", {"text": "Clean up after it"}, actor="me", expect=201)
+        said = cli._goal_resume_prompt(self.call("GET", f"/api/goals/{gid}"))
+        self.assertIn("The goal is abandoned", said)
+        self.assertNotIn("decide goal ready", said)
 
     # ---------------------------------------------------------------- dependencies
 

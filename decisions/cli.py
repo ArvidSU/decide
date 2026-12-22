@@ -1954,9 +1954,11 @@ def _resume_prompt(d: dict) -> str:
     elif d["status"] == "resolved":
         r = d["resolution"]
         labels = "; ".join(o["label"] for o in d["selected_options"]) or "(nothing)"
-        where = f'It was resolved by {r["resolved_by"]}: {labels}, and you heard that already.'
+        where = f'It was resolved by {r["resolved_by"]}: {labels}. Note: {r.get("note") or "(none)"}.'
+    elif d["status"] == "cancelled" and (x := d.get("closed")):
+        where = f'It was cancelled by {x["by"]}' + (f': {x["note"].rstrip(".")}.' if x["note"] else ".")
     else:
-        where = f'It\'s {d["status"]}, and you heard that already.'
+        where = f'It\'s {d["status"]}.'
     return head + (f'{where} Do what the comment asks, in the work that followed from it. {reply} '
                    f'Full details: `decide get {d["id"]} --json`.')
 
@@ -2023,6 +2025,9 @@ def _goal_resume_prompt(g: dict) -> str:
         return head + ("Do what it asks. There's also this, which you haven't heard yet:\n\n"
                        + _proof_news(g, state["also"]))
     answer = f'If it needs an answer in words, reply with `decide goal comment {g["id"]} "…"`. '
+    if g["status"] != "active":
+        return head + (f'Do what the comment asks, in the work that was done toward it. {answer}The goal is {g["status"]}: '
+                       f'don\'t prove it or flag it ready. Then end your turn. Details: `decide goal get {g["id"]} --json`.')
     if not p:
         return head + (f'Do what the comment asks. {answer}The goal is {g["status"]} and has no '
                        f'{"check" if g["standard"] else "proof"} yet: '
