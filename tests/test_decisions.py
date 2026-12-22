@@ -290,6 +290,13 @@ class DecisionsTest(unittest.TestCase):
         self.call("POST", f"/api/decisions/{d['id']}/comments", {"text": "hi"}, actor="Åsa")
         self.assertEqual(self.call("GET", f"/api/decisions/{d['id']}/events")["events"][-1]["actor"], "Åsa")
 
+    def test_the_event_feed_says_which_number_it_cannot_read(self):
+        d = self.create()
+        for path in ("/api/events?after=x", "/api/events?wait=x", "/api/events?limit=x",
+                     f"/api/decisions/{d['id']}/events?after=x", "/api/goals/G-1/events?limit=x"):
+            key = path.split("?")[1].split("=")[0]
+            self.assertEqual(self.call("GET", path, expect=400)["error"], f"{key} must be a number, not 'x'")
+
     # ---------------------------------------------------------------- webhooks
 
     def test_webhook_fires_signed_and_retries(self):

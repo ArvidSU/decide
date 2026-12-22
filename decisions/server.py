@@ -34,6 +34,14 @@ def _types(qs, default):
     return [t.strip() for t in raw.split(",") if t.strip()] or default
 
 
+def _num(qs, key, default, kind=int):
+    raw = qs.get(key, [default])[0]
+    try:
+        return kind(raw)
+    except ValueError:
+        raise ApiError(400, f"{key} must be a number, not {raw!r}") from None
+
+
 class Handler(BaseHTTPRequestHandler):
     server_version = "decisions/0.1"
     store: Store
@@ -419,8 +427,8 @@ class Handler(BaseHTTPRequestHandler):
 
     @route("GET", "/api/goals/([^/]+)/events")
     def goal_events(self, gid):
-        return {"events": self.store.events(int(self.qs.get("after", [0])[0]), goal_id=gid,
-                                            limit=int(self.qs.get("limit", [1000])[0]), scope=self.scope)}
+        return {"events": self.store.events(_num(self.qs, "after", 0), goal_id=gid,
+                                            limit=_num(self.qs, "limit", 1000), scope=self.scope)}
 
     @route("POST", "/api/goals/([^/]+)/steward")
     def set_steward(self, gid):
@@ -620,17 +628,17 @@ class Handler(BaseHTTPRequestHandler):
 
     @route("GET", "/api/decisions/([^/]+)/events")
     def decision_events(self, did):
-        return {"events": self.store.events(int(self.qs.get("after", [0])[0]), did,
-                                            limit=int(self.qs.get("limit", [1000])[0]), scope=self.scope)}
+        return {"events": self.store.events(_num(self.qs, "after", 0), did,
+                                            limit=_num(self.qs, "limit", 1000), scope=self.scope)}
 
     @route("GET", "/api/events")
     def events(self):
         g = lambda k, d=None: self.qs.get(k, [d])[0]
+        after = _num(self.qs, "after", 0)
         evs = self.store.wait_events(
-            int(g("after", 0)), g("decision"), _types(self.qs, None),
-            min(float(g("wait", 0)), MAX_WAIT), int(g("limit", 200)), self.scope, g("goal"), self.actor,
-            self.session)
-        return {"events": evs, "cursor": evs[-1]["seq"] if evs else max(int(g("after", 0)), 0)}
+            after, g("decision"), _types(self.qs, None), min(_num(self.qs, "wait", 0, float), MAX_WAIT),
+            _num(self.qs, "limit", 200), self.scope, g("goal"), self.actor, self.session)
+        return {"events": evs, "cursor": evs[-1]["seq"] if evs else max(after, 0)}
 
     @route("GET", "/api/events/verify")
     def verify(self):
