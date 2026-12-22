@@ -1253,7 +1253,7 @@ def decision_edit_diff(changes: dict) -> list[str]:
         mn, mx = changes.get("min_select"), changes.get("max_select")
         out.append(f"pick: {_pick_rule(mn[0], mx[0])} → {_pick_rule(mn[1], mx[1])}")
     if "visuals" in changes:
-        old, new = ({v["path"]: v["sha256"] for v in side} for side in changes["visuals"])
+        old, new = ({v["path"]: (v["sha256"], v["caption"]) for v in side} for side in changes["visuals"])
         out += [f"+ visual {p}" for p in new if p not in old] + [f"- visual {p}" for p in old if p not in new] + [
             f"~ visual {p} changed" for p in new if p in old and old[p] != new[p]]
     return out

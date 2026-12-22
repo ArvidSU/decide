@@ -471,6 +471,12 @@ class DecisionsTest(unittest.TestCase):
         self.assertEqual((ev["type"], [v["path"] for v in ev["data"]["changes"]["visuals"][1]]),
                          ("decision.updated", ["mock/a.png", "c.svg"]))
         self.assertEqual(self.fetch_file(d["id"], hashlib.sha256(png).hexdigest())[2], png)
+        # A new caption alone is a change too, for the decisions that depend on this one.
+        waiting = self.create(depends_on=[d["id"]])["id"]
+        self.call("PATCH", f"/api/decisions/{d['id']}", {"visuals": [self.visual("c.svg", b"<svg/>", "Layout C")]})
+        self.assertEqual(self.call("GET", f"/api/decisions/{waiting}/events")["events"][-1]["data"]["diff"],
+                         ["~ visual c.svg changed"])
+        self.call("PATCH", f"/api/decisions/{d['id']}", {"visuals": [self.visual("c.svg", b"<svg/>")]})
         self.assertIn("has no visual", self.call("PATCH", f"/api/decisions/{d['id']}", {"remove_visuals": ["nope.png"]}, expect=404)["error"])
         # A visual an option shows stays until the option shows something else.
         err = self.call("PATCH", f"/api/decisions/{d['id']}", {"remove_visuals": ["mock/a.png"]}, expect=409)["error"]
