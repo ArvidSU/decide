@@ -1421,9 +1421,10 @@ class Store:
                   "actor": actor, "data": data, "prev_hash": prev_hash}
         return hashlib.sha256(canonical(record).encode()).hexdigest()
 
-    def _event(self, decision_id, etype, actor, data, space=None, goal_id=None) -> int:
+    def _event(self, decision_id, etype, actor, data, space=None, goal_id=None, ts=None) -> int:
         """Append to the space's hash chain and fan out webhook deliveries. Call inside tx().
-        An event about a decision or a goal goes to its space; others to `space`."""
+        An event about a decision or a goal goes to its space; others to `space`. `ts` is the reading already
+        stamped on what the event records, so the two don't differ."""
         if decision_id:
             space = self._decision_row(decision_id)["space"]
         elif goal_id:
@@ -1431,7 +1432,7 @@ class Store:
         last = self.conn.execute("SELECT hash FROM events WHERE space IS ? ORDER BY seq DESC LIMIT 1",
                                  (space,)).fetchone()
         prev_hash = last["hash"] if last else GENESIS
-        ts = now_iso()
+        ts = ts or now_iso()
         digest = self._record(space, ts, decision_id, goal_id, etype, actor, data, prev_hash)
         seq = self.conn.execute(
             "INSERT INTO events (space, ts, decision_id, goal_id, type, actor, data, prev_hash, hash) "
@@ -2195,7 +2196,7 @@ class Store:
             data = {"resolution": resolution, "previous_status": row["status"], "previous_resolution": previous}
             if silence:
                 data["silenced"] = silence
-            self._event(did, "decision.resolved", actor, data)
+            self._event(did, "decision.resolved", actor, data, ts=ts)
             if not _confirms(data):
                 self._settle_dependents(did, was_open=row["status"] == "open")
             return self._decision_dict(did)

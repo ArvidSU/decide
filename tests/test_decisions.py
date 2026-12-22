@@ -709,6 +709,14 @@ class DecisionsTest(unittest.TestCase):
         self.call("POST", f"/api/goals/{gid}/pause/agree", {"until": until, "reason": "Maintenance"}, actor="me")
         self.assertEqual(listeners(), [steward])
 
+    def test_a_resolution_is_stamped_from_one_clock_reading(self):
+        did = self.create()["id"]
+        ticks = (f"2030-01-01T00:00:00.{n:03}Z" for n in range(999))
+        with mock.patch("decisions.store.now_iso", lambda: next(ticks)):
+            d = self.call("POST", f"/api/decisions/{did}/resolve", {"selected": ["sku-3"]}, expect=200)
+        self.assertEqual(d["closed"]["at"], d["resolved_at"])
+        self.assertEqual(d["resolution"]["resolved_at"], d["resolved_at"])
+
     def test_resolve_can_silence_listeners(self):
         mine, everyone = Receiver(), Receiver()
         self.call("POST", "/api/webhooks", {"url": everyone.url}, expect=201)
