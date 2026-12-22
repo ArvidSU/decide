@@ -3880,6 +3880,14 @@ class DecisionsTest(unittest.TestCase):
         out = decide("goal", "proof", gid, "--no-start", DECISIONS_AGENT="claude-code", DECISIONS_SESSION_ID="s1")
         self.assertNotIn("starts a new", out.stdout, out.stderr)
         self.assertIsNone(self.call("GET", f"/api/goals/{gid}")["proof"]["start"])
+        # The steward that's woken when the check is agreed on has nothing to do, and nothing to flag ready.
+        from decisions import cli
+        q = self.call("GET", f"/api/goals/{gid}")["proof"]
+        self.call("POST", f"/api/goals/{gid}/proof/agree", {"hash": q["hash"], "start": q["start"]}, actor="me",
+                  expect=200)
+        news = cli._proof_news(self.call("GET", f"/api/goals/{gid}"), {"trigger": "proof.agreed"})
+        self.assertIn("me agreed to its check `true`", news)
+        self.assertNotIn("goal ready", news)
         self.assertTrue(self.call("GET", "/api/events/verify")["ok"])
 
     def test_the_agent_sets_what_its_sessions_may_do(self):

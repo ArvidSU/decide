@@ -2155,6 +2155,14 @@ def _proof_news(g: dict, state: dict) -> str:
                 f'is achieved, run `decide goal ready {g["id"]} --visual shot.png --note "what you did"` with pictures '
                 f'of the result, which are what they judge, and end your turn: you\'ll be resumed with their verdict. '
                 f'Don\'t run `decide goal wait`. Details: `decide goal get {g["id"]} --json`.')
+    if state["trigger"] == "proof.agreed" and g["standard"]:  # there's no work to do, and nothing to flag ready
+        return (f'[decisions] {g["id"]} "{g["title"]}": {p["agreed"]["by"]} agreed to its check `{p["command"]}`. The '
+                f'resumer on {p["machine"]} runs it every {_every_words(p["every"])} from now, and nobody flags it ready. '
+                + ("Restoring it when it's breached is for the sessions it starts. " if p["start"] else
+                   "It starts no sessions: its changes of condition are only logged. ")
+                + f'If you have to change the check, record it with `decide goal proof {g["id"]} …` and say why: the user '
+                f'has to agree to it again. Otherwise end your turn. Don\'t run `decide goal wait`. Details: `decide goal '
+                f'get {g["id"]} --json`.')
     if state["trigger"] == "proof.agreed":
         return (f'[decisions] {g["id"]} "{g["title"]}": {p["agreed"]["by"]} agreed to its proof `{p["command"]}`. '
                 f'Do the work now. If you have to change the command or a script, record it with `decide goal proof '
