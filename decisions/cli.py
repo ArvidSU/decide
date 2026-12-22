@@ -410,6 +410,8 @@ def cmd_create(args):
         body["goals"] = [*body.get("goals", []), *args.goal]
     if args.issue:
         body["issues"] = [*body.get("issues", []), *args.issue]
+    if args.tag:
+        body["tags"] = list(dict.fromkeys([*body.get("tags", []), *args.tag]))
     for dep in args.depends_on or []:
         up, _, when = dep.partition("=")
         body.setdefault("depends_on", []).append({"decision": up, **({"when": when.split(",")} if when else {})})
@@ -779,6 +781,13 @@ def cmd_edit(args):
                 sys.exit(f"error: {args.id} isn't linked to {raw}")
             goals.remove(goal_id(raw))
         body["goals"] = list(dict.fromkeys([*goals, *map(goal_id, args.goal or [])]))
+    if args.tag or args.drop_tag:
+        tags = c.call("GET", path)["tags"]
+        for tag in args.drop_tag or []:
+            if tag not in tags:
+                sys.exit(f"error: {args.id} has no tag {tag}" + (f"; it has {', '.join(tags)}" if tags else ""))
+            tags.remove(tag)
+        body["tags"] = list(dict.fromkeys([*tags, *(args.tag or [])]))
     if args.no_resume:
         body["resume"] = None
     elif args.session:
@@ -799,7 +808,7 @@ def cmd_edit(args):
         body["resume"] = target
     if not body:
         sys.exit("error: nothing to change; give --title, --context, --option, --drop-option, --depends-on, "
-                 "--drop-depends-on, --goal, --drop-goal, --priority, --due, --due-reason, --fallback, "
+                 "--drop-depends-on, --goal, --drop-goal, --tag, --drop-tag, --priority, --due, --due-reason, --fallback, "
                  "--fallback-note, --visual, --drop-visual, --cwd, --add-dir, --no-add-dirs, --permissions, --allow, --session or --no-resume. To change an option that's there, use `decide fill`")
     print(_summary(c.call("PATCH", path, body)))
 
@@ -4339,7 +4348,8 @@ def _main(argv):
     r = ksub.add_parser("show", help="print the skill, e.g. to paste into an agent's instructions")
     r.set_defaults(fn=cmd_skill_show)
 
-    s = sub.add_parser("create", help="create a decision (flags, or full JSON body via --json FILE|-)")
+    s = sub.add_parser("create", help="create a decision (flags, a full JSON body via --json FILE|-, or both: "
+                                      "flags add to the body or replace what it says)")
     s.add_argument("--title")
     s.add_argument("--context")
     s.add_argument("--visual", action="append", metavar="PATH[=CAPTION]",
@@ -4365,10 +4375,17 @@ def _main(argv):
     s.add_argument("--goal", action="append", metavar="G-N", help="a goal this decision is a step toward (repeatable)")
     s.add_argument("--issue", action="append", metavar="URL",
                    help="an issue (Linear, Jira, GitHub, …) where it's being acted on (repeatable)")
+    s.add_argument("--tag", action="append", metavar="TAG",
+                   help="a tag of its own, e.g. security (repeatable), to find it by with `decide list --tag`. It "
+                        "has the tags of its goals too, on the map")
     s.add_argument("--depends-on", action="append", metavar="D-N[=OPT,...]",
                    help="locked until decision D-N is decided; with =OPT,... it only applies if D-N picks one "
                         "of those options, and is cancelled otherwise (repeatable)")
-    s.add_argument("--json", help="read the request body from a file, or - for stdin")
+    s.add_argument("--json", metavar="FILE|-",
+                   help="read the request body from a file, or - for stdin. It can say everything the flags do, and "
+                        "what has no flag (links, min_select, max_select, idempotency_key, an option's "
+                        "attribute_meta): the README's API table lists the fields. Flags given with it add to the "
+                        "body's lists (options, goals, issues, tags) and replace its other fields")
     s.add_argument("--quiet", "-q", action="store_true", help="print only the decision id")
     _resume_flags(s, "when decided")
     s.add_argument("--cwd", metavar="DIR", help="directory to resume the session in (default: the current one)")
@@ -4377,7 +4394,7 @@ def _main(argv):
     s = sub.add_parser("edit", help="change what a decision asks while it's open (title, context, options, what it "
                                     "depends on, visuals), its priority, deadline, fallback or resume target, and "
                                     "at any time, decided or not, the goals it's a step toward (--goal, "
-                                    "--drop-goal). Decisions that depend on it are told what changed")
+                                    "--drop-goal) and its tags (--tag, --drop-tag). Decisions that depend on it are told what changed")
     s.add_argument("id")
     s.add_argument("--title")
     s.add_argument("--context")
@@ -4394,6 +4411,9 @@ def _main(argv):
                    help="link it to a goal it is or was a step toward, besides the ones it has (repeatable). Works on "
                         "a decided or closed decision too, for a goal created after it")
     s.add_argument("--drop-goal", action="append", metavar="G-N", help="unlink it from a goal (repeatable)")
+    s.add_argument("--tag", action="append", metavar="TAG",
+                   help="add a tag, besides the ones it has (repeatable). Works on a decided or closed decision too")
+    s.add_argument("--drop-tag", action="append", metavar="TAG", help="remove a tag (repeatable)")
     _importance_flags(s, "new deadline: 36h, 2d, 1w from now, or an ISO timestamp. A sooner one needs --due-reason")
     s.add_argument("--cwd", metavar="DIR", help="directory to resume the session in")
     s.add_argument("--add-dir", action="append", metavar="DIR",

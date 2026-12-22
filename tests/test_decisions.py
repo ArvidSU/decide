@@ -6097,6 +6097,35 @@ time.sleep(1.5)
         self.assertIn("use `decide goal issue`", run("issue", "G-1", "https://x.example/1").stderr)
         self.assertIn("use `decide issue`", run("goal", "issue", did, "https://x.example/1").stderr)
 
+    def test_decide_create_and_edit_set_a_decisions_tags(self):
+        env = os.environ | {"DECISIONS_URL": self.base, "PYTHONPATH": ROOT, "DECISIONS_ACTOR": "agent"}
+        env.pop("CLAUDE_CODE_SESSION_ID", None)
+        run = lambda *a: subprocess.run([sys.executable, "-m", "decisions", *a], env=env, cwd=self.tmp,
+                                        capture_output=True, text=True, timeout=30)
+        tags = lambda: self.call("GET", f"/api/decisions/{did}")["tags"]
+        out = run("create", "--title", "Patch it?", "-o", "yes", "--tag", "vuln", "--tag", "security", "-q", "--no-resume")
+        self.assertEqual(out.returncode, 0, out.stderr)
+        did = out.stdout.strip()
+        self.assertEqual(tags(), ["vuln", "security"])
+        self.assertIn(did, run("list", "--tag", "vuln").stdout)
+        self.assertIn("--tag TAG", run("create", "--help").stdout)
+        # With --json, the flag's tags are added to the body's.
+        with open(os.path.join(self.tmp, "body.json"), "w") as f:
+            json.dump({"title": "Other?", "options": [{"label": "a"}], "tags": ["vuln", "infra"]}, f)
+        other = run("create", "--json", "body.json", "--tag", "security", "--tag", "vuln", "-q", "--no-resume").stdout.strip()
+        self.assertEqual(self.call("GET", f"/api/decisions/{other}")["tags"], ["vuln", "infra", "security"])
+        # Afterwards, on a closed one too: one is added besides those it has, or removed.
+        self.call("POST", f"/api/decisions/{did}/cancel", {"note": "moot"})
+        out = run("edit", did, "--tag", "urgent", "--tag", "vuln", "--drop-tag", "security")
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertEqual(tags(), ["vuln", "urgent"])
+        changed = [e for e in self.call("GET", f"/api/decisions/{did}/events")["events"] if e["type"] == "decision.updated"]
+        self.assertEqual(changed[-1]["data"]["changes"], {"tags": [["vuln", "security"], ["vuln", "urgent"]]})
+        out = run("edit", did, "--drop-tag", "nope")
+        self.assertNotEqual(out.returncode, 0)
+        self.assertIn(f"{did} has no tag nope; it has vuln, urgent", out.stderr)
+        self.assertEqual(tags(), ["vuln", "urgent"])
+
     def test_decide_edit_links_a_decision_to_goals(self):
         env = os.environ | {"DECISIONS_URL": self.base, "PYTHONPATH": ROOT, "DECISIONS_ACTOR": "agent"}
         env.pop("CLAUDE_CODE_SESSION_ID", None)
