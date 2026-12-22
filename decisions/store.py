@@ -4636,17 +4636,25 @@ class Store:
                 if val != row[field]:
                     changes[field] = [row[field], val]
                     sets[field] = val
+        replaced = {}  # the values this patch changes, as {key: [old, new]}
         for field in ("attributes", "attribute_meta"):
-            if field not in patch:
+            if field not in patch and not (field == "attribute_meta" and replaced):
                 continue
             old = json.loads(row[field])
             incoming = _opt_type(patch, field, dict, {})
-            new = incoming if patch.get("replace_attributes") else old | incoming
+            new = incoming if patch.get("replace_attributes") and field in patch else old | incoming
             new = {k: v for k, v in new.items() if v is not None}
+            if field == "attribute_meta":
+                # A mark is about the value it came with: another value doesn't inherit "estimate", a source
+                # or "unknown".
+                new = {k: v for k, v in new.items() if k in incoming or k not in replaced or
+                       (replaced[k][0] is None and not (isinstance(v, dict) and v.get("unknown")))}
             field_changes = {k: [old.get(k), new.get(k)] for k in set(old) | set(new) if old.get(k) != new.get(k)}
             if field_changes:
                 changes[field] = field_changes
                 sets[field] = canonical(new)
+            if field == "attributes":
+                replaced = field_changes
         if "position" in patch:
             sets["position"] = _opt_type(patch, "position", int)
             changes["position"] = [row["position"], sets["position"]]

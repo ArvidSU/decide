@@ -608,6 +608,15 @@ class DecisionsTest(unittest.TestCase):
         self.assertEqual(d["options"][0]["attribute_meta"], {})
         self.assertIn("Which jacket?", self.call("GET", f"/api/decisions/{did}/markdown"))
 
+    def test_a_new_value_doesnt_inherit_the_mark_of_the_old_one(self):
+        did = self.create(options=[{"label": "A", "attributes": {"price": 2000, "warmth": 3}, "attribute_meta": {
+            "price": {"estimate": True}, "warmth": {"estimate": True}, "rating": {"unknown": True}}}])["id"]
+        patch = lambda **p: self.call("PATCH", f"/api/decisions/{did}/options", [{"id": "1", **p}])["options"][0]
+        o = patch(attributes={"price": 2300, "warmth": 3, "rating": 5})
+        self.assertEqual(o["attribute_meta"], {"warmth": {"estimate": True}})  # unchanged values keep theirs
+        o = patch(attributes={"price": 2400}, attribute_meta={"price": {"estimate": True}})
+        self.assertEqual(o["attribute_meta"]["price"], {"estimate": True})
+
     def test_listeners_show_long_pollers_and_webhooks(self):
         d = self.create(webhooks=[{"url": "http://127.0.0.1:9/"}])
         t = threading.Thread(target=lambda: self.call("GET", f"/api/decisions/{d['id']}/wait?timeout=3", actor="haiku"))
