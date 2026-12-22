@@ -7786,7 +7786,7 @@ class SpaceDeadlineGuiTest(unittest.TestCase):
 
 @unittest.skipUnless(__import__("shutil").which("node"), "needs node to run the GUI's shell")
 class ShellGuiTest(unittest.TestCase):
-    """What frames every page, run in node: cut out of app.js."""
+    """What frames every page, the tab's title, the phone's top bar and ⌘K, run in node: cut out of app.js."""
 
     def setUp(self):
         with open(os.path.join(ROOT, "decisions/static/app.js"), encoding="utf-8") as f:
@@ -7823,6 +7823,14 @@ const loadDecision = async () => { throw new Error("no decision D-9"); };
 """ + self.fn("route") + """
 route().then(() => console.log(JSON.stringify([S.d, S.goal, seen])))"""
         self.assertEqual(self.node(script), [None, None, [None, "error"]])
+
+    def test_the_command_palette_reaches_every_page_the_sidebar_links_to(self):
+        with open(os.path.join(ROOT, "decisions/static/index.html"), encoding="utf-8") as f:
+            pages = set(re.findall(r'<a href="(/[a-z]+)" data-nav', f.read()))
+        self.assertIn("/sessions", pages)
+        palette = self.fn("palette")
+        self.assertEqual({p for p in pages if f'navigate("{p}")' not in palette}, set())
+        self.assertIn("Copy link to ${S.goal.id}", palette)
 
 
 @unittest.skipUnless(__import__("shutil").which("node"), "needs node to run the GUI's pick rule")

@@ -4221,9 +4221,11 @@ function palette() {
     ...Object.entries(STATUS_NAMES).map(([k, v]) => ({ kind: "cmd", icon: "filter", label: `Show ${v.toLowerCase()} decisions`, run: () => { S.status = k; storage("status", k); renderSidebar(); drawer(true); } })),
     { kind: "cmd", icon: "map", label: "Map of goals and decisions", run: () => navigate("/map") },
     { kind: "cmd", icon: "target", label: "New goal…", run: () => newGoal() },
+    { kind: "cmd", icon: "terminal", label: "Agent sessions", run: () => navigate("/sessions") },
     { kind: "cmd", icon: "message", label: "Feedback from agents", run: () => navigate("/feedback") },
     { kind: "cmd", icon: "settings", label: "Settings", run: () => navigate("/settings") },
     ...(S.d ? [{ kind: "cmd", icon: "copy", label: `Copy link to ${S.d.id}`, run: () => copy(`[${S.d.id}: ${S.d.title}](${S.d.url})`, "link") }] : []),
+    ...(S.goal ? [{ kind: "cmd", icon: "copy", label: `Copy link to ${S.goal.id}`, run: () => copy(`[${S.goal.id}: ${S.goal.title}](${S.goal.url})`, "link") }] : []),
     ...(S.d?.status === "open" ? [{ kind: "cmd", icon: "link", label: `Make ${S.d.id} depend on another decision…`, run: addDependency }] : []),
   ];
   const decisions = [...S.list.filter((d) => d.status === "open").sort(byImportance), ...S.list.filter((d) => d.status !== "open")]
