@@ -148,12 +148,12 @@ const isTyping = (el = document.activeElement) =>
 const esc = (v) => String(v ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 
 let tokenAsk = null;
-async function api(method, path, body) {
+async function api(method, path, body, signal) {
   // A header holds bytes: a name outside latin-1 goes as UTF-8, or fetch would refuse to send anything.
   const actor = String.fromCharCode(...new TextEncoder().encode(S.config?.owner || "me"));
   const headers = { "Content-Type": "application/json", "X-Actor": actor };
   if (S.token) headers.Authorization = "Bearer " + S.token;
-  const res = await fetch(path, { method, headers, body: body === undefined ? undefined : JSON.stringify(body) });
+  const res = await fetch(path, { method, headers, signal, body: body === undefined ? undefined : JSON.stringify(body) });
   if (res.status === 401) {
     // Requests fired together share one sign-in dialog.
     tokenAsk ||= (async () => {
@@ -264,7 +264,7 @@ function ask({ title, body = "", field, value = "", placeholder = "", type = "te
   const optionsOf = (f, now) => (typeof f.choices === "function" ? f.choices(now) : f.choices)
     .map((c) => `<option value="${esc(c.value)}" ${c.value === now[f.name] ? "selected" : ""}>${esc(c.label)}</option>`).join("");
   const control = (f) => {
-    const attrs = `class="input" name="${esc(f.name)}" placeholder="${esc(f.placeholder || "")}" ${f.required ? "required" : ""} ${f.pattern ? `pattern="${esc(f.pattern)}" title="${esc(f.title || "")}"` : ""} ${f.suggest?.length ? `list="dlg-${esc(f.name)}"` : ""}`;
+    const attrs = `class="input" name="${esc(f.name)}" placeholder="${esc(f.placeholder || "")}" ${f.required ? "required" : ""} ${f.pattern ? `pattern="${esc(f.pattern)}" title="${esc(f.title || "")}" autocapitalize="none" autocorrect="off" spellcheck="false"` : ""} ${f.suggest?.length ? `list="dlg-${esc(f.name)}"` : ""}`;
     if (f.choices) return `<select class="input" name="${esc(f.name)}">${optionsOf(f, Object.fromEntries(fields.map((x) => [x.name, x.value])))}</select>`;
     if (f.multiline) return `<textarea ${attrs} rows="6">${esc(f.value || "")}</textarea>`;
     return `<input ${attrs} type="${f.type || "text"}" value="${esc(f.value || "")}" autocomplete="off">${f.suggest?.length ? `<datalist id="dlg-${esc(f.name)}">${f.suggest.map((x) => `<option value="${esc(x)}"></option>`).join("")}</datalist>` : ""}`;
@@ -699,13 +699,16 @@ async function loadDecision(id, { keepSelection = false } = {}) {
 // Screen-reader announcements that survive re-renders.
 const announce = (text) => { const el = $("#sr-status"); if (el) { el.textContent = ""; setTimeout(() => (el.textContent = text), 50); } };
 
-let pollAbort = 0;
+let pollAbort = 0, pollWait = null;
 async function poll() {
   const me = ++pollAbort;
   S.cursor = S.config.cursor;
+  let failed = 0;
   while (me === pollAbort) {
+    const wait = pollWait = new AbortController();
     try {
-      const r = await api("GET", `/api/events?after=${S.cursor}&wait=${S.offline ? 0 : 25}&limit=500`);
+      const r = await api("GET", `/api/events?after=${S.cursor}&wait=${S.offline ? 0 : 25}&limit=500`, undefined, wait.signal);
+      failed = 0;
       if (r.events.length) {
         S.cursor = r.cursor;
         // Which spaces there are, and their colors, come with the config, and Settings lists their machines.
@@ -725,18 +728,40 @@ async function poll() {
       }
       if (S.offline) { S.offline = false; $("#conn").hidden = true; await loadList(); if (S.d && !isTyping()) await loadDecision(S.d.id, { keepSelection: true }); }
     } catch {
-      // Live updates stopped: say so instead of quietly showing stale data.
-      if (!S.offline) { S.offline = true; $("#conn").hidden = false; }
-      await new Promise((r) => setTimeout(r, 3000));
+      if (wait.signal.aborted) continue;  // back in view: ask again now
+      // Live updates stopped: say so instead of quietly showing stale data. One failure can be a phone waking up.
+      if (++failed > 1 && !document.hidden && !S.offline) { S.offline = true; $("#conn").hidden = false; }
+      await new Promise((r) => setTimeout(r, failed > 1 ? 3000 : 1000));
     }
   }
 }
+// A phone suspends the page in the background, and the request that was waiting may never answer after that.
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden) return keepScroll();
+  if (!pollWait) return;  // still starting
+  pollWait.abort();
+  renderSidebar();
+  if (S.d) setHtml($("#deadline-card"), deadlineHtml(S.d));
+});
 
 // ------------------------------------------------------------------ routing
 
-function navigate(path, replace) {
-  if (replace) history.replaceState({}, "", path); else history.pushState({}, "", path);
-  route();
+// What scrolls: the page itself on narrow screens, else the main column.
+const scroller = () => narrow.matches ? document.scrollingElement : $("#main");
+history.scrollRestoration = "manual";
+const keepScroll = () => history.replaceState({ ...history.state, scroll: scroller().scrollTop }, "");
+
+// A new page starts at its top, and going back to one returns to where you were in it.
+async function navigate(path, replace) {
+  if (replace) { history.replaceState({}, "", path); return route(); }
+  keepScroll();
+  history.pushState({}, "", path);
+  await showAt(location.hash ? null : 0);
+}
+async function showAt(top) {
+  const at = location.href;
+  await route();
+  if (top !== null && location.href === at) scroller().scrollTop = top;
 }
 
 function renderSkeleton() {
@@ -833,7 +858,7 @@ function renderSidebar() {
   const page = { "/map": "Map", "/feedback": "Feedback", "/sessions": "Sessions", "/settings": "Settings" }[location.pathname];
   document.title = (waiting ? `(${waiting}) ` : "") + (S.d ? `${S.d.id} · ${S.d.title}` : S.goal ? `${S.goal.id} · ${S.goal.title}`
     : session || page || "Decisions");
-  setHtml($("#mb-title"), `${esc(session || "Decisions")}${waiting ? `<span class="n" aria-label="${waiting} waiting on you">${waiting}</span>` : ""}`);
+  setHtml($("#mb-title"), `<span class="mb-name">${esc(session || "Decisions")}</span>${waiting ? `<span class="n" aria-label="${waiting} waiting on you">${waiting}</span>` : ""}`);
   setHtml($("#attention"), open.length
     ? `<a href="/d/${open[0].id}" data-nav class="attention ${isHigh(open[0]) ? "urgent" : urgency(open[0])}" title="${isHigh(open[0]) ? "High priority comes first" : "Undecided decisions expire at their deadline"}">
         <span class="att-ic">${icon(isHigh(open[0]) ? "flag" : urgency(open[0]) ? "clock" : "inbox", 15)}</span>
@@ -939,13 +964,14 @@ function setListTags(only, not) {
 }
 
 // The sidebar is a drawer on narrow screens: while closed it's inert; while open, the page behind it is.
-const narrow = matchMedia("(max-width: 860px)");
+const narrow = matchMedia("(max-width: 860px), (max-height: 500px) and (pointer: coarse)");  // as in app.css
 function drawer(open = !document.body.classList.contains("drawer-open")) {
   const was = document.body.classList.contains("drawer-open");
   document.body.classList.toggle("drawer-open", open);
   $("#drawer-btn")?.setAttribute("aria-expanded", open);
   syncInert();
-  if (open && !was) ($(".dl-item.active") || $("#search"))?.focus();
+  // Not the search on a touch screen: its keyboard would cover the list.
+  if (open && !was) ($(".dl-item.active") || $(matchMedia("(pointer: coarse)").matches ? "#sidebar .logo" : "#search"))?.focus();
   if (!open && was) $("#drawer-btn")?.focus({ preventScroll: true });
 }
 function syncInert() {
@@ -1017,13 +1043,13 @@ function renderFeedback() {
     </article>`).join("") || `<div class="empty-state"><span class="es-ic">${icon("message", 24)}</span><h2>${all.length ? `No ${esc(FEEDBACK_STATUS[S.feedbackStatus].toLowerCase())} feedback` : "No feedback yet"}</h2>
       <p>${all.length ? "Nothing here with this status." : "Agents send it when something about Decisions got in their way. Opt a machine in under Settings → Machines to have its sessions asked."}</p></div>`}</div>
     ${asks.length ? `<section class="fb-asks"><h2>Sessions asked</h2>
-      <div class="panel"><div class="table-scroll"><table class="plain"><tr><th>Session</th><th>Waited on</th><th>Failed commands</th><th>Asked</th><th>Sent</th></tr>
+      <div class="panel"><div class="table-scroll stack"><table class="plain"><tr><th>Session</th><th>Waited on</th><th>Failed commands</th><th>Asked</th><th>Sent</th></tr>
       ${asks.map((a) => { const sent = S.feedback.filter((f) => f.session?.session_id === a.session_id);
         return `<tr><td>${sessionLink(a, `${esc(a.agent)} on ${esc(a.machine)}`)}<div class="muted small mono">${esc(a.session_id)}</div></td>
-          <td>${a.about.map((id) => refChip(id)).join(" ")}</td>
-          <td>${a.bumps.length ? `<details class="fb-bumps"><summary>${a.bumps.length} failed</summary>${a.bumps.map((b) => `<div class="fb-bump"><code>${esc(b.command)}</code><div class="muted small">${esc(b.error)}</div></div>`).join("")}</details>` : `<span class="muted">—</span>`}</td>
-          <td class="nowrap"><span title="${esc(fullTime(a.asked_at))}">${ago(a.asked_at)}</span>${a.status === "failed" ? ` <span class="badge failed">Failed</span>` : a.status === "started" ? ` <span class="badge pending">Asking…</span>` : ""}</td>
-          <td>${sent.map((f) => `<a class="chip ref" href="#${esc(f.id)}" title="${esc(f.title)}">${esc(f.id)}</a>`).join(" ") || `<span class="muted">${a.status === "started" ? "" : "Nothing"}</span>`}</td></tr>`; }).join("")}</table></div></div></section>` : ""}
+          <td data-th="Waited on">${a.about.map((id) => refChip(id)).join(" ")}</td>
+          <td data-th="Failed">${a.bumps.length ? `<details class="fb-bumps"><summary>${a.bumps.length} failed</summary>${a.bumps.map((b) => `<div class="fb-bump"><code>${esc(b.command)}</code><div class="muted small">${esc(b.error)}</div></div>`).join("")}</details>` : `<span class="muted">—</span>`}</td>
+          <td data-th="Asked" class="nowrap"><span title="${esc(fullTime(a.asked_at))}">${ago(a.asked_at)}</span>${a.status === "failed" ? ` <span class="badge failed">Failed</span>` : a.status === "started" ? ` <span class="badge pending">Asking…</span>` : ""}</td>
+          <td data-th="Sent">${sent.map((f) => `<a class="chip ref" href="#${esc(f.id)}" title="${esc(f.title)}">${esc(f.id)}</a>`).join(" ") || `<span class="muted">${a.status === "started" ? "" : "Nothing"}</span>`}</td></tr>`; }).join("")}</table></div></div></section>` : ""}
   </div>`;
   main.scrollTop = scroll;
   // A link to one piece of feedback (/feedback#F-3) shows it whatever its status.
@@ -1169,10 +1195,10 @@ function renderSession() {
       <div><span>Times resumed</span><strong>${s.resumes}</strong></div>
     </div>
     <section class="block"><div class="block-head"><h2>Now</h2><span class="count">${s.now.length ? `${s.now.length} going on` : "nothing going on"}</span></div>
-      ${s.now.length ? `<div class="panel"><div class="table-scroll"><table class="plain session-now">${s.now.map(row).join("")}</table></div></div>`
+      ${s.now.length ? `<div class="panel"><div class="table-scroll stack"><table class="plain session-now">${s.now.map(row).join("")}</table></div></div>`
         : `<p class="section-note">Nothing it asked is open, and it isn't being resumed.</p>`}</section>
     ${settled.length ? `<section class="block"><details class="session-settled"><summary class="block-head"><h2>Settled</h2><span class="count">${settled.length}</span></summary>
-      <div class="panel"><div class="table-scroll"><table class="plain">${settled.map(row).join("")}</table></div></div></details></section>` : ""}
+      <div class="panel"><div class="table-scroll stack"><table class="plain">${settled.map(row).join("")}</table></div></div></details></section>` : ""}
     ${s.feedback.length || s.feedback_ask ? `<section class="block"><div class="block-head"><h2>Feedback</h2></div>
       ${s.feedback.map((f) => `<div><a href="/feedback#${esc(f.id)}" data-nav class="chip ref">${esc(f.id)}</a> ${esc(f.title)} <span class="badge">${esc(f.status)}</span></div>`).join("")}
       ${s.feedback_ask ? `<p class="section-note">Asked for feedback <span title="${esc(fullTime(s.feedback_ask.asked_at))}">${ago(s.feedback_ask.asked_at)}</span> (${esc(s.feedback_ask.status)}).</p>` : ""}</section>` : ""}
@@ -1193,19 +1219,19 @@ async function renderSessions() {
   main.innerHTML = `<div class="page narrow sessions-page">
     <div class="map-head"><div><h1 class="d-title">Sessions</h1>
       <p>The agent sessions that asked you something here, the ones with something going on first. Open one for what it's doing now and everything that happened to what it asked.</p></div></div>
-    ${list.length ? `<div class="panel"><div class="table-scroll"><table class="plain sessions-table">
+    ${list.length ? `<div class="panel"><div class="table-scroll stack"><table class="plain sessions-table">
       <tr><th>Session</th><th>State</th><th>Now</th><th>Resumed</th><th>Last activity</th></tr>
       ${list.map((x) => `<tr data-href="${sessionPath(x.session_id)}">
         <td><a href="${sessionPath(x.session_id)}" data-nav>${esc(x.session.agent || "agent")} on ${esc(x.session.machine || "?")}</a>
           <div class="muted small mono">${esc(x.session_id.slice(0, 8))}${x.session.cwd ? ` · ${esc(homeDir(x.session.cwd))}` : ""}</div></td>
-        <td class="nowrap">${sessionBadge(x.state, x.now[0])}</td>
-        <td>${x.now.map((y) => subjectChip(y.id, y.title)).join(" ") || `<span class="muted">—</span>`}</td>
-        <td class="muted">${x.resumes}×</td>
-        <td class="nowrap muted" title="${esc(fullTime(x.last_at))}">${ago(x.last_at)}</td></tr>`).join("")}
+        <td data-th="State" class="nowrap">${sessionBadge(x.state, x.now[0])}</td>
+        <td data-th="Now">${x.now.map((y) => subjectChip(y.id, y.title)).join(" ") || `<span class="muted">—</span>`}</td>
+        <td data-th="Resumed" class="muted">${x.resumes}×</td>
+        <td data-th="Last activity" class="nowrap muted" title="${esc(fullTime(x.last_at))}">${ago(x.last_at)}</td></tr>`).join("")}
     </table></div></div>` : `<div class="empty-state"><span class="es-ic">${icon("terminal", 24)}</span><h2>No agent sessions yet</h2>
       <p>A session shows up here once it asks a decision, proposes a proof, waits with <code>decide after</code> or sends feedback.</p></div>`}
     ${heard.length ? `<section class="block" id="heard"><div class="block-head"><h2>Who hears what</h2><span class="count">active goals and open decisions</span></div>
-      <div class="panel"><div class="table-scroll"><table class="plain heard-table">
+      <div class="panel"><div class="table-scroll stack"><table class="plain heard-table">
       <tr><th>Goal or decision</th><th>Listeners, and what each hears</th></tr>
       ${heard.map((x) => `<tr><td><a href="/${x.id[0] === "G" ? "g" : "d"}/${esc(x.id)}" data-nav><span class="dep-id">${esc(x.id)}</span> ${esc(x.title)}</a></td>
         <td>${x.listeners.map((l) => listenerHtml(l, x.id)).join("") || `<span class="muted">Nobody is listening</span>`}</td></tr>`).join("")}</table></div></div>
@@ -1320,16 +1346,16 @@ function spacesSetting(spaces) {
   return `<section class="setting">
     <header><h2>Spaces</h2><p>Hard boundaries between contexts. A machine's token sees only its space, so work agents never see private decisions. Each has a color, which the app wears while you're in it. Use tags for topics within a space.</p></header>
     <div>
-      <div class="panel"><div class="table-scroll"><table class="plain"><tr><th>Space</th><th>Color</th><th>Decisions</th><th>Deadline</th><th>Machines</th><th><span class="sr-only">Actions</span></th></tr>
+      <div class="panel"><div class="table-scroll stack"><table class="plain"><tr><th>Space</th><th>Color</th><th>Decisions</th><th>Deadline</th><th>Machines</th><th><span class="sr-only">Actions</span></th></tr>
         ${spaces.map((sp) => `<tr><td><strong>${esc(sp.name)}</strong></td>
-          <td class="nowrap"><span class="swatches" role="group" aria-label="Color of ${esc(sp.name)}">${SPACE_COLORS.map((c) =>
+          <td data-th="Color" class="nowrap"><span class="swatches" role="group" aria-label="Color of ${esc(sp.name)}">${SPACE_COLORS.map((c) =>
             `<button class="swatch" data-accent="${c}" data-action="space-color" data-id="${esc(sp.name)}" data-color="${c}" aria-pressed="${sp.color === c}" aria-label="${c}" title="${c[0].toUpperCase()}${c.slice(1)}"></button>`).join("")}</span></td>
-          <td class="nowrap">${sp.decisions}${sp.open ? ` <span class="muted">· ${sp.open} open</span>` : ""}</td>
-          <td class="nowrap"><button class="btn small ghost cell-edit" data-action="space-deadline" data-id="${esc(sp.name)}" data-days="${sp.deadline_days ?? ""}" title="Change the deadline${sp.deadline_days === null ? " (now the server's deadline_days)" : ""}">${sp.effective_deadline_days ? `${sp.effective_deadline_days} days` : "None"}${sp.deadline_days === null ? ` <span class="muted">· default</span>` : ""}${icon("pencil", 12)}</button></td>
-          <td>${sp.tokens}</td>
-          <td style="text-align:right;width:1%">${spaces.length > 1 ? `<button class="icon-btn danger" data-action="delete-space" data-id="${esc(sp.name)}" data-decisions="${sp.decisions}" data-tokens="${sp.tokens}" title="Delete ${esc(sp.name)}" aria-label="Delete ${esc(sp.name)}">${icon("x", 14)}</button>` : ""}</td></tr>`).join("")}</table></div>
+          <td data-th="Decisions" class="nowrap">${sp.decisions}${sp.open ? ` <span class="muted">· ${sp.open} open</span>` : ""}</td>
+          <td data-th="Deadline" class="nowrap"><button class="btn small ghost cell-edit" data-action="space-deadline" data-id="${esc(sp.name)}" data-days="${sp.deadline_days ?? ""}" title="Change the deadline${sp.deadline_days === null ? " (now the server's deadline_days)" : ""}">${sp.effective_deadline_days ? `${sp.effective_deadline_days} days` : "None"}${sp.deadline_days === null ? ` <span class="muted">· default</span>` : ""}${icon("pencil", 12)}</button></td>
+          <td data-th="Machines">${sp.tokens}</td>
+          <td class="act" style="text-align:right;width:1%">${spaces.length > 1 ? `<button class="icon-btn danger" data-action="delete-space" data-id="${esc(sp.name)}" data-decisions="${sp.decisions}" data-tokens="${sp.tokens}" title="Delete ${esc(sp.name)}" aria-label="Delete ${esc(sp.name)}">${icon("x", 14)}</button>` : ""}</td></tr>`).join("")}</table></div>
         <form class="form-row" id="add-space" style="margin-top:14px">
-          <label class="lf grow">New space<input class="input" name="name" required pattern="[a-z0-9][a-z0-9_\-]{0,39}" placeholder="e.g. work" title="Lowercase letters, digits, - and _"></label>
+          <label class="lf grow">New space<input class="input" name="name" required pattern="[a-z0-9][a-z0-9_\-]{0,39}" autocapitalize="none" autocorrect="off" spellcheck="false" placeholder="e.g. work" title="Lowercase letters, digits, - and _"></label>
           <label class="lf">Deadline (days)<input class="input" name="days" type="number" min="0" step="any" placeholder="${esc(S.config.deadline_days)}"></label>
           <button class="btn">${icon("plus", 15)}Create space</button></form></div>
     </div>
@@ -1360,13 +1386,13 @@ function machinesSetting(cfg, tokens, resumers) {
     <header><h2>Machines</h2><p>Each machine gets its own token for one space. Its install command sets up the <code>decide</code> CLI, the agent skill and the resumer, so agent sessions pick back up when you decide.</p>
       <p>A machine that asks for <a href="/feedback" data-nav>feedback</a> has its resumer fork each session in which <code>decide</code> commands failed, once everything it waited on has happened, and ask the fork which of them were Decisions' doing.</p></header>
     <div>
-      <div class="panel">${tokens.length ? `<div class="table-scroll"><table class="plain"><tr><th>Machine</th>${multiSpace() ? "<th>Space</th>" : ""}<th class="nowrap">Last used</th><th>Resumer</th><th>Feedback</th><th><span class="sr-only">Actions</span></th></tr>
+      <div class="panel">${tokens.length ? `<div class="table-scroll stack"><table class="plain"><tr><th>Machine</th>${multiSpace() ? "<th>Space</th>" : ""}<th class="nowrap">Last used</th><th>Resumer</th><th>Feedback</th><th><span class="sr-only">Actions</span></th></tr>
         ${tokens.map((t) => `<tr><td><strong>${esc(t.name)}</strong><div class="muted small mono">${esc(t.id)}</div></td>
-          ${multiSpace() ? `<td class="nowrap">${spaceDot(t.space)}${esc(t.space)}</td>` : ""}
-          <td class="nowrap">${t.last_used_at ? `<span title="${esc(fullTime(t.last_used_at))}">${ago(t.last_used_at)}</span>` : `<span class="muted">Never</span>`}${t.rolled_at ? `<div class="muted small">rolled ${ago(t.rolled_at)}</div>` : ""}</td>
-          <td>${t.resumer ? `<span class="item"><span class="live ${t.resumer.online ? "on" : "off"}"></span><span class="host">${esc(t.resumer.machine)}</span>${behind(cfg, t.resumer)}</span>${machineCommit(cfg, t.resumer)}` : `<span class="muted">Not seen</span>`}</td>
-          <td><label class="check-label small nowrap" title="Ask this machine's sessions for feedback on Decisions once everything they waited on has happened"><input type="checkbox" data-action="token-feedback" data-id="${t.id}" data-name="${esc(t.name)}" ${t.feedback ? "checked" : ""}>Ask sessions</label></td>
-          <td style="text-align:right;width:1%">${machineMenuHtml(t, spaces.length > 1)}</td></tr>`).join("")}</table></div>`
+          ${multiSpace() ? `<td data-th="Space" class="nowrap">${spaceDot(t.space)}${esc(t.space)}</td>` : ""}
+          <td data-th="Last used" class="nowrap">${t.last_used_at ? `<span title="${esc(fullTime(t.last_used_at))}">${ago(t.last_used_at)}</span>` : `<span class="muted">Never</span>`}${t.rolled_at ? `<div class="muted small">rolled ${ago(t.rolled_at)}</div>` : ""}</td>
+          <td data-th="Resumer">${t.resumer ? `<span class="item"><span class="live ${t.resumer.online ? "on" : "off"}"></span><span class="host">${esc(t.resumer.machine)}</span>${behind(cfg, t.resumer)}</span>${machineCommit(cfg, t.resumer)}` : `<span class="muted">Not seen</span>`}</td>
+          <td data-th="Feedback"><label class="check-label small nowrap" title="Ask this machine's sessions for feedback on Decisions once everything they waited on has happened"><input type="checkbox" data-action="token-feedback" data-id="${t.id}" data-name="${esc(t.name)}" ${t.feedback ? "checked" : ""}>Ask sessions</label></td>
+          <td class="act" style="text-align:right;width:1%">${machineMenuHtml(t, spaces.length > 1)}</td></tr>`).join("")}</table></div>`
         : `<div class="muted small">No machine tokens yet. Connect one below.</div>`}
         <form class="form-row" id="add-token" style="margin-top:14px">
           <label class="lf grow">Connect a machine<input class="input" name="name" required maxlength="60" placeholder="e.g. work laptop"></label>
@@ -1424,11 +1450,11 @@ async function spacesChanged() {
 function webhookTable(hooks) {
   if (!hooks.length) return `<div class="muted small">No global webhooks yet.</div>`;
   const spaces = multiSpace() && hooks.some((h) => !h.decision_id);
-  return `<div class="table-scroll"><table class="plain"><tr><th>URL</th>${spaces ? "<th>Space</th>" : ""}<th>Events</th><th>Ack</th><th><span class="sr-only">Actions</span></th></tr>${hooks.map((h) => `
+  return `<div class="table-scroll stack"><table class="plain"><tr><th>URL</th>${spaces ? "<th>Space</th>" : ""}<th>Events</th><th>Ack</th><th><span class="sr-only">Actions</span></th></tr>${hooks.map((h) => `
     <tr><td class="mono">${esc(h.url)}${h.active ? "" : ` <span class="badge">Paused</span>`}</td>
-    ${spaces ? `<td class="small">${h.space ? esc(h.space) : "all"}</td>` : ""}
-    <td class="small">${esc(h.events.join(", "))}</td>
-    <td>${h.require_ack === null ? "default" : h.require_ack ? "required" : "no"}</td>
+    ${spaces ? `<td data-th="Space" class="small">${h.space ? esc(h.space) : "all"}</td>` : ""}
+    <td data-th="Events" class="small">${esc(h.events.join(", "))}</td>
+    <td data-th="Ack">${h.require_ack === null ? "default" : h.require_ack ? "required" : "no"}</td>
     <td style="text-align:right;white-space:nowrap">
       <button class="btn small ghost" data-action="toggle-hook" data-id="${h.id}" data-active="${h.active}">${h.active ? "Pause" : "Resume"}</button>
       <button class="btn small ghost danger" data-action="delete-hook" data-id="${h.id}">Delete</button></td></tr>`).join("")}</table></div>`;
@@ -1477,7 +1503,7 @@ function renderDecision() {
   const parts = partition();
   const { metas, visible, filtered, excluded } = parts;
   // Cards by default for images, and on phones where a wide table would scroll sideways.
-  const view = u.view || (d.options.some((o) => o.image) || matchMedia("(max-width: 860px)").matches ? "cards" : "table");
+  const view = u.view || (d.options.some((o) => o.image) || narrow.matches ? "cards" : "table");
   const single = d.max_select === 1;
   const { rule } = pickWords(d.min_select, d.max_select);
 
@@ -1514,9 +1540,11 @@ function renderDecision() {
     </div>
     <section class="block">${activityHtml(d)}</section>
   </div>`;
+  const swiped = $(".filters")?.scrollLeft;
   withFocus(() => {
     main.innerHTML = html;
     main.scrollTop = scroll;
+    if (swiped) $(".filters")?.scrollTo(swiped, 0);
     bindDecision();
   });
   hydrateVisuals(main);
@@ -1613,7 +1641,7 @@ function subHtml(d) {
 // Tags on a goal or decision: chips that remove themselves, then "+ tag", an input while adding.
 function tagsHtml(kind, tags, hint) {
   return `${tags.map((t) => `<span class="chip tag">#${esc(t)}<button class="chip-x" data-action="remove-tag" data-kind="${kind}" data-tag="${esc(t)}" aria-label="Remove #${esc(t)}" title="Remove">${icon("x", 12)}</button></span>`).join("")}
-    ${S.addingTag ? `<input class="tag-input" id="tag-input" data-kind="${kind}" placeholder="business, tech…" aria-label="New tags, comma-separated" autocomplete="off">`
+    ${S.addingTag ? `<input class="tag-input" id="tag-input" data-kind="${kind}" autocapitalize="none" autocorrect="off" spellcheck="false" placeholder="business, tech…" aria-label="New tags, comma-separated" autocomplete="off">`
       : `<button class="chip add-tag" data-action="add-tag" data-kind="${kind}" title="${esc(hint)}">${icon("plus", 12)}tag</button>`}`;
 }
 
@@ -2102,7 +2130,7 @@ function filtersHtml({ metas, filtered }) {
   ].filter(Boolean);
   return `<div class="toolbar">
       <div class="tsearch">${icon("search", 15)}<input type="search" id="opt-text" placeholder="Search options" aria-label="Search options" value="${esc(u.text)}"><span class="kbd" aria-hidden="true">/</span></div>
-      ${fs ? `<span class="tlabel">${icon("filter", 14)}${active.length ? `${active.length} filter${active.length > 1 ? "s" : ""}` : "Filter"}</span>${fs}` : ""}
+      ${fs ? `<div class="filters"><span class="tlabel">${icon("filter", 14)}${active.length ? `${active.length} filter${active.length > 1 ? "s" : ""}` : "Filter"}</span>${fs}</div>` : ""}
       <span class="spacer"></span>
     </div>
     ${chips.length ? `<div class="active-filters" role="status">
@@ -2256,7 +2284,7 @@ function attrRequestHtml(d, metas) {
   return `<div class="block-head"><h2>Ask for attributes</h2></div>
     <p class="section-note">Missing something to compare on? ${esc(d.source || "The requester")} is notified and fills values in, best effort.</p>
     <form class="form-row" id="attr-form">
-      <label class="lf key">Key<input class="input" name="key" placeholder="delivery_days" required></label>
+      <label class="lf key">Key<input class="input" name="key" autocapitalize="none" autocorrect="off" spellcheck="false" placeholder="delivery_days" required></label>
       <label class="lf grow">What you want to know<input class="input" name="description" placeholder="Days until it arrives"></label>
       <button class="btn">Ask</button>
     </form>
@@ -2272,8 +2300,8 @@ function attrRequestHtml(d, metas) {
 function listenersHtml(d) {
   const rows = S.deliveries.slice(0, 12).map((x) => `<tr>
       <td>${esc(x.event_type)}<div class="muted small">${ago(x.created_at)}</div></td>
-      <td><span class="badge ${x.status}">${x.status}</span>${x.require_ack && !x.acked_at && x.status === "delivered" ? `<div class="muted small">awaiting ack</div>` : ""}</td>
-      <td class="small">${x.total_attempts}× ${x.last_status ? `· ${x.last_status}` : ""}${x.last_error && !x.last_status ? `<div class="muted" title="${esc(x.last_error)}">${esc(x.last_error.slice(0, 40))}</div>` : ""}
+      <td data-th="Status"><span class="badge ${x.status}">${x.status}</span>${x.require_ack && !x.acked_at && x.status === "delivered" ? `<div class="muted small">awaiting ack</div>` : ""}</td>
+      <td data-th="Attempts" class="small">${x.total_attempts}× ${x.last_status ? `· ${x.last_status}` : ""}${x.last_error && !x.last_status ? `<div class="muted" title="${esc(x.last_error)}">${esc(x.last_error.slice(0, 40))}</div>` : ""}
         ${x.next_attempt_at ? `<div class="muted">next ${new Date(x.next_attempt_at).toLocaleTimeString()}</div>` : ""}</td>
       <td style="text-align:right"><button class="btn small ghost" data-action="redeliver" data-id="${x.id}" title="Fire again now">Re-fire</button></td></tr>`).join("");
   const ls = S.listeners || [];
@@ -2283,7 +2311,7 @@ function listenersHtml(d) {
   return `<div class="block-head"><h2>Who hears what</h2><span class="count">${ls.length || ""}</span></div>
     ${ls.length ? `${eyes ? `<p class="section-note">Use the eye to decide without telling one, e.g. when fixing a typo.</p>` : ""}${ls.map((l) => listenerHtml(l, d.id, eyes)).join("")}`
                 : `<p class="section-note">Nobody is listening right now. The decision is still recorded, and the requester can check it later.</p>`}
-    ${rows ? `<div class="deliveries"><h3>Webhook deliveries</h3><table class="plain"><tr><th>Event</th><th>Status</th><th>Attempts</th><th><span class="sr-only">Actions</span></th></tr>${rows}</table></div>` : ""}`;
+    ${rows ? `<div class="deliveries"><h3>Webhook deliveries</h3><div class="table-scroll stack"><table class="plain"><tr><th>Event</th><th>Status</th><th>Attempts</th><th><span class="sr-only">Actions</span></th></tr>${rows}</table></div></div>` : ""}`;
 }
 
 // The events a listener hears, in the user's words. Any other is shown by its type.
@@ -2733,8 +2761,10 @@ function bindMaps(root = $("#main")) {
   const fit = (least = ZOOM.min, top = false) => {
     const b = bounds(), W = view.clientWidth, H = view.clientHeight, pad = MAP.pad;
     const k = clamp(Math.max(least, Math.min((W - 2 * pad) / b.w, (H - 2 * pad) / b.h, 1)));
-    // What doesn't fit starts at the top left, where the first tree is.
-    v = { k, x: b.w * k <= W - 2 * pad ? (W - b.w * k) / 2 - b.x * k : pad - b.x * k,
+    // What doesn't fit starts at the top left, or as far along as it takes to have the first root in the middle.
+    const root = [...L.at.values()].sort((p, q) => p.y - q.y || p.x - q.x)[0];
+    const along = Math.max(W - pad - (b.x + b.w) * k, Math.min(pad - b.x * k, W / 2 - (root.x + MAP.w / 2) * k));
+    v = { k, x: b.w * k <= W - 2 * pad ? (W - b.w * k) / 2 - b.x * k : along,
           y: b.h * k <= H - 2 * pad && !top ? (H - b.h * k) / 2 - b.y * k : pad - b.y * k };
     apply();
   };
@@ -2803,7 +2833,8 @@ function bindMaps(root = $("#main")) {
       drag = { pinch: p, v: v };
       return;
     }
-    const card = e.target.closest(".mnode");
+    // A finger always pans: on a phone the cards leave little background to drag.
+    const card = e.pointerType === "touch" ? null : e.target.closest(".mnode");
     drag = { start: local(e), v, card, from: card && { ...L.at.get(card.dataset.node) }, moved: false };
   });
   view.addEventListener("pointermove", (e) => {
@@ -2870,13 +2901,13 @@ const refChip = (id, title) => `<a class="chip ref" href="/${id.startsWith("G") 
 function insightsHtml(ins) {
   const titleOf = (id) => S.list.find((d) => d.id === id)?.title || S.goals.find((g) => g.id === id)?.title || "";
   const chips = (ids) => ids.map((id) => refChip(id, titleOf(id))).join("");
-  const dead = ins.dead_ends.length ? `<div class="table-scroll"><table class="plain insight-table">
+  const dead = ins.dead_ends.length ? `<div class="table-scroll stack"><table class="plain insight-table">
       <tr><th>Option</th><th class="num" title="Decisions that picked it">Picked</th><th class="num" title="Picked, then changed or withdrawn">Reversed</th>
         <th class="num" title="Picked for a goal that was later abandoned">Goal abandoned</th><th class="num" title="Ruled out, of the times it was offered">Ruled out</th><th>Where</th></tr>
       ${ins.dead_ends.map((x) => `<tr><td><strong>${esc(x.label)}</strong>${x.dead_end_rate != null ? `<div class="muted small">${Math.round(x.dead_end_rate * 100)}% of picks were dead ends</div>` : ""}</td>
-        <td class="num">${x.picked}</td><td class="num ${x.reversed ? "bad" : ""}">${x.reversed || "—"}</td><td class="num ${x.abandoned ? "bad" : ""}">${x.abandoned || "—"}</td>
-        <td class="num">${x.ruled_out ? `${x.ruled_out} of ${x.offered}` : "—"}</td>
-        <td><div class="chips">${x.decisions.map((d) => `<a class="chip ref ${esc(d.outcome)}" href="/d/${esc(d.decision)}" data-nav title="${esc(`${d.title}: ${d.outcome.replace("_", " ")}${d.reason ? ` (${d.reason})` : ""}`)}">${esc(d.decision)}</a>`).join("")}</div></td></tr>`).join("")}
+        <td data-th="Picked" class="num">${x.picked}</td><td data-th="Reversed" class="num ${x.reversed ? "bad" : ""}">${x.reversed || "—"}</td><td data-th="Goal abandoned" class="num ${x.abandoned ? "bad" : ""}">${x.abandoned || "—"}</td>
+        <td data-th="Ruled out" class="num">${x.ruled_out ? `${x.ruled_out} of ${x.offered}` : "—"}</td>
+        <td data-th="Where"><div class="chips">${x.decisions.map((d) => `<a class="chip ref ${esc(d.outcome)}" href="/d/${esc(d.decision)}" data-nav title="${esc(`${d.title}: ${d.outcome.replace("_", " ")}${d.reason ? ` (${d.reason})` : ""}`)}">${esc(d.decision)}</a>`).join("")}</div></td></tr>`).join("")}
     </table></div>` : `<p class="muted small">None yet. Options show up here once picking them didn't hold, or they keep being ruled out.</p>`;
   const turns = ins.reversals.length ? ins.reversals.map((x) => `<div class="reversal">
       <div class="rv-head"><a href="/d/${esc(x.decision)}" data-nav class="dep-title"><span class="dep-id">${esc(x.decision)}</span><span class="dep-name">${esc(x.title)}</span></a>
@@ -2926,7 +2957,7 @@ async function renderMap() {
   const scroll = main.scrollTop;
   main.innerHTML = `<div class="page wide">
     <div class="map-head"><div><h1 class="d-title">Map</h1>
-      <p>Goals are why decisions are made. Each goal serves larger ones, from the vision down to technical goals, and each decision is a step toward one, listed in its card with the settled ones folded. Hover anything to trace what led to it and what it led to. Drag the background to move around, ⌘/Ctrl + scroll or pinch to zoom, and drag a card to move it.</p></div>
+      <p>Goals are why decisions are made. Each goal serves larger ones, from the vision down to technical goals, and each decision is a step toward one, listed in its card with the settled ones folded. <span class="if-mouse">Hover anything to trace what led to it and what it led to. Drag the background to move around, ⌘/Ctrl + scroll or pinch to zoom, and drag a card to move it.</span><span class="if-touch">Drag to move around and pinch to zoom.</span></p></div>
       <button class="btn primary" data-action="new-goal">${icon("plus", 15)}New goal</button></div>
     ${known.length ? `<div class="tag-filter" role="group" aria-label="Only show goals and decisions with these tags">
         <span class="tlabel">${icon("filter", 14)}Topics</span>
@@ -3681,7 +3712,7 @@ function bindDecision() {
     if (el.open) {
       S.pop = el.dataset.pop;
       main.querySelectorAll("details[data-pop][open]").forEach((o) => o !== el && o.removeAttribute("open"));
-      if (!el.contains(document.activeElement) || el.querySelector("summary") === document.activeElement) el.querySelector(".pop input")?.focus();
+      if (!el.contains(document.activeElement) || el.querySelector("summary") === document.activeElement) el.querySelector(narrow.matches ? ".pop-done" : ".pop input")?.focus({ preventScroll: true });  // a field would bring up a phone's keyboard, over the sheet
     } else if (S.pop === el.dataset.pop) S.pop = null;
     syncPopModal();
   }));
@@ -4216,7 +4247,10 @@ async function resolve() {
   } catch (e) { S.resolveError = { id: d.id, message: e.message || String(e) }; fail(e); }
   S.resolving = false;
   if (ok) { delete S.notes[d.id]; S.silenced = new Set(); }
-  if (S.d?.id === d.id) renderDecision();
+  if (S.d?.id !== d.id) return;
+  renderDecision();
+  // On a phone the outcome, and the way to the next decision, are screens above where you decided.
+  if (ok && narrow.matches) scroller().scrollTop = 0;
 }
 
 document.addEventListener("keydown", (e) => {
@@ -4291,7 +4325,7 @@ setInterval(() => {
 }, 30000);
 
 $("#search").addEventListener("input", (e) => { S.q = e.target.value; renderSidebar(); });
-window.addEventListener("popstate", route);
+window.addEventListener("popstate", (e) => showAt(e.state?.scroll ?? (location.hash ? null : 0)));
 
 // ------------------------------------------------------------------ command palette (⌘K)
 
@@ -4387,7 +4421,7 @@ document.addEventListener("keydown", (e) => {
   try {
     S.config = await api("GET", "/api/config");
     await loadList();
-    await route();
+    await showAt(history.state?.scroll ?? null);  // a phone reloads pages it dropped: stay where you were
     poll();
   } catch (e) {
     renderError(e, "reload");

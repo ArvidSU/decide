@@ -8365,7 +8365,7 @@ const applyAccent = () => {}, multiSpace = () => false, inSpace = () => true, ac
 const STATUS_NAMES = { open: "Open" };
 """ + self.fn("renderSidebar") + """
 console.log(JSON.stringify(["/s/abc", "/sessions", "/settings", "/map", "/feedback"].map((p) => {
-  location.pathname = p; renderSidebar(); return [document.title, els["#mb-title"].html]; })))"""
+  location.pathname = p; renderSidebar(); return [document.title, els["#mb-title"].html.match(/>(.*?)</)[1]]; })))"""
         self.assertEqual(self.node(script), [["codex session", "codex session"], ["Sessions", "Decisions"],
                                              ["Settings", "Decisions"], ["Map", "Decisions"], ["Feedback", "Decisions"]])
         # Nothing else writes them: a page that did would lose the count, or leave its name behind.
@@ -8379,6 +8379,57 @@ const loadDecision = async () => { throw new Error("no decision D-9"); };
 """ + self.fn("route") + """
 route().then(() => console.log(JSON.stringify([S.d, S.goal, seen])))"""
         self.assertEqual(self.node(script), [None, None, [None, "error"]])
+
+    def test_a_new_page_starts_at_its_top_and_going_back_returns_to_where_you_were(self):
+        script = """let top = 700; const el = { get scrollTop() { return top; }, set scrollTop(v) { top = v; } }, out = [];
+const scroller = () => el, location = { href: "/map", hash: "" };
+const entries = [{ path: "/map", state: null }];
+const history = { get state() { return entries.at(-1).state; },
+  replaceState(s, _, p) { const e = entries.at(-1); e.state = s; if (p) location.href = e.path = p; },
+  pushState(s, _, p) { entries.push({ path: p, state: s }); location.href = p; } };
+const keepScroll = () => history.replaceState({ ...history.state, scroll: scroller().scrollTop }, "");
+const route = async () => {};
+""" + self.fn("navigate") + self.fn("showAt") + """
+(async () => {
+  await navigate("/d/D-1"); out.push(top, entries[0].state.scroll);
+  top = 300; await navigate("/d/D-1?x", true); out.push(top);           // the same page, changed: stays
+  location.hash = "#F-3"; await navigate("/feedback#F-3"); out.push(top);  // the piece it links to is scrolled to
+  await showAt(entries[0].state.scroll); out.push(top);
+  console.log(JSON.stringify(out));
+})()"""
+        self.assertEqual(self.node(script), [0, 700, 300, 300, 700])
+
+    def test_live_updates_ask_again_at_once_when_a_suspended_page_is_back(self):
+        script = """const S = { config: { cursor: 5 }, list: [] }, calls = [], conn = { hidden: true }, document = { hidden: false };
+const $ = () => conn, loadList = async () => {}, location = { pathname: "/" }, isTyping = () => false, dialogOpen = () => false;
+let pollAbort = 0, pollWait = null, timers = [];
+const setTimeout = (f, ms) => { timers.push(ms); if (timers.length < 4) queueMicrotask(f); else done(); };
+const api = (method, path, body, signal) => { calls.push(path);
+  // The first never answers, as after the phone suspended it; the rest fail, as when the server is gone.
+  return calls.length === 1 ? new Promise((_, no) => signal.addEventListener("abort", () => no(new Error("aborted")))) : (banner.push(conn.hidden), Promise.reject(new Error("net"))); };
+const banner = [];
+const done = () => { console.log(JSON.stringify([calls.length > 1, timers, banner])); process.exit(0); };
+""" + self.fn("poll") + """
+poll(); queueMicrotask(() => pollWait.abort());"""
+        # Aborted, it asks again without waiting. One failure is retried quietly; the second one says so.
+        self.assertEqual(self.node(script), [True, [1000, 3000, 3000, 3000], [True, True, False, False]])
+
+    def test_narrow_means_the_same_to_the_styles_and_the_script(self):
+        with open(os.path.join(ROOT, "decisions/static/app.css"), encoding="utf-8") as f:
+            css = f.read()
+        query = re.search(r'^const narrow = matchMedia\("(.*?)"\)', self.app, re.M).group(1)
+        self.assertIn(f"@media {query} {{", css)
+        self.assertNotIn("@media (max-width: 860px) {", css)
+
+    def test_a_table_that_stacks_on_phones_names_every_value(self):
+        # Each cell after the first says which column it is, except the row's own buttons.
+        tables = re.findall(r'<div class="table-scroll stack"><table class="plain[^"]*">(.*?)</table>', self.app, re.S)
+        headed = [t for t in tables if "<th" in t]
+        self.assertGreaterEqual(len(headed), 6)
+        for t in headed:
+            heads = len(re.findall(r"<th[ >]", t)) - t.count('<span class="sr-only">Actions')
+            if "<td" in t and "heard-table" not in t and "Listeners, and what" not in t:
+                self.assertEqual(t.count("data-th="), heads - 1, t[:120])
 
     def test_the_command_palette_reaches_every_page_the_sidebar_links_to(self):
         with open(os.path.join(ROOT, "decisions/static/index.html"), encoding="utf-8") as f:
