@@ -344,8 +344,8 @@ root:
                               itemActions:
                                 - name: Redeliver
                                   action: { run: "component:redeliver:run", with: { delivery: "${item.delivery}" } }
-                                - name: Ack decision
-                                  action: { run: "component:ack-decision:run", with: { decision: "${item.decision}" } }
+                                - name: Ack
+                                  action: { run: "component:ack-decision:run", with: { decision: "${item.decision}", delivery: "${item.delivery}" } }
                         second:
                           axis: vertical
                           first:
@@ -360,8 +360,8 @@ root:
                               id: ack-decision
                               component: ./components/external/core/command
                               props:
-                                label: Ack deliveries for selected decision
-                                command: 'decide ack "$DASH_ITEM_DECISION"'
+                                label: Ack selected decision's deliveries (or the goal's one)
+                                command: 'if [ -n "$DASH_ITEM_DECISION" ]; then decide ack "$DASH_ITEM_DECISION"; else curl -fsS -X POST -H "X-Actor: dashboard" ${DECISIONS_TOKEN:+-H "Authorization: Bearer $DECISIONS_TOKEN"} "${DECISIONS_URL:-http://127.0.0.1:8787}/api/deliveries/$DASH_ITEM_DELIVERY/ack"; fi'
           # ---------------------------------------------------------------- Develop
           - metadata: { label: Develop }
             node:
