@@ -4079,11 +4079,11 @@ class Store:
             raise ApiError(404, f"no feedback {fid}")
         return row
 
-    def _feedback_id(self, raw: str) -> str:
+    def _feedback_id(self, raw: str, scope: Scope = ALL) -> str:
         """The id (F-4) of the feedback named by its id or by its uid (fb-…)."""
         if re.fullmatch(r"(?i)\s*fb-[0-9a-f]+\s*", str(raw)):
-            row = self.conn.execute("SELECT id FROM feedback WHERE uid=?", (str(raw).strip().lower(),)).fetchone()
-            if not row:
+            row = self.conn.execute("SELECT id, space FROM feedback WHERE uid=?", (str(raw).strip().lower(),)).fetchone()
+            if not row or not scope.allows(row["space"]):
                 raise ApiError(404, f"no feedback {raw!r}")
             return row["id"]
         return norm_feedback_id(raw)
@@ -4138,7 +4138,7 @@ class Store:
 
     def get_feedback(self, raw_id: str, scope: Scope = ALL) -> dict:
         with self.lock:
-            return self._feedback_dict(self._feedback_row(self._feedback_id(raw_id), scope))
+            return self._feedback_dict(self._feedback_row(self._feedback_id(raw_id, scope), scope))
 
     def update_feedback(self, raw_id: str, body: dict, actor: str, scope: Scope = ALL) -> dict:
         """Mark feedback reported upstream, done or dismissed (or open again), with a note on why."""
@@ -4147,7 +4147,7 @@ class Store:
             raise ApiError(400, f"status must be one of {', '.join(FEEDBACK_STATUSES)}")
         note = _opt_type(body, "note", str, "")
         with self.tx():
-            fid = self._feedback_id(raw_id)
+            fid = self._feedback_id(raw_id, scope)
             row = self._feedback_row(fid, scope)
             if status != row["status"] or note != row["status_note"]:
                 self.conn.execute("UPDATE feedback SET status=?, status_note=?, updated_at=? WHERE id=?",

@@ -6543,6 +6543,42 @@ class SpacesTest(unittest.TestCase):
         self.assertEqual((mine["spaces"], mine["events"]), (["work"], 1))
         self.assertIn("Private secret", json.dumps(self.call("GET", "/api/sessions/shared")))
 
+    def test_every_route_answers_for_another_space_as_for_nothing(self):
+        from decisions.server import ROUTES
+        session = {"session_id": "s-private", "agent": "claude-code", "machine": "m", "cwd": "/tmp"}
+        d = self.create("tok-private", resume=session)
+        post = lambda path, body: self.call("POST", path, body, token="tok-private", expect=201)
+        goal = post("/api/goals", {"title": "Private goal"})
+        wait = post("/api/waits", {"on": [d["id"]], "resume": session})
+        fb = post("/api/feedback", {"kind": "bug", "title": "Private bug"})
+        hook = post("/api/webhooks", {"url": "http://127.0.0.1:9/", "decision_id": d["id"]})
+        delivery = self.call("GET", "/api/deliveries", token="tok-private")["deliveries"]
+        ids = {"decisions": (d["id"], "D-999"), "goals": (goal["id"], "G-999"), "waits": (wait["id"], "W-999"),
+               "feedback": (fb["id"], "F-999"), "webhooks": (hook["id"], "wh_000000000000"),
+               "sessions": ("s-private", "s-nobody"),
+               "deliveries": (delivery[0]["id"] if delivery else "dl_private", "dl_nothing")}
+        before = self.call("GET", "/api/events?limit=1000")["cursor"]
+        for method, pattern, name in ROUTES:
+            path = pattern.pattern.strip("^$")
+            kind = path.split("/")[2]
+            if "([^/]+)" not in path or kind in ("spaces", "tokens"):  # those are the admin's: 403
+                continue
+            body = None if method == "GET" else {"title": "x", "selected": ["1"], "text": "hi", "status": "manual"}
+            answers = []
+            for i in ids[kind]:
+                url = path.replace("([^/]+)", i, 1).replace("([^/]+)", "1")
+                try:
+                    answer = self.call(method, url + ("?timeout=0" if name == "wait" else ""), body, token="tok-work")
+                except json.JSONDecodeError:
+                    self.fail(f"{method} {url}")
+                answers.append(json.dumps(answer).replace(i, "ID"))
+            self.assertEqual(answers[0], answers[1], f"{method} {path}")
+            self.assertIn('"error"', answers[0], f"{method} {path}")
+        self.assertEqual(self.call("GET", "/api/events?limit=1000")["cursor"], before)
+        # Feedback's unique id doesn't give away its number here either.
+        err = self.call("GET", f"/api/feedback/{fb['uid']}", token="tok-work", expect=404)["error"]
+        self.assertNotIn(fb["id"], err)
+
     def test_event_feed_is_scoped(self):
         w = self.create("tok-work")
         p = self.create("tok-private")
