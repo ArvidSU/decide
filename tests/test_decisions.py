@@ -6811,6 +6811,22 @@ class SpacesTest(unittest.TestCase):
         # Its chain stays verifiable after it's gone.
         self.assertTrue(self.call("GET", "/api/events/verify")["chains"]["private"]["ok"])
 
+    def test_space_set_says_what_deadline_days_takes(self):
+        import contextlib
+        import io
+        from unittest import mock
+        from decisions import cli
+        err = io.StringIO()
+        with mock.patch.dict(os.environ, {"DECISIONS_URL": self.base, "DECISIONS_TOKEN": "admin"}), \
+                contextlib.redirect_stderr(err), contextlib.redirect_stdout(io.StringIO()):
+            with self.assertRaises(SystemExit):
+                cli.main(["space", "set", "work", "--deadline-days", "soon"])
+            days = lambda: next(s for s in self.call("GET", "/api/spaces")["spaces"] if s["name"] == "work")["deadline_days"]
+            self.assertIn("`default`", err.getvalue())
+            self.assertEqual(days(), 1)
+            cli.main(["space", "set", "work", "--deadline-days", "default"])
+            self.assertIsNone(days())
+
     def test_without_an_admin_token_machine_tokens_still_route(self):
         from decisions.store import Store
         store = Store(Config(db=os.path.join(self.tmp, "open.db")))

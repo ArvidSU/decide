@@ -3764,10 +3764,17 @@ def cmd_space_create(args):
     _print(Client().call("POST", "/api/spaces", body))
 
 
+def _days_or_default(value: str):
+    try:
+        return value if value == "default" else float(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"{value!r}: give a number of days (0 = no default deadline), or `default`")
+
+
 def cmd_space_set(args):
     body = {"color": args.color} if args.color else {}
     if args.deadline_days is not None:
-        body["deadline_days"] = None if args.deadline_days == "default" else float(args.deadline_days)
+        body["deadline_days"] = None if args.deadline_days == "default" else args.deadline_days
     if not body:
         sys.exit("error: give --deadline-days and/or --color")
     _print(Client().call("PATCH", f"/api/spaces/{args.name}", body))
@@ -4418,7 +4425,7 @@ def _main(argv):
     r.set_defaults(fn=cmd_space_create)
     r = psub.add_parser("set", help="change a space's default deadline or its color")
     r.add_argument("name")
-    r.add_argument("--deadline-days", help="days, or `default` for the server's deadline_days")
+    r.add_argument("--deadline-days", type=_days_or_default, help="days, or `default` for the server's deadline_days")
     r.add_argument("--color", choices=SPACE_COLORS, help="its accent in the GUI")
     r.set_defaults(fn=cmd_space_set)
     r = psub.add_parser("delete", help="delete an empty space; revokes its tokens")
