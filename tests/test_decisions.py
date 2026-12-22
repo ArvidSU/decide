@@ -2535,6 +2535,19 @@ class DecisionsTest(unittest.TestCase):
                               text=True, timeout=10)
         self.assertTrue(done.stdout.startswith("event: wait.done"))
 
+    def test_a_wait_tells_of_what_was_reopened_before_its_session_heard_it(self):
+        resume = {"session_id": "sess-w", "agent": "claude-code", "machine": "mb", "cwd": self.tmp}
+        d1, gid = self.create(resume=resume)["id"], self.goal("Ship it")["id"]
+        self.call("POST", "/api/waits", {"on": [d1, gid], "resume": resume}, expect=201)
+        self.call("PATCH", f"/api/goals/{gid}", {"status": "achieved"}, actor="me", expect=200)
+        self.call("POST", f"/api/decisions/{d1}/resolve", {"selected": ["1"]}, actor="me")
+        self.call("POST", f"/api/decisions/{d1}/reopen", {}, actor="me", expect=200)
+        self.call("PATCH", f"/api/goals/{gid}", {"status": "active"}, actor="me", expect=200)
+        prompt = cli._wait_resume_prompt(self.call("GET", "/api/waits/W-1"))
+        self.assertIn(f'{d1} "Which jacket?" was reopened and is open', prompt)
+        self.assertIn(f'{gid} "Ship it" was taken up again and is active', prompt)
+        self.assertNotIn("was cancelled", prompt)
+
     # ---------------------------------------------------------------- keeping open decisions accurate
 
     def test_editing_an_open_decision_tells_those_that_depend_on_it(self):

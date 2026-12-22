@@ -2243,7 +2243,11 @@ def _wait_news(x: dict) -> str:
     """How one thing a wait waited for went, for the session it wakes."""
     head = f'- {x["id"]} "{x["title"]}"'
     by = f' by {x["by"]}' if x.get("by") else ""
-    note = f' Note: {x["note"]}.' if x.get("note") else ""
+    note = f' Note: {x["note"].rstrip(".")}.' if x.get("note") else ""
+    if not x["settled"]:  # reopened or taken up again after the wait was done, before its session heard it
+        how = "was reopened and is open" if x["kind"] == "decision" else "was taken up again and is active"
+        return (f'{head} {how}, so don\'t act on how it went before. `decide after {x["id"]}` if you need to be '
+                f'resumed with the new outcome.')
     if x["kind"] == "goal":
         return f'{head} was {x["status"]}{by}.{note}'
     if x["status"] == "resolved":
