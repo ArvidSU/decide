@@ -775,6 +775,9 @@ def cmd_resume(args):
 
 def cmd_issue(args):
     """Link or unlink an issue on a decision (`decide issue`) or a goal (`decide goal issue`)."""
+    if args.id.strip().upper().startswith("G-" if args.kind == "decisions" else "D-"):
+        goal = args.kind == "decisions"
+        sys.exit(f"error: {args.id} is a {'goal' if goal else 'decision'}: use `decide {'goal ' if goal else ''}issue`")
     c = Client()
     path = f"/api/{args.kind}/{args.id}"
     issues = c.call("GET", path)["issues"]

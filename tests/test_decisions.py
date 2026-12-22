@@ -4849,6 +4849,9 @@ time.sleep(1.5)
         run("issue", did, "LIN-1", "--remove")
         self.assertEqual([i["key"] for i in self.call("GET", f"/api/decisions/{did}")["issues"]], ["GH-4"])
         self.assertNotEqual(run("issue", did, "LIN-1", "--remove").returncode, 0)
+        # A goal's id (or a decision's, for a goal) says which command takes it.
+        self.assertIn("use `decide goal issue`", run("issue", "G-1", "https://x.example/1").stderr)
+        self.assertIn("use `decide issue`", run("goal", "issue", did, "https://x.example/1").stderr)
 
     def test_decide_edit_links_a_decision_to_goals(self):
         env = os.environ | {"DECISIONS_URL": self.base, "PYTHONPATH": ROOT, "DECISIONS_ACTOR": "agent"}
