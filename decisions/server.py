@@ -346,7 +346,7 @@ class Handler(BaseHTTPRequestHandler):
 
     @route("GET", "/api/resumer")
     def resumer(self):
-        return self.store.resumer_status(self.qs.get("machine", [None])[0])
+        return self.store.resumer_status(self.qs.get("machine", [None])[0], self.scope)
 
     @route("DELETE", "/api/resumer")
     def forget_resumer(self):

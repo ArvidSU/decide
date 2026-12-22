@@ -3999,7 +3999,11 @@ class Store:
                                      "exit_code": c.get("exit_code") if isinstance(c.get("exit_code"), int) else None,
                                      "output_tail": clip(c.get("output_tail"), 2000), "error": clip(c.get("error"), 500)}
         with self.lock:
-            self.run_progress = {k: v for k, v in self.run_progress.items() if k[0] != machine} | runs
+            # A token's resumer says nothing about other spaces' runs and checks, nor drops what's known of them.
+            runs = {k: v for k, v in runs.items() if self._sees(scope, k[1])}
+            checks = {gid: c for gid, c in checks.items() if self._sees(scope, gid)}
+            self.run_progress = {k: v for k, v in self.run_progress.items()
+                                 if k[0] != machine or not self._sees(scope, k[1])} | runs
             news = {gid: c for gid, c in checks.items() if (self.standard_checks.get(gid) or {}).get("at") != c["at"]}
             self.standard_checks |= checks
             self.resumers[machine] = {"name": actor, "pid": body.get("pid"), "machine": machine,
@@ -4014,7 +4018,7 @@ class Store:
                 for gid, c in news.items():
                     try:
                         row = self._goal_row(gid, scope)
-                    except ApiError:  # another space's, or not a goal of this server
+                    except ApiError:  # not a goal of this server
                         continue
                     at, proof = parse_ts(c["at"]), self._proof_view(gid, row)
                     if at and row["kind"] == "standard" and proof and proof["hash"] == c["hash"]:
@@ -4022,7 +4026,7 @@ class Store:
                         self.conn.execute("UPDATE goals SET checked_at=? WHERE id=?",
                                           (at.isoformat(timespec="seconds").replace("+00:00", "Z"), gid))
         # `feedback`: whether this machine is opted in to its sessions being asked for feedback.
-        return self.resumer_status(machine) | {"feedback": asks}
+        return self.resumer_status(machine, scope) | {"feedback": asks}
 
     def _resumer_dict(self, r: dict) -> dict:
         return {"online": time.time() - r["last_seen"] < 90, "name": r["name"], "pid": r["pid"],
@@ -4031,13 +4035,26 @@ class Store:
                 "last_seen": datetime.fromtimestamp(r["last_seen"], timezone.utc).isoformat(timespec="seconds")
                 .replace("+00:00", "Z")}
 
-    def resumer_status(self, machine: str | None = None) -> dict:
+    def _sees(self, scope: Scope, subject: str) -> bool:
+        """Whether a decision, goal or wait is one the caller may see."""
+        if scope.everything:
+            return True
+        table = {"D": "decisions", "G": "goals", "W": "waits"}.get(subject[:1])
+        row = table and self.conn.execute(f"SELECT space FROM {table} WHERE id=?", (subject,)).fetchone()
+        return bool(row) and scope.allows(row["space"])
+
+    def resumer_status(self, machine: str | None = None, scope: Scope = ALL) -> dict:
         """Status of the resumer on one machine, or (no machine) of the most recently seen one,
-        plus all of them under `resumers`."""
-        everyone = sorted((self._resumer_dict(r) for r in self.resumers.values()),
+        plus all of them under `resumers`. A token sees those of its space's machines, and those
+        without a token of their own (the admin's), which serve every space."""
+        with self.lock:
+            space_of = dict(self.conn.execute("SELECT id, space FROM tokens").fetchall())
+            seen = {m: r for m, r in self.resumers.items()
+                    if scope.everything or not r.get("token") or scope.allows(space_of.get(r["token"]))}
+        everyone = sorted((self._resumer_dict(r) for r in seen.values()),
                           key=lambda r: r["last_seen"], reverse=True)
         if machine:
-            r = self.resumers.get(machine)
+            r = seen.get(machine)
             main = self._resumer_dict(r) if r else {"online": False, "last_seen": None, "machine": machine}
         else:
             main = next((r for r in everyone if r["online"]), everyone[0] if everyone else

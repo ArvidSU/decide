@@ -6509,6 +6509,30 @@ class SpacesTest(unittest.TestCase):
         # Waiting on another space's goal leaves no listener on it.
         self.call("GET", f"/api/events?goal={goal['id']}&wait=1", token="tok-work", expect=404)
         self.assertEqual(self.call("GET", f"/api/goals/{goal['id']}/listeners", token="tok-private")["listeners"], [])
+    def test_another_space_cant_report_on_or_look_at_machines(self):
+        session = {"session_id": "s1", "agent": "claude-code", "machine": "mac", "cwd": "/tmp"}
+        d = self.create("tok-private", resume=session)
+        goal = self.call("POST", "/api/goals", {"title": "g"}, token="tok-private", expect=201)
+        # A heartbeat says nothing about another space's runs and checks, and drops nothing known of them.
+        beat = {"machine": "mac", "runs": [{"id": d["id"], "pid": 1, "said": "private"}]}
+        self.call("POST", "/api/resumer/heartbeat", beat, token="tok-private", expect=200)
+        self.call("POST", "/api/resumer/heartbeat", {
+            "machine": "mac", "runs": [{"id": d["id"], "pid": 1, "said": "spoof"}],
+            "checks": [{"goal": goal["id"], "condition": "holding", "at": "2030-01-01T00:00:00Z"}]},
+            token="tok-work", expect=200)
+        self.assertEqual(self.store.run_progress[("mac", d["id"])]["said"], "private")
+        self.assertNotIn(goal["id"], self.store.standard_checks)
+        # A token sees its own space's machines and the admin's, not another space's.
+        for machine, token in (("home-mac", "tok-private"), ("server", "admin")):
+            self.call("POST", "/api/resumer/heartbeat", {"machine": machine}, token=token, expect=200)
+        seen = lambda token: sorted(r["machine"] for r in self.call("GET", "/api/resumer", token=token)["resumers"])
+        self.assertEqual(seen("tok-work"), ["mac", "server"])
+        self.assertEqual(seen("tok-private"), ["home-mac", "server"])
+        self.assertEqual(seen("admin"), ["home-mac", "mac", "server"])
+        self.assertIsNone(self.call("GET", "/api/resumer?machine=home-mac", token="tok-work")["last_seen"])
+        beat = self.call("POST", "/api/resumer/heartbeat", {"machine": "mac"}, token="tok-work", expect=200)
+        self.assertNotIn("home-mac", json.dumps(beat))
+
     def test_event_feed_is_scoped(self):
         w = self.create("tok-work")
         p = self.create("tok-private")
