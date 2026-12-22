@@ -897,6 +897,14 @@ def _dependencies(value) -> list[dict]:
     return list(out.values())
 
 
+def _confirms(resolved: dict) -> bool:
+    """Whether a `decision.resolved` only confirmed what was already decided (the same choice and reason, as "Still
+    holds" does): nothing changed for the decisions that depend on it."""
+    old, new = resolved.get("previous_resolution"), resolved["resolution"]
+    return (resolved.get("previous_status") == "resolved" and bool(old)
+            and set(old["selected"]) == set(new["selected"]) and old.get("note", "") == new.get("note", ""))
+
+
 def script_hash(content: bytes) -> str:
     return hashlib.sha256(content).hexdigest()
 
@@ -1625,9 +1633,11 @@ class Store:
                 "when_labels": [labels.get(w, w) for w in spec["when"] or []],
                 "selected": json.loads(up["resolution"])["selected"] if up["resolution"] else [],
             })
-            if row["status"] == "resolved" and (up["status"] == "open" or self.conn.execute(
-                    f"SELECT 1 FROM events WHERE decision_id=? AND seq>? AND type IN ({','.join('?' * len(SETTLING_EVENTS))})",
-                    (up["id"], last_resolved or 0, *SETTLING_EVENTS)).fetchone()):
+            if row["status"] == "resolved" and (up["status"] == "open" or any(
+                    e["type"] != "decision.resolved" or not _confirms(json.loads(e["data"])) for e in self.conn.execute(
+                        f"SELECT type, data FROM events WHERE decision_id=? AND seq>? "
+                        f"AND type IN ({','.join('?' * len(SETTLING_EVENTS))})",
+                        (up["id"], last_resolved or 0, *SETTLING_EVENTS)))):
                 outdated.append(up["id"])
         affects = [{"decision": r["decision_id"], "title": r["title"], "status": r["status"],
                     "when": json.loads(r["when_selected"]) if r["when_selected"] else None, "note": r["note"],
@@ -2174,7 +2184,8 @@ class Store:
             if silence:
                 data["silenced"] = silence
             self._event(did, "decision.resolved", actor, data)
-            self._settle_dependents(did, was_open=row["status"] == "open")
+            if not _confirms(data):
+                self._settle_dependents(did, was_open=row["status"] == "open")
             return self._decision_dict(did)
 
     def _check_silence(self, did: str, silence: list) -> list[str]:

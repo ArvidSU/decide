@@ -2818,6 +2818,26 @@ class DecisionsTest(unittest.TestCase):
         down = self.call("POST", f"/api/decisions/{down['id']}/resolve", {"selected": ["1"]}, actor="me", expect=200)
         self.assertEqual(down["outdated_by"], [])
 
+    def test_confirming_the_same_choice_flags_nothing_further_down(self):
+        a = self.caching()
+        b = self.create(title="Cache TTL?", depends_on=[a["id"]])
+        c = self.create(title="Eviction?", depends_on=[b["id"]])
+        resolve = lambda d, pick, **kw: self.call("POST", f"/api/decisions/{d['id']}/resolve",
+                                                  {"selected": [pick], **kw}, actor="me", expect=200)
+        outdated = lambda d: self.call("GET", f"/api/decisions/{d['id']}")["outdated_by"]
+        resolve(a, "redis")
+        resolve(b, "1")
+        resolve(c, "1")
+        self.call("POST", f"/api/decisions/{a['id']}/reopen", {}, actor="me", expect=200)
+        resolve(a, "http")
+        self.assertEqual((outdated(b), outdated(c)), ([a["id"]], []))
+        events = len(self.types(c["id"]))
+        resolve(b, "1")  # "Still holds": B comes out as before, so C has nothing to look at again
+        self.assertEqual((outdated(b), outdated(c), len(self.types(c["id"]))), ([], [], events))
+        resolve(b, "1", note="Shorter, without Redis")  # a new reason is news
+        self.assertEqual(outdated(c), [b["id"]])
+        self.assertEqual(self.types(c["id"])[-1], ("dependency.changed", "dependency"))
+
     def test_dependencies_are_validated_and_can_be_dropped(self):
         up, other = self.caching(), self.create()
         self.call("POST", "/api/decisions", {"title": "x", "depends_on": ["D-999"]}, expect=404)
