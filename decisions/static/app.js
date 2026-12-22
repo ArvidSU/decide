@@ -698,8 +698,12 @@ async function poll() {
       const r = await api("GET", `/api/events?after=${S.cursor}&wait=${S.offline ? 0 : 25}&limit=500`);
       if (r.events.length) {
         S.cursor = r.cursor;
+        // Which spaces there are, and their colors, come with the config, and Settings lists their machines.
+        const spaced = r.events.some((e) => /^(space|token)\./.test(e.type));
+        if (spaced) S.config = await api("GET", "/api/config");
         await loadList();
-        if (S.d && r.events.some((e) => e.decision_id === S.d.id)) {
+        if (spaced && location.pathname === "/settings" && !isTyping() && !dialogOpen()) await renderSettings();
+        else if (S.d && r.events.some((e) => e.decision_id === S.d.id)) {
           if (!isTyping()) await loadDecision(S.d.id, { keepSelection: true });
           else S.stale = true;
         } else if ((S.goal || location.pathname === "/map") && !isTyping() && !dialogOpen()) {
