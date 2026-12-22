@@ -123,9 +123,39 @@ def option_summary(d):
     return bits
 
 
+def decisions(status):
+    return get("/decisions?limit=500&status=" + status)["decisions"]  # as many as the GUI lists
+
+
+PROOF_WAITING = {"agree": "proof to agree on", "rerun": "proof never reported back", "judge": "waiting for your verdict",
+                 "pause": "pause to agree to"}
+
+
+def goal_waiting(g):
+    """What a goal waits on you for, as a decision does: the GUI's proofWaiting."""
+    p, st = g.get("proof"), g.get("standard") or {}
+    if g["status"] != "active":
+        return ""
+    if not p:
+        return "pause" if st.get("paused") and st.get("pause_asked") else ""
+    if p.get("awaiting_verdict"):
+        return "judge"
+    if not p["agreed"]:
+        return "" if p["wrong_proof"] else "agree"
+    if p["ready"] and not p["busy"] and not p["proved"]:
+        return "rerun"
+    return "pause" if st.get("pause_asked") else ""
+
+
 def open_list():
-    items = []
-    ds = get("/decisions?status=open")["decisions"]
+    # Goals that wait on you lead, as in the GUI's sidebar.
+    items = [{"id": g["id"], "title": "%s · %s" % (g["id"], g["title"]), "detail": PROOF_WAITING[goal_waiting(g)],
+              "state": "pending", "tags": g.get("tags") or [], "url": g["url"], "decision": g["id"],
+              "prompt": ("Goal %s (\"%s\") in the Decisions app at %s is waiting on the user: %s. Read it with "
+                         "`decide goal get %s` and summarize what they'd be answering. Don't agree to or judge "
+                         "anything." % (g["id"], g["title"], g["url"], PROOF_WAITING[goal_waiting(g)], g["id"]))}
+             for g in get("/goals?status=active")["goals"] if goal_waiting(g)]
+    ds = decisions("open")
     for d in sorted(ds, key=lambda d: d["priority"] != "high"):  # what matters most first, then the newest
         bits = ["high priority"] * (d["priority"] == "high") + option_summary(d)
         pending = d.get("pending_attribute_requests") or {}
@@ -155,7 +185,7 @@ def open_list():
 
 
 def recent_list():
-    ds = [d for status in ("resolved", "cancelled", "expired") for d in get("/decisions?status=" + status)["decisions"]]
+    ds = [d for status in ("resolved", "cancelled", "expired") for d in decisions(status)]
     ds.sort(key=lambda d: d.get("updated_at") or "", reverse=True)
     items = []
     for d in ds[:20]:
@@ -167,7 +197,11 @@ def recent_list():
                 " (nobody decided in time)" if d["status"] == "expired" else
                 f" by {closed['by']}" + (f": {closed['note']}" if closed.get("note") else "") if closed else "")
         else:
-            picked = ", ".join(res.get("selected") or []) or "nothing"
+            picked = res.get("selected") or []
+            if picked:  # the list has only ids; the decision itself says what they're called
+                labels = {o["id"]: o["label"] for o in get("/decisions/" + d["id"])["options"]}
+                picked = [labels.get(i, i) for i in picked]
+            picked = ", ".join(picked) or "nothing"
             what = "picked " + picked
             # held: a wait (W-3) tells the agent this along with the rest, once all it waits for is settled.
             state = {"finished": "success", "failed": "failed", "started": "running", "queued": "pending", "held": "pending",
@@ -312,7 +346,7 @@ def activity():
     resolved = dict.fromkeys(labels, 0)
     ds = []
     for status in ("open", "resolved", "cancelled", "expired"):
-        ds += get("/decisions?status=" + status)["decisions"]
+        ds += decisions(status)
     for d in ds:
         c, r = parse_ts(d.get("created_at")), parse_ts(d.get("resolved_at"))
         if c and c.date() in created:

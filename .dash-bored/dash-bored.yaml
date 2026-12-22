@@ -151,7 +151,7 @@ root:
                         component: ./components/external/core/group
                         props:
                           title: Quick actions
-                          description: Open decisions are amber; a triangle means the requester still owes attribute values. Use an item's actions to open it, print its summary below, or have the agent research it.
+                          description: Open decisions are amber, as are goals with a proof or pause waiting on you; a triangle means the requester still owes attribute values. Use an item's actions to open it, print its summary below, or have the agent research it.
                         children:
                           axis: vertical
                           first:
@@ -178,7 +178,7 @@ root:
                                 component: ./components/external/core/command
                                 props:
                                   label: Selected decision summary
-                                  command: 'decide get --markdown "$DASH_ITEM_DECISION"'
+                                  command: 'case "$DASH_ITEM_DECISION" in G-*) decide goal get "$DASH_ITEM_DECISION";; *) decide get --markdown "$DASH_ITEM_DECISION";; esac'
           # ---------------------------------------------------------------- Decide
           - metadata: { label: Decide }
             node:
@@ -272,6 +272,9 @@ root:
                                 sort: source-order
                                 filterByTags: true
                                 source: { shell: python3 .dash-bored/scripts/decisions-api.py goals, every: 30000, timeoutMs: 10000 }
+                                itemActions:
+                                  - name: Open in browser
+                                    action: { run: "component:open-feedback:run", with: { url: "${item.url}" } }
                       second:
                         axis: vertical
                         first:

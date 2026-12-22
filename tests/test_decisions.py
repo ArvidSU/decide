@@ -4754,6 +4754,22 @@ class DecisionsTest(unittest.TestCase):
                       actor="me", expect=201)
         self.assertIn(show, _goal_resume_prompt(g))
 
+    def test_the_dashboard_lists_what_waits_on_you_and_names_what_was_picked(self):
+        def view(name):
+            res = subprocess.run([sys.executable, os.path.join(ROOT, ".dash-bored/scripts/decisions-api.py"), name],
+                                 capture_output=True, text=True, env=os.environ | {"DECISIONS_URL": self.base})
+            self.assertEqual(res.returncode, 0, res.stderr)
+            return json.loads(res.stdout)
+
+        gid = self.goal("Fleet upgrades itself")["id"]
+        self.assertEqual(view("open"), [])
+        self.call("PUT", f"/api/goals/{gid}/proof", {"success": "Upgrades", "command": "./prove.sh", "machine": "mb"}, expect=200)
+        item = view("open")[0]
+        self.assertEqual((item["decision"], item["detail"]), (gid, "proof to agree on"))
+        d = self.create()
+        self.call("POST", f"/api/decisions/{d['id']}/resolve", {"selected": ["1"]}, actor="me")
+        self.assertIn("picked " + d["options"][0]["label"], view("recent")[0]["detail"])
+
     def test_the_dashboard_says_where_a_proof_stands_as_it_is_now(self):
         import contextlib
         import importlib.util
