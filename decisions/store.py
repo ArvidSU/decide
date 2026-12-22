@@ -3910,7 +3910,8 @@ class Store:
     def watch(self, raw_ids: list[str], types: list[str], after: int, timeout: float, actor: str = "api",
               scope: Scope = ALL, session: str | None = None) -> dict:
         """Long-poll several decisions and goals at once (`decide wait D-12 G-7`): their events after `after` that
-        match `types`. Counts as a live wait on each of them, which the resumer leaves to hear for itself."""
+        match `types`, but for those this waiter was silenced for. Counts as a live wait on each of them, which the
+        resumer leaves to hear for itself."""
         ids = list(dict.fromkeys(norm_subject(x) for x in raw_ids))
         if not ids:
             raise ApiError(400, "on: the decisions and goals to watch")
@@ -3930,7 +3931,8 @@ class Store:
             with self.cond:
                 while True:
                     evs = [e for e in (self._event_dict(r) for r in self.conn.execute(sql, (after, *dids, *gids, *args)))
-                           if event_matches(types, e["type"])][:200]
+                           if event_matches(types, e["type"])
+                           and f"poll:{actor}" not in e["data"].get("silenced", ())][:200]
                     remaining = deadline - time.monotonic()
                     if evs or remaining <= 0:
                         return {"events": evs, "cursor": evs[-1]["seq"] if evs else self.cursor()}

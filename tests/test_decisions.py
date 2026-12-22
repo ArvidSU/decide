@@ -821,6 +821,10 @@ class DecisionsTest(unittest.TestCase):
         t = threading.Thread(target=lambda: got.update(self.call(
             "GET", f"/api/decisions/{d['id']}/wait?timeout=5&after={cursor}", actor="haiku")))
         t.start()
+        other, many = self.create()["id"], {}
+        watcher = threading.Thread(target=lambda: many.update(self.call(
+            "GET", f"/api/watch?on={d['id']},{other}&types=decision.resolved&timeout=5&after={cursor}", actor="haiku")))
+        watcher.start()
         time.sleep(0.3)
         # Fixing a typo: only the global webhook hears; the resumer's state stays as it was.
         silenced = self.call("POST", f"/api/decisions/{d['id']}/resolve",
@@ -835,7 +839,9 @@ class DecisionsTest(unittest.TestCase):
         # The next resolution reaches everyone again.
         again = self.call("POST", f"/api/decisions/{d['id']}/resolve", {"selected": ["2"]}, actor="me")
         t.join()
+        watcher.join()
         self.assertEqual(got["event"]["seq"], ev["seq"] + 1)
+        self.assertEqual([e["seq"] for e in many["events"]], [ev["seq"] + 1], "nor does a wait on several")
         self.assertTrue(mine.wait_for(2))
         self.assertEqual(again["resume_state"]["status"], "pending")
 
