@@ -246,11 +246,14 @@ def _tool_text(name: str, args) -> str:
     return f"{name}: {text}" if text and name not in ("Bash", "shell", "exec_command") else text or name
 
 
-def activity(agent: str, session_id: str) -> dict | None:
+def activity(agent: str, session_id: str, since: str | None = None, clip: int = 600) -> dict | None:
     """What the session's transcript says it did last: {"at": its latest message's time (ISO), "said": the latest
     thing it wrote to the user, "doing": the tool call it is in the middle of, if any, "waiting": the background
-    tasks it started that haven't ended (Claude Code's)}. Claude Code's and Codex's transcripts. None if the
-    session's transcript isn't on this machine."""
+    tasks it started that haven't ended (Claude Code's), "error": whether that latest thing is Claude Code's own word
+    that the turn broke off (a usage limit, a failed request)}. Claude Code's and Codex's transcripts. None if the
+    session's transcript isn't on this machine. `since`: when the process whose tasks they are took the session up
+    (ISO). Another copy of the session opened after that writes that the tasks it doesn't have stopped with "the
+    previous session", though they're still running in this one."""
     files = _transcripts(agent, session_id)
     if not files:
         return None
@@ -263,16 +266,19 @@ def activity(agent: str, session_id: str) -> dict | None:
             lines = fh.read().splitlines()[1 if size > ACTIVITY_TAIL else 0:]
     except OSError:
         return None
-    said, calls, done, background, ended, tasks, at = None, {}, set(), {}, set(), {}, None
+    said, error, calls, done, background, ended, tasks, at = None, False, {}, set(), {}, set(), {}, None
+    # A copy says so as it opens, and so does the process itself, in its first seconds: that one counts.
+    copies = _epoch(since) + 10 if since and _epoch(since) else None
     for line in lines:
-        if b"<task-notification>" in line:  # a background task ended; the notification names the call
-            ended.update(m.decode() for m in re.findall(rb"<tool-use-id>([\w-]+)</tool-use-id>", line))
         try:
             e = json.loads(line)
         except ValueError:
             continue
         if not isinstance(e, dict):
             continue
+        if b"<task-notification>" in line and not (  # a background task ended; the notification names the call
+                copies and b"before the previous session ended" in line and (_epoch(e.get("timestamp")) or 0) > copies):
+            ended.update(m.decode() for m in re.findall(rb"<tool-use-id>([\w-]+)</tool-use-id>", line))
         # The agent's bookkeeping (cost, last prompt) is written to the file without anything happening: only a
         # message says when the session last did something.
         if e.get("type") in ("assistant", "user", "response_item") and isinstance(e.get("timestamp"), str):
@@ -285,7 +291,7 @@ def activity(agent: str, session_id: str) -> dict | None:
                 if not isinstance(b, dict):
                     continue
                 if b.get("type") == "text" and b.get("text", "").strip():
-                    said = b["text"]
+                    said, error = b["text"], bool(e.get("isApiErrorMessage"))
                 elif b.get("type") == "tool_use" and b.get("name") == "TaskStop":  # ends a background task
                     ended.add(tasks.get(str((b.get("input") or {}).get("task_id"))))
                 elif b.get("type") == "tool_use" and b.get("id"):
@@ -320,7 +326,14 @@ def activity(agent: str, session_id: str) -> dict | None:
     at = (at or datetime.fromtimestamp(mtime, ZoneInfo("UTC"))).isoformat(timespec="seconds").replace("+00:00", "Z")
     # A background call's result comes at once, saying it started: only the notification says it ended.
     waiting = [_squeeze(text, 200) for cid, text in background.items() if cid not in ended][-3:]
-    return {"at": at, "said": _squeeze(said, 600), "doing": _squeeze(doing, 300), "waiting": waiting}
+    return {"at": at, "said": _squeeze(said, clip), "doing": _squeeze(doing, 300), "waiting": waiting, "error": error}
+
+
+def _epoch(iso) -> float | None:
+    try:
+        return datetime.fromisoformat(str(iso).replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return None
 
 
 def _squeeze(text: str | None, n: int) -> str | None:
@@ -352,6 +365,11 @@ def _last(files: list[str], pattern: re.Pattern) -> str | None:
 # Where a Claude Code session runs, from the `entrypoint` it records in its entry in ~/.claude/sessions.
 CLIENTS = {"claude-desktop": "the Claude desktop app", "cli": "a terminal", "claude-vscode": "VS Code",
            "sdk-ts": "an Agent SDK app", "sdk-py": "an Agent SDK app"}
+
+
+def client_name(entry: dict) -> str:
+    """Where a session of Claude Code's list (`registry`) runs, in words."""
+    return CLIENTS.get(entry.get("entrypoint"), entry.get("entrypoint") or "Claude Code")
 
 
 def codex_writer(session_id: str) -> bool:
@@ -438,7 +456,7 @@ def live_session(session_id: str, besides: int | None = None) -> dict | None:
         if pid in procs and not ours(pid) and _started(pid, s.get("procStart")):
             registered.update(chain(pid))  # and the desktop app's wrapper around it, which names the session too
             status = s.get("status")
-            found.append({"pid": pid, "client": CLIENTS.get(s.get("entrypoint"), s.get("entrypoint") or "Claude Code"),
+            found.append({"pid": pid, "client": client_name(s),
                           "busy": {"busy": True, "idle": False}.get(status)})
     named = {pid for pid, (_, args) in procs.items()
              if any(t == session_id or t.endswith("=" + session_id) for t in args.split())

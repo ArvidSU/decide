@@ -497,6 +497,8 @@ def _resume_target(args) -> dict | None:
     target |= _permissions(getattr(args, "permissions", None), getattr(args, "allow", None))
     if "permissions" not in target and (mode := agents.detect_permissions(detected[0], detected[1])):
         target["permissions"] = mode
+    if detected[0] == "claude-code":
+        turns.know(detected[1])
     return target | ({"add_dirs": dirs} if (dirs := _add_dirs(getattr(args, "add_dir", None))) else {})
 
 
@@ -1731,7 +1733,10 @@ def _feedback_line(f: dict) -> str:
 def _session_activity(x: dict) -> str:
     """What one thing a session left here means for it now (`now` entry of `GET /api/sessions/{id}`)."""
     st = x.get("resume_state") or {}
-    return {"working": f"the session is working on it (resumed {_until(st.get('since') or '')})",
+    window = (st.get("detail") or {}).get("window")
+    where = f"in {window['client']}, pid {window['pid']}" if window else "in the background"
+    return {"working": f"the session is working on it {where} (resumed {_until(st.get('since') or '')})"
+                       + ("; it waits for the user's answer there" if (st.get("progress") or {}).get("asks_you") else ""),
             "to_wake": "to be resumed with the news" + (f": waits, {st['detail']['reason']}"
                                                          if st.get("status") == "waiting" and (st.get("detail") or {}).get("reason") else ""),
             "failed": "resuming the session failed" + (f": {st['detail']['error']}" if (st.get("detail") or {}).get("error") else ""),
@@ -2339,22 +2344,27 @@ def _queue_codex(client: Client, wake: dict) -> bool:
         if result.returncode:
             return False
         detail = {"status": "queued"}
-    # The message is already outside Decisions. If the server restarts, retry only the report.
-    seq = wake["state"]["trigger_seq"]
-    check = False
+    if _report_told(client, wake, detail, ("waiting", "pending")):
+        print(f"[resumer] {wake['id']}: Codex queue {detail['status']}", flush=True)
+    return True
+
+
+def _report_told(client: Client, wake: dict, detail: dict, before: tuple[str, ...]) -> bool:
+    """Report on a message that's already outside Decisions, in a session: when the server can't be reached, try the
+    report again, never the message. `before`: the states the report follows on. False if it was in the log already,
+    or something newer is."""
+    seq, check = wake["state"]["trigger_seq"], False
     while True:
         try:
             if check:
                 state = _wake_state(client.request("GET", wake["path"]))
-                if state.get("trigger_seq") != seq or state.get("status") not in ("waiting", "pending"):
-                    return True
+                if state.get("trigger_seq") != seq or state.get("status") not in before:
+                    return False
             client.request("POST", f"{wake['path']}/resume-events", {"trigger_seq": seq, **detail})
-            break
+            return True
         except Unreachable:
             check = True
             time.sleep(RESUME_WAIT_POLL)
-    print(f"[resumer] {wake['id']}: Codex queue {detail['status']}", flush=True)
-    return True
 
 
 def _resume_when_free(client: Client, w: dict, command: str | None, log_dir: str, runs: _Runs):
@@ -2362,8 +2372,9 @@ def _resume_when_free(client: Client, w: dict, command: str | None, log_dir: str
     may have been resumed by hand, or have something newer to hear, which its own wake-up tells it along with this.
     Something else runs a turn in it while a run of ours for another wake-up is still going, and while it's in the
     middle of one where it's open: in the desktop app, a terminal, a `claude --resume` of the user's. Two turns at
-    once would be two agents in one conversation and one directory. Open there but idle, it's resumed here, holding
-    the session's lock (`turns`), so a prompt typed there waits for the run, and is then told what it did. A run
+    once would be two agents in one conversation and one directory. Open there but idle, it's woken there
+    (`_run_in_window`), or if that can't be done, resumed here. Either holds the session's lock (`turns`), so a prompt
+    typed in another window waits for the run, and is then told what it did. A run
     that stops on the agent's usage limit runs again once the limit resets, and no other run of that agent starts
     here meanwhile. Until then its state is `waiting`, and says why."""
     me, sid, seq = threading.current_thread(), w["resume"]["session_id"], w["state"]["trigger_seq"]
@@ -2429,8 +2440,8 @@ def _resume_when_free(client: Client, w: dict, command: str | None, log_dir: str
                                 turns.release(sid)
                                 return
                             # Looked at again each time: one cut short by a usage limit has run, and is resumed.
-                            done = _resume_one(client, wake, w.get("start_command") if wake.get("new") else command,
-                                               log_dir, runs)
+                            done = _resume_one(client, wake | {"reuse": w.get("reuse")},
+                                               w.get("start_command") if wake.get("new") else command, log_dir, runs)
                             if not (done and done.get("waiting")):
                                 return
                             said = done["waiting"]
@@ -2473,17 +2484,83 @@ def _run_name(held: dict) -> str:
 
 
 def _resume_one(client: Client, w: dict, command: str | None, log_dir: str, runs: _Runs) -> dict | None:
-    """Run the agent's resume command for one wake-up (a decision's outcome, or a goal's proof agreed to or run), logging
-    `resume.started` and then `resume.finished` / `resume.failed` against the event that triggered it, or
-    `resume.waiting` on a usage limit or a Codex writer conflict. Holds the session's lock, which the caller took,
+    """Tell the session one wake-up (a decision's outcome, or a goal's proof agreed to or run): in the window it's
+    open in, or else by running the agent's resume command. Logs `resume.started` and then `resume.finished` /
+    `resume.failed` against the event that triggered it, or `resume.waiting` on a usage limit or a Codex writer
+    conflict. Holds the session's lock, which the caller took,
     and lets go of it when done, leaving what the run did for the session if it's open somewhere, to hear with the
     next prompt there (unless the turn could not start)."""
     sid, done = w["resume"]["session_id"], None
     try:
-        done = _run_resume(client, w, command, log_dir, runs)
+        window = turns.window(sid) if w.get("reuse") else None
+        done = _run_in_window(client, w, window, log_dir, runs) if window else False
+        if done is False:
+            done = _run_resume(client, w, command, log_dir, runs)
     finally:
         turns.release(sid, None if done and done.get("waiting") else done)
     return done
+
+
+# Seconds between looks at a turn going on in a window (tests shorten it), and those it gets to begin.
+WINDOW_POLL = float(os.environ.get("DECISIONS_WINDOW_POLL") or 2)
+WINDOW_BEGINS = float(os.environ.get("DECISIONS_WINDOW_BEGINS") or 60)
+
+
+def _run_in_window(client: Client, w: dict, window: dict, log_dir: str, runs: _Runs) -> dict | None | bool:
+    """Wake the session in the window the user has it open in, and follow the turn it takes there until it's over.
+    False if the window didn't take the message: the session isn't told yet, and is resumed here instead."""
+    seq, sid, agent, pid = w["state"]["trigger_seq"], w["resume"]["session_id"], w["resume"]["agent"], window["pid"]
+    log, since = os.path.join(log_dir, f"{w['id']}-{seq}.log"), now_iso()
+    with open(log, "w") as fh:
+        fh.write(f"Woke the session in {window['client']} (pid {pid}) at {since} with:\n\n{w['prompt']}\n")
+    turns.in_window(sid, window, log)
+    told = time.time()
+    if not turns.wake(sid, pid, turns.wake_message(w["prompt"], log)):
+        turns.in_window(sid, None, log)
+        return False
+    awake = agents.keep_awake(pid)
+    run = runs.running[sid] = {"id": w["id"], "pid": pid, "since": since, "agent": agent, "client": window["client"]}
+    report = lambda status, *before, **detail: _report_told(
+        client, w, {"status": status, "log": log, "window": window, **detail}, before)
+    try:
+        report("started", "pending", "waiting", pid=pid)
+        print(f"[resumer] {w['id']}: woke {agent} session {sid} in {window['client']} (pid {pid}, log {log})", flush=True)
+        while (stands := turns.turn(sid, pid, told)) not in ("over", "closed"):
+            if stands == "coming" and time.time() - told > WINDOW_BEGINS:
+                break
+            run["asks_you"] = stands == "asks"
+            time.sleep(WINDOW_POLL)
+    finally:
+        runs.running.pop(sid, None)
+        _stop(awake)
+    act = agents.activity(agent, sid, since, 3000) or {}
+    output = act.get("said") or ""
+    with open(log, "a") as fh:
+        fh.write(f"\nHow the turn ended ({stands}):\n\n{output}\n")
+    if act.get("error") and (limited := _limited(runs, agent, output)):
+        report("waiting", "started", reason=limited["reason"], limited_until=limited["until"], output_tail=output[-1500:])
+        return {"waiting": limited["reason"]}
+    error = {"closed": f"{window['client']} closed the session in the middle of the turn",
+             "coming": f"the session didn't start on it in {window['client']}"}.get(stands) or (
+             output if act.get("error") else None)
+    report("failed" if error else "finished", "started", output_tail=output[-1500:],
+           **({"error": error} if error else {}), **({"waiting": act["waiting"]} if act.get("waiting") else {}))
+    print(f"[resumer] {w['id']}: its turn in {window['client']} {f'failed: {error}' if error else 'is over'}", flush=True)
+    return {"id": w["id"], "prompt": w["prompt"], "log": log, "output": output, "window": pid}
+
+
+def _limited(runs: _Runs, agent: str, output: str) -> dict | None:
+    """The usage limit a run of `agent` that ended with `output` hit, if it did: noted, so that no other run of it
+    starts here until it resets."""
+    if not (resets := agents.usage_limit(output)):
+        return None
+    until_ts = max(resets, time.time()) + LIMIT_GRACE
+    until = datetime.fromtimestamp(until_ts, timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+    limited = {"reason": f"the {agent} usage limit is reached; it's resumed when the limit resets, at "
+                         f"{_clock(until_ts)}", "until": until, "until_ts": until_ts}
+    with runs.mutex:
+        runs.limits[agent] = limited
+    return limited
 
 
 def _run_resume(client: Client, w: dict, command: str | None, log_dir: str, runs: _Runs) -> dict | None:
@@ -2529,15 +2606,9 @@ def _run_resume(client: Client, w: dict, command: str | None, log_dir: str, runs
         report("waiting", reason=CODEX_OPEN, live=CODEX_LIVE, prompt=w["prompt"],
                exit_code=code, log=log, output_tail=tail)
         return {"waiting": CODEX_OPEN, "live": CODEX_LIVE}
-    if code and (resets := agents.usage_limit(output)):
-        until_ts = max(resets, time.time()) + LIMIT_GRACE
-        until = datetime.fromtimestamp(until_ts, timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
-        limited = {"reason": f"the {agent} usage limit is reached; it's resumed when the limit resets, at "
-                             f"{_clock(until_ts)}", "until": until, "until_ts": until_ts}
-        with runs.mutex:
-            runs.limits[agent] = limited
-        report("waiting", reason=limited["reason"], limited_until=until, exit_code=code, log=log, output_tail=tail)
-        print(f"[resumer] {w['id']}: exited {code} on the {agent} usage limit; runs again at {_clock(until_ts)}",
+    if code and (limited := _limited(runs, agent, output)):
+        report("waiting", reason=limited["reason"], limited_until=limited["until"], exit_code=code, log=log, output_tail=tail)
+        print(f"[resumer] {w['id']}: exited {code} on the {agent} usage limit; runs again at {_clock(limited['until_ts'])}",
               flush=True)
         return {"waiting": limited["reason"]}
     report("finished" if code == 0 else "failed", exit_code=code, log=log, output_tail=tail)
@@ -2548,8 +2619,8 @@ def _run_resume(client: Client, w: dict, command: str | None, log_dir: str, runs
 def _run_reports(runs: _Runs) -> list[dict]:
     """The runs going on here, with what each session's transcript says it's doing, for the heartbeat: the pages
     show it while the run lasts."""
-    return [{"id": r["id"], "pid": r["pid"], "since": r["since"], "session_id": sid}
-            | (agents.activity(r.get("agent", ""), sid) or {}) for sid, r in list(runs.running.items())]
+    return [{"id": r["id"], "pid": r["pid"], "since": r["since"], "session_id": sid, "asks_you": r.get("asks_you", False)}
+            | (agents.activity(r.get("agent", ""), sid, r["since"]) or {}) for sid, r in list(runs.running.items())]
 
 
 def _clock(ts: float) -> str:
@@ -3122,10 +3193,10 @@ def cmd_resumer_run(args):
 
     me = machine_name()
     os.makedirs(STATE_DIR, exist_ok=True)
-    # A prompt typed into a session while we run it waits for the run, and then hears what it did.
+    # A session that's open is woken where it's open, and a prompt typed into one of its other windows meanwhile waits.
     if error := turns.ensure_hook():
-        print(f"[resumer] couldn't install the prompt hook in Claude Code's settings ({error}): a session open "
-              f"there can take a turn while it's resumed here, and won't hear what the resume did", flush=True)
+        print(f"[resumer] couldn't install the hooks in Claude Code's settings ({error}): a session open there is "
+              f"resumed here instead of there, can take a turn meanwhile, and won't hear what the resume did", flush=True)
     log_dir = os.path.join(STATE_DIR, "resume-logs")
     os.makedirs(log_dir, exist_ok=True)
     standards, started = _Standards(os.path.join(STATE_DIR, "standards.json")), set()
@@ -3153,9 +3224,16 @@ def cmd_resumer_run(args):
                                                           wake["resume"].get("permissions"), wake["resume"].get("allow"))
         start_command = wake.get("new") and (args.command or agents.start_command(
             wake["resume"]["agent"], overrides, dirs, wake["resume"].get("permissions"), wake["resume"].get("allow")))
-        native = wake["resume"]["agent"] == "codex" and not args.command and "codex" not in overrides
-        start(_resume_when_free, client, wake | {"dirs": dirs, "codex_queue": native, "start_command": start_command}, command, log_dir, runs)
+        # With the agent's own command, a session that's open is told where it's open; yours always runs.
+        agent = wake["resume"]["agent"]
+        native = agent if not args.command and agent not in overrides else None
+        start(_resume_when_free, client, wake | {"dirs": dirs, "codex_queue": native == "codex",
+                                                 "reuse": native == "claude-code", "start_command": start_command},
+              command, log_dir, runs)
 
+    for s in client.call("GET", "/api/sessions")["sessions"]:  # those that may be woken: their windows wait for it
+        if s["now"] and s["session"].get("machine") == me and s["session"].get("agent") == "claude-code":
+            turns.know(s["session_id"])
     print(f"[resumer] {me}: watching {client.url} from event {cursor} for {types}; commands: {described}", flush=True)
     last_beat, restart = 0.0, False
     while True:
@@ -3464,7 +3542,11 @@ def cmd_resumer_install(args):
 def cmd_resumer_uninstall(args):
     _uninstall_service(RESUMER_SERVICE)
     if error := turns.remove_hook():
-        print(f"warning: couldn't remove the prompt hook from Claude Code's settings: {error}", file=sys.stderr)
+        print(f"warning: couldn't remove the hooks from Claude Code's settings: {error}", file=sys.stderr)
+
+
+def cmd_hook_wake(args):
+    sys.exit(turns.run_wake_hook())
 
 
 def cmd_hook_prompt(args):
@@ -4253,6 +4335,9 @@ def _main(argv):
     h = hsub.add_parser("prompt", help="UserPromptSubmit: hold a prompt while the resumer runs the same session, "
                                        "and tell an open session what a resume did")
     h.set_defaults(fn=cmd_hook_prompt)
+    h = hsub.add_parser("wake", help="SessionStart, UserPromptSubmit and Stop, in the background: wait for the resumer to "
+                                     "wake the session where it's open")
+    h.set_defaults(fn=cmd_hook_wake)
 
     s = sub.add_parser("ack", help="acknowledge all pending webhook deliveries for a decision")
     s.add_argument("id")

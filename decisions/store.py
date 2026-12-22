@@ -3953,7 +3953,7 @@ class Store:
         clip = lambda x, n: str(x)[:n] if x else None
         runs = {(machine, r["id"]): {"pid": r.get("pid"), "ts": time.time(), "reported": now_iso(),
                           "at": clip(r.get("at"), 40), "said": clip(r.get("said"), 1000),
-                          "doing": clip(r.get("doing"), 400),
+                          "doing": clip(r.get("doing"), 400), "asks_you": r.get("asks_you") is True,
                           "waiting": [clip(x, 300) for x in r.get("waiting") or [] if x][:3]
                           if isinstance(r.get("waiting"), list) else []}
                 for r in body.get("runs") or [] if isinstance(r, dict) and isinstance(r.get("id"), str)}
