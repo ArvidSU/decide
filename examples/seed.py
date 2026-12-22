@@ -38,6 +38,11 @@ def resolve(did, selected, note=""):
     call("POST", f"/api/decisions/{did}/resolve", {"selected": selected, "note": note}, ME)
 
 
+def visual(path, content, caption=""):
+    import base64
+    return {"path": path, "caption": caption, "content_base64": base64.b64encode(content.encode()).decode()}
+
+
 # ---------------------------------------------------------------------------- goals: why decisions are made
 
 vision = goal("Be the tool EU utilities run their field work on", tags=["business"],
@@ -80,7 +85,12 @@ call("PATCH", f"/api/decisions/{cache}", {"issues": ["https://linear.app/acme/is
 # Only matters because Redis was picked: unlocked by the decision above, and waiting on you.
 decision({
     "title": "Which Redis client?",
-    "context": "Follows from picking Redis for `/search`.",
+    "context": "Follows from picking Redis for `/search`.\n\n![Where the client sits](search.svg)",
+    "visuals": [visual("search.svg", '<svg xmlns="http://www.w3.org/2000/svg" width="420" height="60" font-family="system-ui" '
+                       'font-size="14" text-anchor="middle"><g fill="#eef" stroke="#3b4bd8"><rect x="1" y="10" width="110" '
+                       'height="40" rx="8"/><rect x="155" y="10" width="110" height="40" rx="8"/><rect x="309" y="10" width="110" '
+                       'height="40" rx="8"/></g><g fill="#222"><text x="56" y="35">/search</text><text x="210" y="35">Client</text>'
+                       '<text x="364" y="35">Redis</text></g></svg>', "Where the client sits")],
     "goals": [fast], "tags": ["performance"],
     "depends_on": [{"decision": cache, "when": ["redis"], "note": "Only matters if we run Redis"}],
     "attributes": {"async": {"label": "Async API", "type": "boolean"}, "stars_k": {"label": "GitHub stars", "type": "number", "unit": "k", "better": "higher"}},
@@ -186,11 +196,6 @@ proof(upgrades, "A fresh instance runs the new version **within 10 minutes** of 
       "python3 prove_upgrade.py", "prove_upgrade.py")
 
 # Judged by looking: a mockup agreed on, and the agent's screenshot of the result waiting for your verdict.
-def visual(path, content, caption=""):
-    import base64
-    return {"path": path, "caption": caption, "content_base64": base64.b64encode(content.encode()).decode()}
-
-
 def page(title, body):
     return ("<!doctype html><html><head><style>body{font:15px system-ui;margin:0;color:#222}header{background:#3b4bd8;"
             "color:#fff;padding:14px 24px;font-weight:600}nav{display:flex;gap:4px;padding:0 24px;border-bottom:1px solid #ddd}"
