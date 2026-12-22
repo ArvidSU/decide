@@ -3475,6 +3475,13 @@ async function newGoal(serves) {
 
 const setGoals = (d, goals, okMsg) => act(() => api("PATCH", `/api/decisions/${d.id}`, { goals }), okMsg);
 
+// Change the goals of a decision that isn't the open one, starting from what it has now: the sidebar's list only holds
+// the newest decisions, and a goal can have older ones.
+async function relinkGoals(id, change) {
+  const goals = (await api("GET", `/api/decisions/${id}`)).goals.map((g) => g.goal);
+  return api("PATCH", `/api/decisions/${id}`, { goals: change(goals) });
+}
+
 // ------------------------------------------------------------------ interactions
 
 function visibleIds() { return partition().visible.map((o) => o.id); }
@@ -3971,12 +3978,11 @@ document.addEventListener("click", async (e) => {
       if (!choices.length) return toast("Every decision in this space is already linked to it", { info: true });
       const v = await ask({ title: `Link a decision to ${g.id}`, body: `<p>Which decision is a step toward “${esc(g.title)}”? Past decisions count too: that's how the map shows what led where.</p>`, field: "Decision", choices, ok: "Link" });
       if (!v) return;
-      const goals = S.list.find((x) => x.id === v)?.goals || [];
-      return goalAct(() => api("PATCH", `/api/decisions/${v}`, { goals: [...goals, g.id] }), `Linked ${v}`);
+      return goalAct(() => relinkGoals(v, (goals) => [...goals, g.id]), `Linked ${v}`);
     }
     case "unlink-decision": {
-      const goals = (S.list.find((x) => x.id === id)?.goals || []).filter((x) => x !== S.goal.id);
-      return goalAct(() => api("PATCH", `/api/decisions/${id}`, { goals }), `Unlinked ${id}`);
+      const gid = S.goal.id;
+      return goalAct(() => relinkGoals(id, (goals) => goals.filter((x) => x !== gid)), `Unlinked ${id}`);
     }
     case "remove-dep": return setDependencies(d.depends_on.filter((x) => x.decision !== id), "Dependency removed");
     case "decide-anyway": {

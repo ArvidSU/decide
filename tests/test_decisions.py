@@ -7343,6 +7343,22 @@ class SidebarTagFilterTest(unittest.TestCase):
         self.assertEqual(shown(["a"], ["b"]), [["a"]])  # excluding wins
 
 
+@unittest.skipUnless(__import__("shutil").which("node"), "needs node to run the GUI's goal links")
+class GoalLinkTest(unittest.TestCase):
+    """Linking and unlinking from a goal's page, run in node: cut out of app.js."""
+
+    def test_keeps_the_other_goals_of_a_decision_the_sidebar_does_not_list(self):
+        with open(os.path.join(ROOT, "decisions/static/app.js"), encoding="utf-8") as f:
+            js = f.read()
+        fn = re.search(r"^async function relinkGoals\(.*?^\}$", js, re.M | re.S).group(0)
+        script = f"""const S = {{ list: [] }}, sent = [];
+const api = async (method, path, body) => method === "GET" ? {{ goals: [{{ goal: "G-3" }}, {{ goal: "G-4" }}] }} : sent.push([method, path, body]);
+{fn}
+relinkGoals("D-2", (goals) => goals.filter((g) => g !== "G-3")).then(() => console.log(JSON.stringify(sent)));"""
+        res = subprocess.run(["node", "-e", script], capture_output=True, text=True, check=True)
+        self.assertEqual(json.loads(res.stdout), [["PATCH", "/api/decisions/D-2", {"goals": ["G-4"]}]])
+
+
 @unittest.skipUnless(__import__("shutil").which("node"), "needs node to run the GUI's history text")
 class IssueHistoryTest(unittest.TestCase):
     """What an `issues` change reads as in the history, run in node: cut out of app.js."""
