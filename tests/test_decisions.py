@@ -2374,6 +2374,48 @@ class DecisionsTest(unittest.TestCase):
         self.assertEqual([x["session_id"] for x in json.loads(run("sessions", "--json").stdout)], ["sess-o", "sess-s"])
         self.assertNotEqual(run("session", "nope").returncode, 0)
 
+    def test_a_session_waits_on_the_user_for_what_the_inbox_does(self):
+        resume = {"session_id": "sess-w", "agent": "claude-code", "machine": "mb", "cwd": self.tmp}
+        up = self.create()["id"]
+        down = self.create(resume=resume, depends_on=[up])["id"]
+        s = self.call("GET", "/api/sessions/sess-w")
+        # Locked: not the user's yet, until what it depends on is decided.
+        self.assertEqual((s["state"], s["now"][0]["activity"], s["now"][0]["waiting_on"]), ("waiting", "waiting", [up]))
+        env = os.environ | {"DECISIONS_URL": self.base, "PYTHONPATH": ROOT}
+        shown = lambda: subprocess.run([sys.executable, "-m", "decisions", "session", "sess-w"], env=env,
+                                       capture_output=True, text=True, timeout=30).stdout
+        self.assertIn(f"locked until {up} is decided", shown())
+        self.call("POST", f"/api/decisions/{up}/resolve", {"selected": ["1"]}, actor="me")
+        s = self.call("GET", "/api/sessions/sess-w")
+        self.assertEqual((s["state"], s["now"][0]["id"]), ("asks_you", down))
+
+        gid = self.goal("Keep it up", kind="standard")["id"]
+        proof = self.call("PUT", f"/api/goals/{gid}/proof", {"success": "x", "command": "true", "machine": "mb",
+                                                             "steward": resume}, expect=200)["proof"]
+        asks = lambda: (lambda g: (g["asks"], g["activity"]))(self.call("GET", "/api/sessions/sess-w")["goals"][0])
+        self.assertEqual(asks(), ("agree", "asks_you"))
+        self.call("POST", f"/api/goals/{gid}/proof/agree", {"hash": proof["hash"]}, actor="me")
+        self.assertEqual(asks(), (None, "to_wake"))
+        seq = self.call("GET", "/api/sessions/sess-w")["goals"][0]["resume_state"]["trigger_seq"]
+        self.call("POST", f"/api/goals/{gid}/resume-events", {"status": "manual", "trigger_seq": seq}, actor="me",
+                  expect=201)
+        self.assertEqual(asks(), (None, "open"))
+        self.call("POST", f"/api/goals/{gid}/pause",
+                  {"until": (datetime.now(timezone.utc) + timedelta(days=3)).isoformat(), "reason": "moving"}, expect=201)
+        self.assertEqual(asks(), ("pause", "asks_you"))
+        self.assertIn("waits for the user to agree to a pause", shown())
+
+    def test_a_session_appointed_as_steward_is_to_be_started_not_resumed(self):
+        gid = self.goal("Ship it")["id"]
+        sid = self.call("POST", f"/api/goals/{gid}/steward/appoint",
+                        {"agent": "claude-code", "machine": "mb", "cwd": self.tmp}, actor="me",
+                        expect=201)["steward"]["session_id"]
+        env = os.environ | {"DECISIONS_URL": self.base, "PYTHONPATH": ROOT}
+        run = lambda *a: subprocess.run([sys.executable, "-m", "decisions", *a], env=env, capture_output=True,
+                                        text=True, timeout=30)
+        self.assertIn("to be started: the user appointed it", run("session", sid).stdout)
+        self.assertIn("`decide sessions` lists those", run("session", sid[:8]).stderr)
+
     # ---------------------------------------------------------------- waits
 
     def test_a_wait_holds_each_outcome_and_wakes_the_session_once(self):
@@ -4872,6 +4914,10 @@ class DecisionsTest(unittest.TestCase):
         resumed("finished")
         fail()
         self.assertEqual((state()["status"], state()["failures"]), ("capped", 4))
+        sid = self.call("GET", f"/api/goals/{gid}")["steward"]["session_id"]
+        shown = subprocess.run([sys.executable, "-m", "decisions", "session", sid], capture_output=True, text=True,
+                               env=os.environ | {"DECISIONS_URL": self.base, "PYTHONPATH": ROOT}, timeout=30).stdout
+        self.assertIn(f"not resumed: the proof failed 4 times in a row (`decide resume {gid}`", shown)
         # You can have it resumed anyway: then it's due, capped or not, until the resumer reports in.
         self.call("POST", f"/api/goals/{gid}/resume-events", {"status": "requested", "note": "look at it"}, actor="me",
                   expect=201)

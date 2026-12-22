@@ -1815,12 +1815,21 @@ def _session_activity(x: dict) -> str:
     window = (st.get("detail") or {}).get("window")
     where = f"in {window['client']}, pid {window['pid']}" if window else "in the background"
     left = [y for y in x.get("subjects", []) if y not in x.get("settled", [])] if x["activity"] == "waiting" else []
+    appointed = st.get("trigger") == "steward.appointed"  # a new session, that the resumer starts
+    if x["activity"] == "waiting" and x.get("waiting_on"):
+        return f"locked until {', '.join(x['waiting_on'])} {'are' if len(x['waiting_on']) > 1 else 'is'} decided"
+    if st.get("status") == "capped":
+        return (f"not resumed: the proof failed {st['failures']} times in a row (`decide resume {x['id']}` resumes "
+                "it anyway)")
     return {"working": f"the session is working on it {where} (resumed {_until(st.get('since') or '')})"
                        + ("; it waits for the user's answer there" if (st.get("progress") or {}).get("asks_you") else ""),
-            "to_wake": "to be resumed with the news" + (f": waits, {st['detail']['reason']}"
+            "to_wake": ("to be started: the user appointed it" if appointed else "to be resumed with the news") + (f": waits, {st['detail']['reason']}"
                                                          if st.get("status") == "waiting" and (st.get("detail") or {}).get("reason") else ""),
-            "failed": "resuming the session failed" + (f": {st['detail']['error']}" if (st.get("detail") or {}).get("error") else ""),
-            "asks_you": "waits for the user" + (", high priority" if x.get("priority") == "high" else "")
+            "failed": ("starting" if appointed else "resuming") + " the session failed" + (f": {st['detail']['error']}" if (st.get("detail") or {}).get("error") else ""),
+            "asks_you": "waits for the user" + {"agree": " to agree to the proof", "judge": " to give a verdict",
+                                                "rerun": " to run the proof again: it never reported back",
+                                                "pause": " to agree to a pause"}.get(x.get("asks"), "")
+                        + (", high priority" if x.get("priority") == "high" else "")
                         + (f", due {_until(x['due_at'])}" if x.get("due_at") else ""),
             "waiting": "resumes once " + ", ".join(left) + f" {'are' if len(left) > 1 else 'is'} settled",
             "open": "the agent works toward it"}.get(x["activity"], x["activity"])

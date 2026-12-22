@@ -1032,7 +1032,9 @@ const SESSION_STATE = {
 };
 // Waits have no page of their own: their chip doesn't link anywhere.
 const subjectChip = (id, title) => id.startsWith("W-") ? `<span class="chip ref" title="${esc(title || "")}">${esc(id)}</span>` : refChip(id, title);
-const sessionBadge = (state) => `<span class="badge session-state ${SESSION_STATE[state].cls}">${SESSION_STATE[state].label}</span>`;
+// `x`: what has that state. A session the user appointed that hasn't started is started, not resumed.
+const sessionStateLabel = (state, x) => state === "to_wake" && x?.resume_state?.trigger === "steward.appointed" ? "To be started" : SESSION_STATE[state].label;
+const sessionBadge = (state, x) => `<span class="badge session-state ${SESSION_STATE[state].cls}">${sessionStateLabel(state, x)}</span>`;
 
 async function loadSession(sid) {
   const s = await api("GET", `/api/sessions/${encodeURIComponent(sid)}`);
@@ -1047,14 +1049,16 @@ async function loadSession(sid) {
 // What one thing the session left here means for it now, in a sentence.
 function sessionNowText(x, agent) {
   const st = x.resume_state || {};
+  const born = st.trigger === "steward.appointed";  // a new session, that the resumer starts
   switch (x.activity) {
-    case "working": return `The ${agent} session is working on it, resumed <span title="${esc(fullTime(st.since))}">${ago(st.since)}</span>.${whereText(st)}${progressHtml(st)}`;
-    case "to_wake": return st.status === "waiting" ? waitingText(st, agent).text : `To be resumed with the news (${esc(st.trigger || "")}).${requestedText(st)}`;
-    case "failed": return st.status === "capped" ? "The proof failed too many times in a row to resume it again." : `Resuming it failed <span title="${esc(fullTime(st.since))}">${ago(st.since)}</span>${st.detail?.error ? `: ${esc(st.detail.error)}` : ""}.`;
+    case "working": return `The ${agent} session is working on it, ${born ? "started" : "resumed"} <span title="${esc(fullTime(st.since))}">${ago(st.since)}</span>.${whereText(st)}${progressHtml(st)}`;
+    case "to_wake": return st.status === "waiting" ? waitingText(st, agent).text : `${born ? "To be started: you appointed it." : `To be resumed with the news (${esc(st.trigger || "")}).`}${requestedText(st)}`;
+    case "failed": return st.status === "capped" ? "The proof failed too many times in a row to resume it again." : `${born ? "Starting" : "Resuming"} it failed <span title="${esc(fullTime(st.since))}">${ago(st.since)}</span>${st.detail?.error ? `: ${esc(st.detail.error)}` : ""}.`;
     case "asks_you":
       if (x.kind === "decision") return `Open, for you to decide${isHigh(x) ? ", high priority" : ""}${x.due_at ? `, due in ${esc(until(x.due_at))}` : ""}.`;
-      return x.proof.agreed ? "Its result waits for your verdict." : "Its proof waits for you to agree to it.";
-    case "waiting": return `Resumes once ${subjectLinks(x.subjects.filter((y) => !x.settled.includes(y)))} ${x.subjects.length - x.settled.length > 1 ? "are" : "is"} settled too (${x.settled.length} of ${x.subjects.length}).`;
+      return { agree: "Its proof waits for you to agree to it.", judge: "Its result waits for your verdict.",
+               rerun: "Its proof never reported back: run it again.", pause: "An agent asks you to pause it." }[x.asks];
+    case "waiting": return x.waiting_on?.length ? `Locked until ${subjectLinks(x.waiting_on)} ${x.waiting_on.length > 1 ? "are" : "is"} decided.` : `Resumes once ${subjectLinks(x.subjects.filter((y) => !x.settled.includes(y)))} ${x.subjects.length - x.settled.length > 1 ? "are" : "is"} settled too (${x.settled.length} of ${x.subjects.length}).`;
     case "open": return "The agent works toward it.";
   }
   return "";
@@ -1108,11 +1112,13 @@ function renderSession() {
   const s = S.session, r = s.session, agent = esc(r.agent || "agent");
   const st = SESSION_STATE[s.state];
   const lead = s.now[0];
+  // One you appointed that hasn't started yet: there's no conversation to resume.
+  const unborn = s.goals.some((g) => g.resume_state?.trigger === "steward.appointed" && g.resume_state.status !== "finished");
   const headline = lead ? `${subjectChip(lead.id, lead.title)} ${sessionNowText(lead, agent)}` : s.decisions.length + s.goals.length + s.waits.length
     ? "Everything it asked is settled, and it has heard about it." : "It has only sent feedback.";
   const rs = S.sessionResumer;
   const row = (x) => `<tr><td class="nowrap">${subjectChip(x.id, x.title)}</td><td>${esc(x.title || `Resume once ${x.subjects.join(", ")} ${x.subjects.length > 1 ? "are" : "is"} settled`)}</td>
-    <td class="nowrap">${x.activity ? sessionBadge(x.activity) : `<span class="badge status ${esc(x.status)}">${esc(x.status)}</span>`}</td>
+    <td class="nowrap">${x.activity ? sessionBadge(x.activity, x) : `<span class="badge status ${esc(x.status)}">${esc(x.status)}</span>`}</td>
     <td class="muted">${x.activity ? sessionNowText(x, agent) + sessionAgain(x) : x.outcome?.length ? esc(x.outcome.join(", ")) : ""}</td></tr>`;
   const settled = [...s.decisions.map((x) => ({ ...x, kind: "decision" })), ...s.goals.map((x) => ({ ...x, kind: "goal" })),
                    ...s.waits.map((x) => ({ ...x, kind: "wait" }))]
@@ -1121,7 +1127,7 @@ function renderSession() {
   const scroll = main.querySelector(".session-page") ? main.scrollTop : 0;
   main.innerHTML = `<div class="page narrow session-page">
     <nav class="crumbs" aria-label="Breadcrumb"><a href="/sessions" data-nav class="muted">Sessions</a>${icon("chevron", 14)}<span class="mono">${esc(s.session_id.slice(0, 8))}</span></nav>
-    <div class="d-top"><h1 class="d-title">${agent} session${r.machine ? ` on ${esc(r.machine)}` : ""}</h1>${sessionBadge(s.state)}</div>
+    <div class="d-top"><h1 class="d-title">${agent} session${r.machine ? ` on ${esc(r.machine)}` : ""}</h1>${sessionBadge(s.state, lead)}</div>
     <div class="status-row">
       <span class="item"><code title="Session id">${esc(s.session_id)}</code></span>
       ${r.cwd ? `<span class="item muted">${icon("terminal", 14)}<code>${esc(homeDir(r.cwd))}</code></span>` : ""}
@@ -1130,9 +1136,9 @@ function renderSession() {
       <span class="item muted" title="${esc(fullTime(s.last_at))}">last activity ${ago(s.last_at)}</span>
     </div>
     <div class="callout ${s.state === "failed" ? "bad" : s.state === "idle" ? "ok" : ["to_wake", "asks_you"].includes(s.state) ? "warn" : ""}">${icon(st.ic, 18)}
-      <div class="callout-main"><div><strong class="c-title">${st.label}</strong> <span class="muted">· ${headline}</span></div>
+      <div class="callout-main"><div><strong class="c-title">${sessionStateLabel(s.state, lead)}</strong> <span class="muted">· ${headline}</span></div>
         <div class="small">${rs ? `Resumer on ${esc(r.machine)}: ${resumerState(rs, "")}` : ""} · permissions: ${runLeashHtml(r, lead?.resume_state)}</div></div>
-      ${s.state === "working" ? "" : `<div class="callout-actions"><button class="btn small" data-action="copy-session-resume">${icon("terminal", 14)}${r.resume_command ? "Copy resume command" : "Copy session ID"}</button></div>`}</div>
+      ${s.state === "working" || unborn ? "" : `<div class="callout-actions"><button class="btn small" data-action="copy-session-resume">${icon("terminal", 14)}${r.resume_command ? "Copy resume command" : "Copy session ID"}</button></div>`}</div>
     <div class="session-stats">
       <div><span>Decisions</span><strong>${s.decisions.length}</strong></div>
       <div><span>Goals</span><strong>${s.goals.length}</strong></div>
@@ -1169,7 +1175,7 @@ async function renderSessions() {
       ${list.map((x) => `<tr data-href="${sessionPath(x.session_id)}">
         <td><a href="${sessionPath(x.session_id)}" data-nav>${esc(x.session.agent || "agent")} on ${esc(x.session.machine || "?")}</a>
           <div class="muted small mono">${esc(x.session_id.slice(0, 8))}${x.session.cwd ? ` · ${esc(homeDir(x.session.cwd))}` : ""}</div></td>
-        <td class="nowrap">${sessionBadge(x.state)}</td>
+        <td class="nowrap">${sessionBadge(x.state, x.now[0])}</td>
         <td>${x.now.map((y) => subjectChip(y.id, y.title)).join(" ") || `<span class="muted">—</span>`}</td>
         <td class="muted">${x.resumes}×</td>
         <td class="nowrap muted" title="${esc(fullTime(x.last_at))}">${ago(x.last_at)}</td></tr>`).join("")}

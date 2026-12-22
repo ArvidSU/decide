@@ -1173,6 +1173,12 @@ def _appointment(body: dict) -> dict:
     return _resume(target | {"session_id": str(uuid.uuid4())}) | {"appointed": True}
 
 
+def _proved(proof: dict) -> bool:
+    """Whether the proof as it stands passed: a run of an earlier version says nothing about this one."""
+    run = proof["run"]
+    return bool(run and run["status"] == "passed" and run["hash"] == proof["hash"])
+
+
 def _as_appointed(gid: str, old: dict, steward: dict) -> dict:
     """What's recorded when the session the user appointed records itself: where it works and what it may do stay as
     the user set them, since nobody watches it. It can give itself less; more is a new appointment."""
@@ -2482,7 +2488,7 @@ class Store:
                         "verdict_since": (p["run"]["since"] if p["run"] and p["run"]["status"] == "ran"
                                           else p["ready"]["at"]) if p["awaiting_verdict"] else None,
                         # A run of an earlier version says nothing about this one.
-                        "proved": bool(p["run"] and p["run"]["status"] == "passed" and p["run"]["hash"] == p["hash"]),
+                        "proved": _proved(p),
                         "run": p["run"] and p["run"]["status"]},
                     # Who hears what happens to it, and where waking them stands. None: nobody.
                     "steward": steward and {"agent": steward["agent"], "machine": steward["machine"],
@@ -4320,17 +4326,26 @@ class Store:
                               "priority": row["priority"], "due_at": row["due_at"], "created_at": row["created_at"],
                               "updated_at": row["updated_at"], "outcome": self._outcome(row),
                               "options": self._option_labels(row["id"]), "resume_state": wake,
-                              "activity": self._activity("decision", open_, wake, "decide" if open_ else None)})
+                              "waiting_on": (locked := self._open_upstreams(row["id"]) if open_ else []),
+                              # A locked decision isn't for the user yet: it waits for the ones it depends on.
+                              "activity": "waiting" if locked and self._activity("wait", True, wake, None) == "waiting"
+                              else self._activity("decision", open_, wake, "decide" if open_ else None)})
         for row in rows.get("goals", []):
             p = self._proof_view(row["id"], row)
             wake = self._steward_state(row["id"], row, p)
             active = row["status"] == "active"
-            ask = active and p and ("agree" if not p["agreed"] else "verdict" if p["awaiting_verdict"] else None)
+            # What the goal waits on the user for, as the GUI's inbox has it (`proofWaiting`). A wrong proof is the
+            # agent's to propose anew; a run that never reported back is the user's to run again.
+            ask = None
+            if active and p:
+                ask = ("judge" if p["awaiting_verdict"] else (None if p["wrong_proof"] else "agree") if not p["agreed"]
+                       else "rerun" if p["ready"] and not p["busy"] and not _proved(p)
+                       else "pause" if row["kind"] == "standard" and self._pause(row).get("asked") else None)
             goals.append({"id": row["id"], "space": row["space"], "title": row["title"], "status": row["status"],
                           "created_at": row["created_at"], "updated_at": row["updated_at"],
                           "proof": p and {"agreed": p["agreed"], "awaiting_verdict": p["awaiting_verdict"],
                                           "busy": p["busy"], "run": p["run"] and p["run"]["status"]},
-                          "resume_state": wake, "activity": self._activity("goal", active, wake, ask or None)})
+                          "asks": ask, "resume_state": wake, "activity": self._activity("goal", active, wake, ask)})
         for row in rows.get("waits", []):
             wake = self._wait_resume_state(row)
             waits.append(self._wait_brief(row) | {"space": row["space"], "created_at": row["created_at"],
@@ -4378,7 +4393,7 @@ class Store:
             rows = self._session_rows(sid, scope).get(sid)
             if not rows:
                 raise ApiError(404, f"no session {sid} here: it asked no decision, tends no goal, made no wait and "
-                                    "sent no feedback")
+                                    "sent no feedback. `decide sessions` lists those that did, with their full ids")
             return self._session_dict(sid, rows, history, scope)
 
     def sessions(self, scope: Scope = ALL, limit: int = 100) -> list[dict]:
