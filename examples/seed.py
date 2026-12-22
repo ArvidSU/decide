@@ -8,6 +8,7 @@ import json
 import os
 import socket
 import urllib.request
+from datetime import datetime, timedelta, timezone
 
 BASE = os.environ.get("DECISIONS_URL", "http://127.0.0.1:8787").rstrip("/")
 TOKEN = os.environ.get("DECISIONS_TOKEN", "")
@@ -96,6 +97,7 @@ decision({
     "attributes": {"async": {"label": "Async API", "type": "boolean"}, "stars_k": {"label": "GitHub stars", "type": "number", "unit": "k", "better": "higher"}},
     "options": [{"label": "redis-py", "attributes": {"async": True, "stars_k": 13}},
                 {"label": "valkey-py", "attributes": {"async": True, "stars_k": 1}}],
+    "fallback": {"option": "1", "note": "Swapping later is a day's work"},
 })
 
 # Waiting on you, with an attribute you asked for, your own option, and a session to resume when you decide.
@@ -104,6 +106,7 @@ sprint = decision({
     "context": "Backlog triage from LIN-412. Capacity is about 8 engineer-days.\n\n- Effort is in engineer-days\n"
                "- Impact is a 1–5 estimate from support tickets",
     "max_select": None, "goals": [enterprise], "tags": ["planning"],
+    "priority": "high", "fallback": {"note": "The team stays on bug fixes until you pick"},
     "links": [{"title": "LIN-412", "url": "https://linear.app/acme/issue/LIN-412"},
               {"title": "#product thread", "url": "https://acme.slack.com/archives/C1/p1"}],
     "attributes": {"effort": {"type": "number", "unit": "days", "better": "lower"},
@@ -143,9 +146,9 @@ tenancy = decision({
 resolve(tenancy, ["2"], "Cheapest, and Postgres does the work")
 call("PATCH", f"/api/goals/{platform}", {"status": "abandoned", "note": "Two customers require data residency in their own country"}, ME)
 
-# Nobody answered in time.
+# Nobody answered in time: the server's next sweep, within seconds, closes it.
 call("PATCH", f"/api/decisions/{decision({'title': 'Squash or merge commits on main?', 'tags': ['housekeeping'], 'options': [{'label': 'Squash'}, {'label': 'Merge'}]})}",
-     {"due_at": "2020-01-01T00:00:00Z", "due_reason": "The repository's merge settings are locked for the release then"})
+     {"due_at": (datetime.now(timezone.utc) - timedelta(hours=1)).isoformat(), "due_reason": "The repository's merge settings are locked for the release then"})
 
 # Not about work at all, with images: the card view.
 img = "https://images.unsplash.com/photo-{}?w=600&q=70".format
