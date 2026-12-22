@@ -364,8 +364,12 @@ def cmd_skill_show(args):
 
 def cmd_create(args):
     if args.json:
-        raw = sys.stdin.read() if args.json == "-" else open(args.json).read()
-        body = json.loads(raw)
+        try:
+            body = json.loads(sys.stdin.read() if args.json == "-" else open(args.json).read())
+        except (OSError, ValueError) as exc:
+            sys.exit(f"error: --json {args.json}: {exc}. Give it a file holding the request body as JSON")
+        if not isinstance(body, dict):
+            sys.exit(f"error: --json {args.json}: the body is a JSON object, like {{\"title\": …, \"options\": […]}}")
     else:
         if not args.title:
             sys.exit("error: --title (or --json) is required")
@@ -388,7 +392,7 @@ def cmd_create(args):
     if args.webhook:
         body.setdefault("webhooks", []).append({"url": args.webhook, **({"require_ack": True} if args.require_ack else {})})
     if args.meta:
-        body.setdefault("metadata", {}).update(dict(m.split("=", 1) for m in args.meta))
+        body.setdefault("metadata", {}).update(args.meta)
     _importance(args, body)
     if args.goal:
         body["goals"] = [*body.get("goals", []), *args.goal]
@@ -3984,7 +3988,7 @@ def _main(argv):
     s.add_argument("--space", help="space to create it in (default: the token's space, or DECISIONS_SPACE)")
     s.add_argument("--webhook", help="webhook URL to notify")
     s.add_argument("--require-ack", action="store_true", help="re-fire webhook until acked")
-    s.add_argument("--meta", action="append", help="metadata key=value (repeatable)")
+    s.add_argument("--meta", action=_KeyValue, metavar="KEY=VALUE", help="metadata key=value (repeatable)")
     _importance_flags(s, "best-before: when an answer stops being useful, and the undecided decision expires: 36h, 2d, "
                          "1w, or an ISO timestamp. Needs --due-reason. Not for urgency: that's --priority high (default: "
                          "the space's deadline_days, normally 4 days; none for high priority)")

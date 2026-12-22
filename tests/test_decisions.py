@@ -5246,6 +5246,23 @@ time.sleep(1.5)
         self.assertEqual(get(b)["status"], "cancelled")
         self.assertTrue(self.call("GET", "/api/events/verify")["ok"])
 
+    def test_cli_create_says_what_is_wrong_with_its_input(self):
+        env = os.environ | {"DECISIONS_URL": self.base, "PYTHONPATH": ROOT}
+        run = lambda *a: subprocess.run([sys.executable, "-m", "decisions", "create", "--no-resume", *a], env=env,
+                                        cwd=self.tmp, capture_output=True, text=True)
+        with open(os.path.join(self.tmp, "bad.json"), "w") as f:
+            f.write('{"title":')
+        with open(os.path.join(self.tmp, "list.json"), "w") as f:
+            f.write("[1]")
+        for args, says in ((("--json", "missing.json"), "No such file"), (("--json", "bad.json"), "request body as JSON"),
+                           (("--json", "list.json"), "JSON object"), (("--title", "t", "--meta", "x"), "takes KEY=VALUE")):
+            out = run(*args)
+            self.assertNotEqual(out.returncode, 0)
+            self.assertIn(says, out.stderr)
+            self.assertNotIn("Traceback", out.stderr)
+        out = run("--title", "t", "--meta", "a=1=2", "-q")
+        self.assertEqual(self.call("GET", f"/api/decisions/{out.stdout.strip()}")["metadata"], {"a": "1=2"})
+
     def test_cli_goal_issue(self):
         env = os.environ | {"DECISIONS_URL": self.base, "PYTHONPATH": ROOT}
         run = lambda *a: subprocess.run([sys.executable, "-m", "decisions", *a], env=env, cwd=self.tmp,
