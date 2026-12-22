@@ -226,7 +226,7 @@ def _summary(d: dict) -> str:
     if d.get("resolution"):
         r = d["resolution"]
         chosen = ", ".join(f"{s}: {by_id[s]['label']}" if s in by_id else s for s in r["selected"])
-        lines.append(f"  decided: {chosen}" + (f"  — {r['note']}" if r.get("note") else ""))
+        lines.append(f"  decided: {chosen or 'nothing'}" + (f"  — {r['note']}" if r.get("note") else ""))
     elif d["status"] == "cancelled" and d.get("closed"):
         x = d["closed"]
         lines.append(f"  cancelled by {x['by']} {_until(x['at'])} ({x['at']})" + (f"  — {x['note']}" if x["note"] else ""))

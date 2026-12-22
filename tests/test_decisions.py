@@ -726,6 +726,15 @@ class DecisionsTest(unittest.TestCase):
         self.call("PATCH", f"/api/decisions/{d['id']}", {"links": 7}, expect=400)
         self.call("GET", "/api/decisions?limit=abc", expect=400)
 
+    def test_deciding_on_nothing_says_so(self):
+        did = self.create(min_select=0)["id"]
+        self.call("POST", f"/api/decisions/{did}/resolve", {"selected": []}, expect=200)
+        env = os.environ | {"DECISIONS_URL": self.base, "PYTHONPATH": ROOT}
+        run = lambda *a: subprocess.run([sys.executable, "-m", "decisions", "get", did, *a], env=env, cwd=self.tmp,
+                                        capture_output=True, text=True).stdout
+        self.assertIn("decided: nothing", run())
+        self.assertIn("**Decided:** nothing — by", run("--markdown"))
+
     def test_resolve_can_silence_listeners(self):
         mine, everyone = Receiver(), Receiver()
         self.call("POST", "/api/webhooks", {"url": everyone.url}, expect=201)

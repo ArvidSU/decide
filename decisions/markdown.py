@@ -90,7 +90,7 @@ def decision_markdown(d: dict, include=FIELDS) -> str:
     res = d["resolution"] if has("outcome") else None
     if res:
         chosen = ", ".join(f"**{by_id[s]['label']}**" if s in by_id else f"`{s}`" for s in res["selected"])
-        lines.append(f"**Decided:** {chosen} — by {res['resolved_by']} at {res['resolved_at'][:16].replace('T', ' ')} UTC")
+        lines.append(f"**Decided:** {chosen or 'nothing'} — by {res['resolved_by']} at {res['resolved_at'][:16].replace('T', ' ')} UTC")
         if res.get("note"):
             lines += ["", f"> {res['note']}"]
         lines.append("")
