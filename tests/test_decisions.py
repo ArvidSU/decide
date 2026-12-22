@@ -325,6 +325,22 @@ class DecisionsTest(unittest.TestCase):
         self.assertTrue(rx.wait_for(1))
         self.assertIn("diff", json.loads(rx.received[0][1])["event"]["data"])
 
+    def test_the_gui_offers_every_decision_and_goal_event_and_words_webhook_history(self):
+        from decisions import store
+        with open(os.path.join(ROOT, "decisions/store.py"), encoding="utf-8") as f:
+            source = f.read()
+        # Every event about a decision or goal: a delivery about anything else wouldn't say what it's about.
+        families = "decision|attributes|options?|dependency|goal|steward|proof|resume|standard"
+        emitted = set(re.findall(rf'"((?:{families})\.[a-z_]+)"', source))
+        emitted |= set(store.CONDITION_EVENTS) | {f"proof.{k}" for k in store.PROOF_RUN_EVENTS}
+        emitted |= {f"resume.{k}" for k in store.Store.RESUME_EVENTS}
+        with open(os.path.join(ROOT, "decisions/static/app.js"), encoding="utf-8") as f:
+            app = f.read()
+        picker = app[app.index("const HOOK_EVENTS"):app.index("async function renderSettings")]
+        self.assertEqual(emitted - set(re.findall(r'"([a-z]+\.[a-z_]+)":', picker)), set())
+        for kind in ("created", "updated", "deleted", "acked", "redelivered"):
+            self.assertIn(f'case "webhook.{kind}":', app)
+
     def test_global_webhook_and_event_filter(self):
         rx = Receiver()
         self.call("POST", "/api/webhooks", {"url": rx.url, "events": ["decision.*"]}, expect=201)

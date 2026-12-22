@@ -1179,14 +1179,17 @@ async function renderSessions() {
   </div>`;
 }
 
-// Event types a global webhook can subscribe to, grouped and described.
+// Event types a global webhook can subscribe to, grouped and described: all those about a decision or a goal.
+// Events about a wait, feedback, space or token aren't offered: their delivery wouldn't say which one.
 const HOOK_EVENTS = {
   "Outcome": { "decision.resolved": "Decided", "decision.expired": "Expired undecided", "decision.cancelled": "Cancelled", "decision.reopened": "Reopened" },
-  "Activity": { "decision.created": "Created", "decision.updated": "Edited or deadline moved", "decision.reminded": "Still undecided: high priority reminder", "decision.told": "Commented for the agent", "attributes.requested": "Attributes requested", "attributes.request_cancelled": "Attribute request withdrawn" },
+  "Activity": { "decision.created": "Created", "decision.updated": "Edited or deadline moved", "decision.reminded": "Still undecided: high priority reminder", "decision.told": "Commented for the agent", "decision.commented": "Comment only, nobody told", "attributes.requested": "Attributes requested", "attributes.request_cancelled": "Attribute request withdrawn" },
   "Options": { "options.added": "Options added", "options.suggested": "Options suggested", "options.updated": "Options updated", "options.excluded": "Options ruled out", "options.included": "Options restored", "option.removed": "Option removed" },
   "Dependencies": { "decision.unblocked": "Unlocked: what it waited on is settled", "dependency.changed": "Something it depends on changed", "dependency.edited": "Something it depends on was edited while open" },
-  "Goals": { "goal.created": "Goal created", "goal.updated": "Goal edited", "goal.achieved": "Goal achieved", "goal.abandoned": "Goal abandoned", "goal.reactivated": "Goal active again", "goal.told": "Commented for the agent", "steward.appointed": "Steward appointed", "steward.set": "A session took the goal on", "steward.removed": "Steward removed" },
-  "Proof": { "proof.proposed": "Proof proposed", "proof.changed": "Proof changed", "proof.agreed": "Proof agreed on", "proof.ready": "Flagged as achieved", "proof.requested": "Proof asked for", "proof.ran": "Result waiting for a verdict", "proof.passed": "Proof passed", "proof.failed": "Proof failed" },
+  "Goals": { "goal.created": "Goal created", "goal.updated": "Goal edited", "goal.achieved": "Goal achieved", "goal.abandoned": "Goal abandoned", "goal.reactivated": "Goal active again", "goal.retired": "Standard retired", "goal.told": "Commented for the agent", "goal.commented": "Comment only, nobody told", "steward.appointed": "Steward appointed", "steward.set": "A session took the goal on", "steward.updated": "Steward's session updated", "steward.removed": "Steward removed" },
+  "Proof": { "proof.proposed": "Proof proposed", "proof.changed": "Proof changed", "proof.retargeted": "Where it runs or what it starts changed", "proof.removed": "Proof removed", "proof.agreed": "Proof agreed on", "proof.ready": "Flagged as achieved", "proof.not_ready": "Flag taken back", "proof.started": "Proof started running", "proof.requested": "Proof asked for", "proof.ran": "Result waiting for a verdict", "proof.passed": "Proof passed", "proof.failed": "Proof failed" },
+  "Standards": { "standard.breached": "Breached", "standard.notice": "Notice", "standard.holding": "Holding", "standard.unchecked": "Unchecked", "standard.started": "Session started for it", "standard.start_failed": "Session couldn't start", "standard.start_waits": "Session waiting for its hours", "standard.session_ended": "Session ended", "standard.pause_asked": "Pause asked for", "standard.paused": "Paused", "standard.pause_declined": "Pause declined", "standard.unpaused": "Pause ended" },
+  "Agent sessions": { "resume.requested": "Resume asked for", "resume.started": "Resume started", "resume.queued": "Queued in the open session", "resume.waiting": "Resume held off", "resume.skipped": "Left to the live session", "resume.finished": "Resumed", "resume.manual": "Resumed by hand", "resume.failed": "Resume failed" },
 };
 
 async function renderSettings() {
@@ -1208,7 +1211,7 @@ async function renderSettings() {
       </dl>
     </section>
     <section class="setting">
-      <header><h2>Global webhooks</h2><p>Receive events for every decision${S.space ? ` in <strong>${esc(S.space)}</strong>` : ""}, e.g. to notify Slack or sync another app. Agents set per-decision webhooks themselves.</p></header>
+      <header><h2>Global webhooks</h2><p>Receive events for every decision and goal${S.space ? ` in <strong>${esc(S.space)}</strong>` : ""}, e.g. to notify Slack or sync another app. Agents set per-decision webhooks themselves.</p></header>
       <div>
         <div class="panel">${webhookTable(global)}</div>
         <form class="hook-form panel" id="add-global-hook"><h3 class="form-title">Add a webhook</h3>
@@ -1386,14 +1389,14 @@ async function spacesChanged() {
 function webhookTable(hooks) {
   if (!hooks.length) return `<div class="muted small">No global webhooks yet.</div>`;
   const spaces = multiSpace() && hooks.some((h) => !h.decision_id);
-  return `<table class="plain"><tr><th>URL</th>${spaces ? "<th>Space</th>" : ""}<th>Events</th><th>Ack</th><th><span class="sr-only">Actions</span></th></tr>${hooks.map((h) => `
+  return `<div class="table-scroll"><table class="plain"><tr><th>URL</th>${spaces ? "<th>Space</th>" : ""}<th>Events</th><th>Ack</th><th><span class="sr-only">Actions</span></th></tr>${hooks.map((h) => `
     <tr><td class="mono">${esc(h.url)}${h.active ? "" : ` <span class="badge">Paused</span>`}</td>
     ${spaces ? `<td class="small">${h.space ? esc(h.space) : "all"}</td>` : ""}
     <td class="small">${esc(h.events.join(", "))}</td>
     <td>${h.require_ack === null ? "default" : h.require_ack ? "required" : "no"}</td>
     <td style="text-align:right;white-space:nowrap">
       <button class="btn small ghost" data-action="toggle-hook" data-id="${h.id}" data-active="${h.active}">${h.active ? "Pause" : "Resume"}</button>
-      <button class="btn small ghost danger" data-action="delete-hook" data-id="${h.id}">Delete</button></td></tr>`).join("")}</table>`;
+      <button class="btn small ghost danger" data-action="delete-hook" data-id="${h.id}">Delete</button></td></tr>`).join("")}</table></div>`;
 }
 
 // ------------------------------------------------------------------ decision page
@@ -2250,7 +2253,7 @@ const EVENT_ICONS = {
   "decision.created": "sparkle", "decision.updated": "pencil", "decision.resolved": "check", "decision.reopened": "rotate",
   "decision.cancelled": "ban", "decision.expired": "clock", "decision.reminded": "flag", "decision.commented": "message", "decision.told": "send", "options.added": "plus", "options.suggested": "plus", "options.updated": "pencil",
   "option.removed": "minus", "options.excluded": "x", "options.included": "undo", "attributes.requested": "help",
-  "attributes.request_cancelled": "ban", "webhook.acked": "check", "webhook.redelivered": "send",
+  "attributes.request_cancelled": "ban", "webhook.acked": "check", "webhook.redelivered": "send", "webhook.created": "webhook", "webhook.updated": "webhook", "webhook.deleted": "webhook",
   "decision.unblocked": "unlock", "dependency.changed": "link", "dependency.edited": "link", "resume.started": "play", "resume.queued": "clock", "resume.finished": "check", "resume.failed": "ban", "resume.skipped": "play", "resume.manual": "check", "resume.waiting": "clock", "resume.requested": "play",
 };
 const EVENT_TONE = { "decision.resolved": "resolved", "decision.expired": "bad", "resume.failed": "bad" };
@@ -2310,6 +2313,9 @@ function eventText(e, d = S.d) {
     case "resume.requested": return `asked for the agent session to be resumed again${x.note ? quote(x.note) : ""}`;
     case "webhook.acked": return `acknowledged a webhook delivery`;
     case "webhook.redelivered": return `re-fired a webhook delivery`;
+    case "webhook.created": return `added a webhook to <span class="mono">${esc(x.webhook.url)}</span>`;
+    case "webhook.updated": return x.changes.active === 0 ? "paused a webhook" : x.changes.active === 1 ? "resumed a webhook" : `edited a webhook's ${esc(Object.keys(x.changes).join(", "))}`;
+    case "webhook.deleted": return `removed the webhook to <span class="mono">${esc(x.webhook.url)}</span>`;
     default: return esc(e.type);
   }
 }
