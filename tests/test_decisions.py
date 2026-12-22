@@ -735,6 +735,11 @@ class DecisionsTest(unittest.TestCase):
         self.assertIn("decided: nothing", run())
         self.assertIn("**Decided:** nothing — by", run("--markdown"))
 
+    def test_a_tag_that_is_not_a_string_does_not_break_the_tag_filters(self):
+        self.create(tags=[1, {"a": 1}, None])
+        for path in ("/api/graph?tag=tech", "/api/insights?tag=tech", "/api/decisions?tag=tech"):
+            self.call("GET", path, expect=200)
+
     def test_resolve_can_silence_listeners(self):
         mine, everyone = Receiver(), Receiver()
         self.call("POST", "/api/webhooks", {"url": everyone.url}, expect=201)

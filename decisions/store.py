@@ -3481,7 +3481,8 @@ class Store:
         """Goals and decisions with any of `tags`. A decision also has the tags of the goals it's toward,
         so tagging goals is enough; a goal doesn't inherit from the goals it serves."""
         want = set(tags)
-        has = lambda row: bool(want & set(json.loads(row["tags"])))
+        # Tags are whatever list was given; one that isn't a string mustn't take the map down.
+        has = lambda row: bool(want & {str(t) for t in json.loads(row["tags"])})
         out = {g for g, r in goals.items() if has(r)} | {d for d, r in decisions.items() if has(r)}
         return out | {d for d, g in toward if g in out and g in goals}
 
