@@ -7408,7 +7408,6 @@ class IssueHistoryTest(unittest.TestCase):
             "renamed the issue A to <strong>A2</strong>", "reordered the issues"])
 
 
-
 @unittest.skipUnless(__import__("shutil").which("node"), "needs node to run the GUI's deadline default")
 class SpaceDeadlineGuiTest(unittest.TestCase):
     """The deadline the decision page offers is the one its space has, not the server's."""
