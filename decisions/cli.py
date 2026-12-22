@@ -651,7 +651,8 @@ def _importance_flags(p, due_help: str):
 
 
 def cmd_edit(args):
-    """Change a decision that already exists: its title, context, deadline, or the session resumed when it's decided."""
+    """Change a decision that already exists: its title, context, deadline, the goals it's a step toward, or the
+    session resumed when it's decided."""
     c = Client()
     path = f"/api/decisions/{args.id}"
     body = {}
@@ -686,6 +687,14 @@ def cmd_edit(args):
         body["depends_on"] = list(deps.values())
     if args.drop_visual:
         body["remove_visuals"] = [os.path.relpath(p) for p in args.drop_visual]
+    if args.goal or args.drop_goal:
+        goal_id = lambda raw: f"G-{int(re.sub(r'(?i)^g-?', '', raw))}" if re.fullmatch(r"(?i)(g-?)?\d+", raw) else raw
+        goals = [g["goal"] for g in c.call("GET", path)["goals"]]
+        for raw in args.drop_goal or []:
+            if goal_id(raw) not in goals:
+                sys.exit(f"error: {args.id} isn't linked to {raw}")
+            goals.remove(goal_id(raw))
+        body["goals"] = list(dict.fromkeys([*goals, *map(goal_id, args.goal or [])]))
     if args.no_resume:
         body["resume"] = None
     elif args.session:
@@ -706,8 +715,8 @@ def cmd_edit(args):
         body["resume"] = target
     if not body:
         sys.exit("error: nothing to change; give --title, --context, --option, --drop-option, --depends-on, "
-                 "--drop-depends-on, --priority, --due, --due-reason, --fallback, --fallback-note, --visual, "
-                 "--drop-visual, --cwd, --add-dir, --no-add-dirs, --permissions, --allow, --session or --no-resume. To change an option that's there, use `decide fill`")
+                 "--drop-depends-on, --goal, --drop-goal, --priority, --due, --due-reason, --fallback, "
+                 "--fallback-note, --visual, --drop-visual, --cwd, --add-dir, --no-add-dirs, --permissions, --allow, --session or --no-resume. To change an option that's there, use `decide fill`")
     print(_summary(c.call("PATCH", path, body)))
 
 
@@ -3764,9 +3773,9 @@ def _main(argv):
     s.set_defaults(fn=cmd_create)
 
     s = sub.add_parser("edit", help="change what a decision asks while it's open (title, context, options, what it "
-                                    "depends on, visuals), its priority, deadline, fallback or resume target. "
-                                    "Decisions that depend on it "
-                                    "are told what changed")
+                                    "depends on, visuals), its priority, deadline, fallback or resume target, and "
+                                    "at any time, decided or not, the goals it's a step toward (--goal, "
+                                    "--drop-goal). Decisions that depend on it are told what changed")
     s.add_argument("id")
     s.add_argument("--title")
     s.add_argument("--context")
@@ -3779,6 +3788,10 @@ def _main(argv):
     s.add_argument("--visual", action="append", metavar="PATH[=CAPTION]",
                    help="add an image or HTML page, or replace the one at the same path (repeatable)")
     s.add_argument("--drop-visual", action="append", metavar="PATH", help="remove a visual (repeatable)")
+    s.add_argument("--goal", action="append", metavar="G-N",
+                   help="link it to a goal it is or was a step toward, besides the ones it has (repeatable). Works on "
+                        "a decided or closed decision too, for a goal created after it")
+    s.add_argument("--drop-goal", action="append", metavar="G-N", help="unlink it from a goal (repeatable)")
     _importance_flags(s, "new deadline: 36h, 2d, 1w from now, or an ISO timestamp. A sooner one needs --due-reason")
     s.add_argument("--cwd", metavar="DIR", help="directory to resume the session in")
     s.add_argument("--add-dir", action="append", metavar="DIR",

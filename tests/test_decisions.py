@@ -4477,6 +4477,35 @@ time.sleep(1.5)
         self.assertEqual([i["key"] for i in self.call("GET", f"/api/decisions/{did}")["issues"]], ["GH-4"])
         self.assertNotEqual(run("issue", did, "LIN-1", "--remove").returncode, 0)
 
+    def test_decide_edit_links_a_decision_to_goals(self):
+        env = os.environ | {"DECISIONS_URL": self.base, "PYTHONPATH": ROOT, "DECISIONS_ACTOR": "agent"}
+        env.pop("CLAUDE_CODE_SESSION_ID", None)
+        run = lambda *a: subprocess.run([sys.executable, "-m", "decisions", *a], env=env, cwd=self.tmp,
+                                        capture_output=True, text=True, timeout=30)
+        goals = lambda: [g["goal"] for g in self.call("GET", f"/api/decisions/{did}")["goals"]]
+        g1, g2, g3 = (self.call("POST", "/api/goals", {"title": t})["id"] for t in ("Old", "Release", "Other"))
+        did = self.create(goals=[g1])["id"]
+        # A goal is often created after its decisions: a decided one is linked too, besides the goals it has.
+        self.call("POST", f"/api/decisions/{did}/cancel", {"note": "moot"})
+        out = run("edit", did, "--goal", g2, "--goal", g3.lower().replace("-", ""), "--goal", g1)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertIn(f"toward {g2}", out.stdout)
+        self.assertEqual(goals(), [g1, g2, g3])
+        self.assertIn(did, [d["decision"] for d in self.call("GET", f"/api/goals/{g2}")["decisions"]])
+        changed = [e for e in self.call("GET", f"/api/decisions/{did}/events")["events"] if e["type"] == "decision.updated"]
+        self.assertEqual(changed[-1]["data"]["changes"], {"goals": [[g1], [g1, g2, g3]]})
+        self.assertEqual(run("edit", did, "--drop-goal", g1, "--goal", g1).returncode, 0)
+        self.assertEqual(goals(), [g2, g3, g1])
+        self.assertEqual(run("edit", did, "--drop-goal", g3).returncode, 0)
+        self.assertEqual(goals(), [g2, g1])
+        # Nothing changes when a goal to drop isn't linked, or one to link doesn't exist.
+        out = run("edit", did, "--drop-goal", g3, "--goal", g3)
+        self.assertIn(f"{did} isn't linked to {g3}", out.stderr)
+        out = run("edit", did, "--goal", "G-999")
+        self.assertNotEqual(out.returncode, 0)
+        self.assertIn("no goal G-999", out.stderr)
+        self.assertEqual(goals(), [g2, g1])
+
     def test_cli_edit(self):
         env = os.environ | {"DECISIONS_URL": self.base, "PYTHONPATH": ROOT, "DECISIONS_SESSION_ID": "sess-1",
                             "DECISIONS_AGENT": "claude", "DECISIONS_MACHINE": "mb"}
