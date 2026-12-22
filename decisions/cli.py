@@ -1304,7 +1304,7 @@ def cmd_insights(args):
             print(f"      already decided on top of it: {', '.join(x['invalidated'])}")
     print("\nAbandoned goals")
     for x in i["abandoned_goals"]:
-        print(f"  {x['goal']} {x['title']}: {x['decisions']} decisions went into it"
+        print(f"  {x['goal']} {x['title']}: {x['decisions']} decision{'' if x['decisions'] == 1 else 's'} went into it"
               + (f"  — {x['note']}" if x["note"] else ""))
 
 

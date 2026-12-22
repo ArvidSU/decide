@@ -5073,7 +5073,7 @@ time.sleep(1.5)
         self.assertNotIn(did, run("map", "--tag", "business").stdout)
         out = run("goal", "set", sub, "--status", "abandoned", "--note", "nope")
         self.assertEqual(json.loads(out.stdout)["status"], "abandoned", out.stderr)
-        self.assertIn("Abandoned goals", run("insights").stdout)
+        self.assertIn("1 decision went into it  — nope", run("insights").stdout)
 
     def test_issues_record_where_a_decision_is_acted_on(self):
         d = self.create(issues=["https://linear.app/acme/issue/LIN-42/cache-search"])
