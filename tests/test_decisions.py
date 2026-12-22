@@ -341,6 +341,25 @@ class DecisionsTest(unittest.TestCase):
         for kind in ("created", "updated", "deleted", "acked", "redelivered"):
             self.assertIn(f'case "webhook.{kind}":', app)
 
+    def test_the_dashboard_waits_for_an_ack_only_where_one_is_asked_for(self):
+        def view(name):
+            res = subprocess.run([sys.executable, os.path.join(ROOT, ".dash-bored/scripts/decisions-api.py"), name],
+                                 capture_output=True, text=True, env=os.environ | {"DECISIONS_URL": self.base})
+            self.assertEqual(res.returncode, 0, res.stderr)
+            return json.loads(res.stdout)
+
+        rx = Receiver()
+        self.call("POST", "/api/webhooks", {"url": rx.url, "events": ["decision.resolved", "goal.created"]})
+        d = self.create()
+        self.call("POST", f"/api/decisions/{d['id']}/resolve", {"selected": ["1"]}, actor="me")
+        self.call("POST", "/api/goals", {"title": "Stay dry"})
+        self.assertTrue(rx.wait_for(2))
+        time.sleep(0.3)
+        self.assertEqual(view("deliveries")["state"], "healthy")
+        items = view("delivery-list")
+        self.assertEqual({x["state"] for x in items}, {"success"})
+        self.assertEqual({x["title"] for x in items}, {f"{d['id']} · decision.resolved", "goal.created"})
+
     def test_global_webhook_and_event_filter(self):
         rx = Receiver()
         self.call("POST", "/api/webhooks", {"url": rx.url, "events": ["decision.*"]}, expect=201)

@@ -98,14 +98,16 @@ def deliveries():
     counts = {}
     for d in ds:
         counts[d["status"]] = counts.get(d["status"], 0) + 1
-    failed, pending, waiting = counts.get("failed", 0), counts.get("pending", 0), counts.get("delivered", 0)
+    failed, pending = counts.get("failed", 0), counts.get("pending", 0)
+    # A delivery that doesn't require an ack is done once it's `delivered`.
+    waiting = sum(1 for d in ds if d["status"] == "delivered" and d["require_ack"])
     if failed:
         state, detail = "error", "%d failed delivery(ies): redeliver from the list below or the GUI." % failed
     elif pending or waiting:
         state, detail = "warning", "%d retrying, %d delivered but awaiting ack." % (pending, waiting)
     else:
-        state, detail = "healthy", "All %d deliveries acknowledged." % len(ds) if ds else "No webhook deliveries yet."
-    seg_states = {"acked": "healthy", "delivered": "warning", "pending": "warning", "failed": "error"}
+        state, detail = "healthy", "All %d deliveries done." % len(ds) if ds else "No webhook deliveries yet."
+    seg_states = {"acked": "healthy", "delivered": "warning" if waiting else "healthy", "pending": "warning", "failed": "error"}
     segments = [{"label": k, "value": counts[k], "state": seg_states.get(k, "unknown")}
                 for k in ("acked", "delivered", "pending", "failed") if counts.get(k)]
     res = {"state": state, "detail": detail}
@@ -200,9 +202,12 @@ def delivery_list():
         if d.get("acked_by"):
             bits.append("acked by %s" % d["acked_by"])
         bits.append(ago(d.get("created_at")))
-        items.append({"id": d["id"], "title": "%s · %s" % (d.get("decision_id"), d.get("event_type")),
+        state = {"acked": "success", "delivered": "pending" if d["require_ack"] else "success",
+                 "pending": "warning", "failed": "failed"}.get(st, st)
+        # A delivery about a goal (or the server) has no decision.
+        items.append({"id": d["id"], "title": " · ".join(filter(None, (d.get("decision_id"), d.get("event_type")))),
                       "detail": " · ".join(bits),
-                      "state": {"acked": "success", "delivered": "pending", "pending": "warning", "failed": "failed"}.get(st, st),
+                      "state": state,
                       "tags": [st], "delivery": d["id"], "decision": d.get("decision_id") or ""})
     out(items)
 
