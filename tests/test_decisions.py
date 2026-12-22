@@ -2049,7 +2049,6 @@ class DecisionsTest(unittest.TestCase):
         self.assertEqual(self.call("GET", f"/api/goals/{gid}")["steward_state"]["status"], "pending")
         self.call("POST", f"/api/goals/{gid}/resume-events", {"status": "finished"}, actor="resumer", expect=201)
         self.call("POST", f"/api/goals/{gid}/proof/ready", {}, expect=200)
-        self.call("POST", f"/api/goals/{gid}/proof/run", actor="me", expect=201)
         seq = self.call("GET", f"/api/goals/{gid}")["proof"]["run"]["seq"]
         self.call("POST", f"/api/goals/{gid}/proof/events", {"status": "passed", "request_seq": seq, "exit_code": 0},
                   actor="resumer", expect=201)
@@ -2771,7 +2770,7 @@ class DecisionsTest(unittest.TestCase):
         self.assertEqual(self.call("GET", "/api/insights?tags=tech")["reversals"], [])
         self.assertEqual(len(self.call("GET", "/api/insights?tags=business")["reversals"]), 1)
 
-    def test_proof_is_agreed_on_flagged_ready_and_asked_for(self):
+    def test_proof_runs_once_agreed_on_and_flagged_ready(self):
         rx = Receiver()
         self.call("POST", "/api/webhooks", {"url": rx.url, "events": ["proof.requested"]}, expect=201)
         gid = self.goal("Fleet upgrades itself")["id"]
@@ -2807,15 +2806,13 @@ class DecisionsTest(unittest.TestCase):
         self.assertEqual(self.call("GET", "/api/goals?status=all")["goals"][0]["proof"],
                          {"hash": p["hash"], "machine": "mb", "every": None,
                           "agreed": True, "ready": True, "proposed_at": p["proposed_at"], "ready_at": p["ready"]["at"],
-                          "busy": False, "judged": False, "awaiting_verdict": False, "wrong_proof": False, "verdict_since": None,
-                          "proved": False, "run": None})
+                          "busy": True, "judged": False, "awaiting_verdict": False, "wrong_proof": False, "verdict_since": None,
+                          "proved": False, "run": "requested"})
 
-        run(actor="agent", expect=403)
-        p = run(expect=201)["proof"]
-        self.assertEqual((p["run"]["status"], p["run"]["requested_by"], p["busy"]), ("requested", "me", True))
+        # Agreed on and flagged ready, it's asked for by itself: nobody presses anything.
+        self.assertEqual((p["run"]["status"], p["run"]["requested_by"], p["busy"]), ("requested", "agent", True))
         seq = p["run"]["seq"]
-        run(expect=409)  # already running
-        self.call("PUT", f"/api/goals/{gid}/proof", spec, expect=409)
+        run(expect=409)  # already asked for
         self.assertTrue(rx.wait_for(1))
         payload = json.loads(rx.received[0][1])
         self.assertEqual((payload["event"]["type"], payload["goal"]["id"], payload["goal"]["proof"]["command"]),
@@ -2823,22 +2820,106 @@ class DecisionsTest(unittest.TestCase):
 
         report = lambda body, expect: self.call("POST", f"/api/goals/{gid}/proof/events", body, actor="resumer", expect=expect)
         report({"status": "passed", "request_seq": seq - 1}, 409)
-        report({"status": "started", "request_seq": seq, "pid": 1}, 201)
-        # Failing takes back the claim that it's ready, so the button is off until the agent flags it again.
+        report({"status": "started", "request_seq": seq}, 201)
+        self.call("PUT", f"/api/goals/{gid}/proof", spec, expect=409)  # it's running
+        self.call("DELETE", f"/api/goals/{gid}/proof", expect=409)
+        # Failing takes back the claim that it's ready: it runs again when the agent flags it again.
         g = report({"status": "failed", "request_seq": seq, "exit_code": 1, "output_tail": "still on 1.3"}, 201)
         self.assertEqual((g["status"], g["proof"]["ready"], g["proof"]["busy"], g["proof"]["run"]["status"]),
                          ("active", None, False, "failed"))
         report({"status": "passed", "request_seq": seq}, 409)
         run(expect=409)
-        self.call("POST", f"/api/goals/{gid}/proof/ready", {}, expect=200)
-        seq = run(expect=201)["proof"]["run"]["seq"]
+        seq = self.call("POST", f"/api/goals/{gid}/proof/ready", {}, expect=200)["proof"]["run"]["seq"]
         g = report({"status": "passed", "request_seq": seq, "exit_code": 0}, 201)
         self.assertEqual((g["status"], g["status_note"]), ("achieved", "Proved: An EC2 upgrades within 10 minutes of a release"))
         types = [e["type"] for e in self.call("GET", f"/api/goals/{gid}/events")["events"]]
-        self.assertEqual(types[-3:], ["proof.requested", "proof.passed", "goal.achieved"])
+        self.assertEqual(types[-4:], ["proof.ready", "proof.requested", "proof.passed", "goal.achieved"])
+        run(expect=409)  # nothing left to prove
         g = self.call("DELETE", f"/api/goals/{gid}/proof", actor="me", expect=200)
         self.assertIsNone(g["proof"])
         self.assertTrue(self.call("GET", "/api/events/verify")["ok"])
+
+    def test_a_request_waits_for_its_machine_until_it_is_taken_back(self):
+        gid = self.goal("Ship it")["id"]
+        spec = {"success": "released", "command": "./prove.sh", "machine": "mb"}
+        post = lambda what, body=None, actor="agent", expect=200: self.call(
+            "POST", f"/api/goals/{gid}/proof/{what}", body or {}, actor=actor, expect=expect)["proof"]
+        proof = lambda: self.call("GET", f"/api/goals/{gid}")["proof"]
+        agree = lambda: post("agree", {"hash": proof()["hash"]}, actor="me")
+        due = lambda machine="mb": self.call("GET", f"/api/resumer/due?machine={machine}")["proofs"]
+        put = lambda body: self.call("PUT", f"/api/goals/{gid}/proof", body, expect=200)["proof"]
+        months_later = lambda: mock.patch("decisions.store.PROOF_GRACE", -10 ** 7)
+        put(spec)
+        # Flagged ready before the user agreed: it's asked for when they do, by them.
+        self.assertIsNone(post("ready")["run"])
+        self.assertEqual(due(), [])
+        p = agree()
+        self.assertEqual((p["run"]["status"], p["run"]["requested_by"]), ("requested", "me"))
+        self.assertEqual((due(), due("desktop")), ([{"id": gid, "request_seq": p["run"]["seq"]}], []))
+        # Flagged again meanwhile, it's still that request.
+        self.assertEqual(post("ready", {"note": "really"})["run"]["seq"], p["run"]["seq"])
+        # Nobody started it for months: it still waits for its machine.
+        with months_later():
+            self.assertTrue(proof()["busy"])
+            self.assertEqual(len(due()), 1)
+        # Not ready after all: a request nobody started is taken back, and the resumer can't claim it any more.
+        self.assertEqual((post("ready", {"ready": False})["run"], due()), (None, []))
+        self.call("POST", f"/api/goals/{gid}/proof/events", {"status": "started", "request_seq": p["run"]["seq"]},
+                  actor="resumer", expect=409)
+        # So it is by a change, and changing it back doesn't revive it: it has to be agreed on again, and then it runs.
+        post("ready")
+        self.assertEqual(len(due()), 1)
+        put(spec | {"command": "./other.sh"})
+        self.assertEqual(due(), [])
+        p = put(spec)
+        self.assertEqual((p["agreed"], p["run"], p["busy"], due()), (None, None, False, []))
+        self.assertEqual(agree()["run"]["status"], "requested")
+        # By closing the goal; and opening it again doesn't run it by itself, but the user can.
+        self.call("PATCH", f"/api/goals/{gid}", {"status": "abandoned"}, actor="me", expect=200)
+        self.assertEqual((proof()["run"], due()), (None, []))
+        self.call("POST", f"/api/goals/{gid}/proof/run", actor="me", expect=409)
+        self.call("PATCH", f"/api/goals/{gid}", {"status": "active"}, actor="me", expect=200)
+        self.assertEqual(due(), [])
+        p = self.call("POST", f"/api/goals/{gid}/proof/run", actor="me", expect=201)["proof"]
+        # By removing the proof.
+        self.call("DELETE", f"/api/goals/{gid}/proof", expect=200)
+        self.assertEqual((put(spec)["run"], due()), (None, []))
+        agree()
+        # Started, and never reported back: past its timeout it can be run again, by the user or by flagging it ready.
+        for again in (lambda: self.call("POST", f"/api/goals/{gid}/proof/run", actor="me", expect=201)["proof"],
+                      lambda: post("ready")):
+            p = post("ready") if not proof()["busy"] else proof()
+            started = self.call("POST", f"/api/goals/{gid}/proof/events",
+                                {"status": "started", "request_seq": p["run"]["seq"]}, actor="resumer", expect=201)
+            self.assertEqual((started["proof"]["busy"], due()), (True, []))
+            with months_later():
+                self.assertFalse(proof()["busy"])
+                self.assertEqual(again()["run"]["status"], "requested")
+
+    def test_a_proofs_result_survives_a_server_that_is_restarting(self):
+        from decisions import cli
+        gid = self.goal("Ship it")["id"]
+        p = self.call("PUT", f"/api/goals/{gid}/proof", {"success": "released", "command": "echo ran >> runs", "machine": "mb",
+                                                         "cwd": self.tmp}, expect=200)["proof"]
+        self.call("POST", f"/api/goals/{gid}/proof/agree", {"hash": p["hash"]}, actor="me", expect=200)
+        g = self.call("POST", f"/api/goals/{gid}/proof/ready", {}, expect=200)
+        seq, client, tried = g["proof"]["run"]["seq"], cli.Client(self.base, "", "resumer"), []
+        request = client.request
+
+        def restarting(method, path, body=None, timeout=30, raw=False):
+            tried.append(body["status"])
+            if tried.count("passed") == 1 and body["status"] == "passed":
+                raise cli.Unreachable("restarting")
+            return request(method, path, body, timeout, raw)
+        with mock.patch.object(client, "request", restarting), mock.patch.object(cli, "RESUME_WAIT_POLL", 0.01):
+            cli._prove_one(client, g, seq, self.tmp)
+            self.assertEqual(tried, ["started", "passed", "passed"])
+            self.assertEqual(self.call("GET", f"/api/goals/{gid}")["status"], "achieved")
+            # A request that's no longer there is refused before anything runs.
+            with self.assertRaises(SystemExit):
+                cli._prove_one(client, g, seq, self.tmp)
+        with open(os.path.join(self.tmp, "runs")) as fh:
+            self.assertEqual(fh.read(), "ran\n")
 
     def test_changed_proof_shows_what_differs_from_the_version_agreed_on(self):
         gid = self.goal("Fleet upgrades itself")["id"]
@@ -2901,19 +2982,28 @@ class DecisionsTest(unittest.TestCase):
                          ("mb", os.path.realpath(work), "prove.sh"))
         agree = lambda: self.call("POST", f"/api/goals/{gid}/proof/agree", {"hash": proof()["hash"]}, actor="me", expect=200)
         agree()
-        self.assertIn("agreed and ready", decide("goal", "ready", gid, "--note", "done").stdout)
+        # Flagged ready while the resumer is down, before its first run (so before the cursor it starts reading from).
+        self.assertIn("asked for: the resumer on mb runs it", decide("goal", "ready", gid, "--note", "done").stdout)
+        asked = proof()["run"]["seq"]
 
         resumer = subprocess.Popen([sys.executable, "-m", "decisions", "resumer", "run"], env=env | {"DECISIONS_ACTOR": "resumer"},
                                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
         self.addCleanup(lambda: (resumer.terminate(), resumer.wait(), resumer.stdout.close()))
         self.assertEqual(resumer.stdout.readline()[:10], "[resumer] ")
-        time.sleep(0.3)
+        runs = lambda: sum(e["type"] == "proof.started" for e in self.call("GET", f"/api/goals/{gid}/events")["events"])
+        for _ in range(100):
+            if (proof()["run"] or {}).get("status") == "failed":
+                break
+            time.sleep(0.1)
+        self.assertEqual((proof()["run"]["status"], runs()), ("failed", 1))  # caught up on, once
+        # A wait that begins when it's already over hears it all the same, from the request on.
+        self.assertIn("event: proof.failed", decide("goal", "wait", gid, "--after", str(asked), "--timeout", "5").stdout)
 
         def prove(want):
             waiter = subprocess.Popen([sys.executable, "-m", "decisions", "goal", "wait", gid, "--timeout", "20"],
                                       env=env, cwd=work, stdout=subprocess.PIPE, text=True)
             time.sleep(0.5)
-            self.call("POST", f"/api/goals/{gid}/proof/run", actor="me", expect=201)
+            self.assertEqual(decide("goal", "ready", gid).returncode, 0)
             heard = waiter.communicate(timeout=30)[0]
             self.assertTrue(heard.startswith(f"event: proof.{want} by resumer"), heard)
             return heard, self.call("GET", f"/api/goals/{gid}")
@@ -2926,7 +3016,6 @@ class DecisionsTest(unittest.TestCase):
 
         # The script was edited after it was agreed on: it isn't run at all.
         write("exit 0\n")
-        decide("goal", "ready", gid)
         heard, g = prove("failed")
         self.assertIn("changed since it was agreed on", g["proof"]["run"]["detail"]["error"])
         self.assertNotIn("exit_code", g["proof"]["run"]["detail"])
@@ -2936,9 +3025,9 @@ class DecisionsTest(unittest.TestCase):
         self.assertIn("waiting for the user to agree", decide("goal", "proof", gid).stdout)
         agree()
         open(os.path.join(work, "released"), "w").close()
-        decide("goal", "ready", gid)
         heard, g = prove("passed")
         self.assertEqual((g["status"], g["proof"]["run"]["status"]), ("achieved", "passed"))
+        self.assertEqual(runs(), 3)  # each asked for once and run once; the edited script never started
         self.assertIn("passed", decide("goal", "get", gid).stdout)
 
     # ---------------------------------------------------------------- standards
@@ -3940,8 +4029,7 @@ class DecisionsTest(unittest.TestCase):
         verdict({"passed": True}, 409)  # nothing to judge yet
 
         def ran():
-            self.call("POST", f"/api/goals/{gid}/proof/ready", {}, expect=200)
-            seq = self.call("POST", f"/api/goals/{gid}/proof/run", actor="me", expect=201)["proof"]["run"]["seq"]
+            seq = self.call("POST", f"/api/goals/{gid}/proof/ready", {}, expect=200)["proof"]["run"]["seq"]
             report = lambda body, expect: self.call("POST", f"/api/goals/{gid}/proof/events", {"request_seq": seq} | body,
                                                     actor="resumer", expect=expect)
             report({"status": "passed", "exit_code": 0}, 409)  # the user gives the verdict, not the exit code
@@ -3956,7 +4044,7 @@ class DecisionsTest(unittest.TestCase):
         listed = next(x for x in self.call("GET", "/api/goals")["goals"] if x["id"] == gid)["proof"]
         self.assertEqual((listed["awaiting_verdict"], listed["judged"], listed["verdict_since"], listed["run"]),
                          (True, True, p["run"]["since"], "ran"))
-        self.call("POST", f"/api/goals/{gid}/proof/run", actor="me", expect=201)  # it can be run again meanwhile
+        self.call("POST", f"/api/goals/{gid}/proof/ready", {}, expect=200)  # flagged ready again meanwhile, it runs again
         g = self.call("GET", f"/api/goals/{gid}")
         self.assertFalse(g["proof"]["awaiting_verdict"])
         seq = g["proof"]["run"]["seq"]
@@ -4022,8 +4110,7 @@ class DecisionsTest(unittest.TestCase):
         self.call("POST", f"/api/goals/{gid}/proof/agree", {"hash": p["hash"]}, actor="me", expect=200)
 
         def judged(body):
-            self.call("POST", f"/api/goals/{gid}/proof/ready", {}, expect=200)
-            seq = self.call("POST", f"/api/goals/{gid}/proof/run", actor="me", expect=201)["proof"]["run"]["seq"]
+            seq = self.call("POST", f"/api/goals/{gid}/proof/ready", {}, expect=200)["proof"]["run"]["seq"]
             g = self.call("POST", f"/api/goals/{gid}/proof/events", {"request_seq": seq, "status": "ran", "exit_code": 0},
                           actor="resumer", expect=201)
             self.assertEqual(g["steward_state"], {"status": "armed"})  # nothing to tell until the verdict
@@ -4075,8 +4162,6 @@ class DecisionsTest(unittest.TestCase):
                                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
         self.addCleanup(lambda: (resumer.terminate(), resumer.wait(), resumer.stdout.close()))
         self.assertEqual(resumer.stdout.readline()[:10], "[resumer] ")
-        time.sleep(0.3)
-        self.call("POST", f"/api/goals/{gid}/proof/run", actor="me", expect=201)
         for _ in range(100):
             g = self.call("GET", f"/api/goals/{gid}")
             if g["proof"]["run"]["status"] == "ran":
@@ -4129,7 +4214,6 @@ class DecisionsTest(unittest.TestCase):
                                                 {"status": status, "trigger_seq": state()["trigger_seq"]} | x,
                                                 actor="resumer", expect=201)
         fail = lambda: (self.call("POST", f"/api/goals/{gid}/proof/ready", {}, expect=200),
-                        self.call("POST", f"/api/goals/{gid}/proof/run", actor="me", expect=201),
                         report("failed", exit_code=1, output_tail="still on 1.3"))
         # A failed run: pending against that very event, until the resumer reports in.
         fail()
@@ -4169,7 +4253,6 @@ class DecisionsTest(unittest.TestCase):
         self.assertEqual((state()["status"], state()["failures"]), ("pending", 1))
         resumed("finished")
         self.call("POST", f"/api/goals/{gid}/proof/ready", {}, expect=200)
-        self.call("POST", f"/api/goals/{gid}/proof/run", actor="me", expect=201)
         g = report("passed", exit_code=0)
         self.assertEqual((g["status"], g["steward_state"]["trigger"], g["steward_state"]["failures"]),
                          ("achieved", "proof.passed", 0))
@@ -4387,7 +4470,6 @@ time.sleep(1.5)
 
         # The proof fails: the session that flagged the goal ready is woken, told why, and what to do.
         decide("goal", "ready", gid, "--note", "done")
-        self.call("POST", f"/api/goals/{gid}/proof/run", actor="me", expect=201)
         self.assertTrue(settled())
         self.assertEqual(len(lines()), 1)
         self.assertTrue(lines()[0].startswith(f"sess-g|failed|{gid}|[decisions] {gid}"), lines())
@@ -4410,7 +4492,6 @@ time.sleep(1.5)
                                   env=env | {"DECISIONS_ACTOR": "claude-code"}, cwd=work, stdout=subprocess.PIPE, text=True)
         time.sleep(0.5)
         decide("goal", "ready", gid)
-        self.call("POST", f"/api/goals/{gid}/proof/run", actor="me", expect=201)
         self.assertTrue(waiter.communicate(timeout=30)[0].startswith("event: proof.failed"))
         self.assertTrue(settled())
         self.assertEqual((goal()["steward_state"]["status"], len(lines())), ("skipped", 1))
@@ -4419,7 +4500,6 @@ time.sleep(1.5)
         time.sleep(5.5)
         open(os.path.join(work, "released"), "w").close()
         decide("goal", "ready", gid)
-        self.call("POST", f"/api/goals/{gid}/proof/run", actor="me", expect=201)
         self.assertTrue(settled())
         self.assertEqual((goal()["status"], len(lines())), ("achieved", 2))
         self.assertTrue(lines()[1].startswith(f"sess-g|passed|{gid}|[decisions] {gid}"), lines())
@@ -4454,8 +4534,7 @@ time.sleep(1.5)
             waiter.kill(); waiter.wait(); waiter.stdout.close()
         self.assertTrue(lines()[3].startswith("sess-w|agreed|"))
         for n in range(1, 5):
-            self.call("POST", f"/api/goals/{other}/proof/ready", {}, expect=200)
-            seq = self.call("POST", f"/api/goals/{other}/proof/run", actor="me", expect=201)["proof"]["run"]["seq"]
+            seq = self.call("POST", f"/api/goals/{other}/proof/ready", {}, expect=200)["proof"]["run"]["seq"]
             self.call("POST", f"/api/goals/{other}/proof/events", {"status": "failed", "request_seq": seq, "exit_code": 2},
                       actor="ci-resumer", expect=201)
             self.assertTrue(settled(other))
@@ -4471,7 +4550,6 @@ time.sleep(1.5)
             "steward": {"session_id": "sess-t", "cwd": work, "agent": "claude-code", "machine": "desktop"}}, expect=200)
         agree(theirs)
         self.call("POST", f"/api/goals/{theirs}/proof/ready", {}, expect=200)
-        self.call("POST", f"/api/goals/{theirs}/proof/run", actor="me", expect=201)
         for _ in range(100):
             if goal(theirs)["proof"]["run"]["status"] == "failed":
                 break

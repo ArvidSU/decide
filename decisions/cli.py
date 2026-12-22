@@ -1003,7 +1003,7 @@ def _proof_line(p: dict) -> str:
     if p.get("every"):
         state = ("agreed: checked every " + _every_words(p["every"])) if p["agreed"] else "waiting for the user to agree"
     elif p["busy"]:
-        state = "running"
+        state = "running" if p["run"]["status"] == "started" else f"asked for: the resumer on {p['machine']} runs it"
     elif run and run["status"] == "passed":
         state = f"passed {run['since']}"
     elif p["awaiting_verdict"]:
@@ -1014,7 +1014,7 @@ def _proof_line(p: dict) -> str:
     elif not p["ready"]:
         state = (f"failed {run['since']} ({why}); " if failed else "agreed; ") + "not flagged ready"
     else:
-        state = "agreed and ready: waiting for the user to ask for it"
+        state = "agreed and ready, but no run of it reported back: flag it ready again to run it"
     how = (f"`{p['command']}` on {p['machine']}" if p["command"] else "no command") + (
         f", {len(p['visuals'])} visual{'s' if len(p['visuals']) != 1 else ''}" if p["visuals"] else "") + (
         ", judged by the user" if p["judged"] else "")
@@ -1101,6 +1101,9 @@ def cmd_goal_ready(args):
         body["steward"] = _keep_given(target, c.call("GET", f"/api/goals/{args.id}")["steward"])
     g = c.call("POST", f"/api/goals/{args.id}/proof/ready", body, timeout=180)
     print(f"{g['id']}  {_proof_line(g['proof'])}\n  {g['url']}")
+    if g["proof"]["busy"]:  # from the request on: a quick proof is over before a wait begins
+        print(f"  the result resumes the goal's steward, so end your turn; or, to hear it in this one: decide goal wait "
+              f"{g['id']} --on proof.passed,proof.failed,goal.told --after {g['proof']['run']['seq']}")
     print(_goal_leash(g), end="")
 
 
@@ -2026,8 +2029,13 @@ def _next_step(g: dict) -> str:
         return (f"work out what achieved means and how to show it, and propose that with `decide goal proof {gid} --command … "
                 f"--success …`. Break the goal down first if it's more than one piece of work. Don't start the work before the "
                 f"user agreed.")
-    if p["awaiting_verdict"] or p["busy"] or (p["agreed"] and p["ready"]):
-        return "it's flagged ready, and the proof is the user's to ask for or judge: there's nothing to do until they do."
+    if p["awaiting_verdict"]:
+        return "the result of its proof is the user's to judge: there's nothing to do until they do."
+    if p["busy"]:
+        return "it's flagged ready and its proof runs by itself: there's nothing to do until you're resumed with the result."
+    if p["agreed"] and p["ready"]:
+        return (f"it's flagged ready, but no run of its proof reported back. See that it's still achieved, and run `decide "
+                f"goal ready {gid}` again: that runs the proof.")
     if not p["agreed"]:
         return ("its proof waits for the user to agree to it. See that it's right, and change it with `decide goal proof "
                 f"{gid}` if it isn't. Don't start the work before they agreed.")
@@ -2073,8 +2081,10 @@ def _proof_state_words(p: dict) -> str:
     run = p["run"] if p["run"] and p["run"]["hash"] == p["hash"] else None
     if run and run["status"] in ("passed", "failed"):
         return f'last {run["status"]}'
-    if p["ready"]:
-        return "is flagged ready, waiting for the user to ask for it"
+    if p["awaiting_verdict"]:
+        return "waits for the user's verdict on its result"
+    if p["ready"] and p["agreed"]:
+        return "is flagged ready, and runs by itself"
     return "is agreed on" if p["agreed"] else "waits for the user to agree to it"
 
 
@@ -2085,7 +2095,7 @@ def _proof_news(g: dict, state: dict) -> str:
                 f'Do the work now. If you have to change the command or a script, record it with `decide goal proof '
                 f'{g["id"]} …` and say why: the user has to agree to it again. When you believe the goal is achieved, '
                 f'run the command yourself, and when it passes run `decide goal ready {g["id"]} --note "what you '
-                f'did"` and end your turn: you\'ll be resumed with the result when the user asks for the proof. '
+                f'did"` and end your turn: that runs the proof, and you\'ll be resumed with the result. '
                 f'Don\'t run `decide goal wait`. Details: `decide goal get {g["id"]} --json`.')
     x = run["detail"]
     how = ", ".join(s for s in (f'exit {x["exit_code"]}' if x.get("exit_code") is not None else None,
@@ -2110,7 +2120,7 @@ def _proof_news(g: dict, state: dict) -> str:
             f'{error}. {guard} Fix the work, not the proof; if the proof itself was wrong, change it with '
             f'`decide goal proof {g["id"]} …`, say so, and the user has to agree to it again. Then run the command '
             f'yourself, and when it passes run `decide goal ready {g["id"]} --note "what you changed"` and end your '
-            f'turn: you\'ll be resumed with the result when the user asks for the proof again. Don\'t run `decide '
+            f'turn: that runs the proof again, and you\'ll be resumed with the result. Don\'t run `decide '
             f'goal wait`.{log} Details: `decide goal get {g["id"]} --json`.{tail}')
 
 
@@ -2595,10 +2605,17 @@ def _unrunnable(g: dict, cwd: str) -> str | None:
 
 
 def _prove_one(client: Client, g: dict, seq: int, log_dir: str):
-    """Run a goal's proof and report whether it passed. Scripts must still be what was agreed on."""
+    """Run a goal's proof and report whether it passed. Scripts must still be what was agreed on. It's claimed before
+    it runs (`started`): the server refuses when the request was taken back meanwhile, and then nothing runs."""
     p = g["proof"]
-    report = lambda status, **detail: client.call(
-        "POST", f"/api/goals/{g['id']}/proof/events", {"status": status, "request_seq": seq, **detail}, timeout=180)
+    def report(status, **detail):
+        while True:
+            try:
+                return client.request("POST", f"/api/goals/{g['id']}/proof/events",
+                                      {"status": status, "request_seq": seq, **detail}, timeout=180)
+            except Unreachable:  # restarting, say. The result is worth keeping: nobody else knows it.
+                time.sleep(RESUME_WAIT_POLL)
+
     cwd = p["cwd"] or os.path.expanduser("~")
     if error := _unrunnable(g, cwd):
         report("failed", error=error)
@@ -2612,10 +2629,10 @@ def _prove_one(client: Client, g: dict, seq: int, log_dir: str):
                         "PROOF_VISUALS": shots}
     began = time.monotonic()
     with open(log, "w") as fh:
+        report("started", log=log)
         proc = subprocess.Popen(p["command"], shell=True, cwd=cwd, env=env, stdout=fh, stderr=subprocess.STDOUT,
                                 stdin=subprocess.DEVNULL, start_new_session=True)
         awake = agents.keep_awake(proc.pid)
-        report("started", pid=proc.pid, log=log)
         print(f"[resumer] {g['id']}: proving with `{p['command']}` (pid {proc.pid}, log {log})", flush=True)
         try:
             code = proc.wait(timeout=p["timeout"])
@@ -3067,7 +3084,7 @@ class _SelfUpdate:
 def cmd_resumer_run(args):
     """Long-running: resume the requesting agent session whenever a decision with a resume target
     is resolved, or expires undecided (unless --no-expired), and while it's open, when the user asks it to fill
-    values in (unless --no-fill). Also runs a goal's proof when the user asks for it (unless --no-proofs), and
+    values in (unless --no-fill). Also runs a goal's proof once it's agreed to and flagged ready (unless --no-proofs), and
     resumes a goal's steward when the user agrees to its proof, when it has passed or failed and when they comment (or
     starts it, when they appointed a new one), and a session that waited for several decisions and goals (`decide after`) once they're all settled. Pulls the event feed with a
     persisted cursor, so nothing is missed while it (or the machine) is down; heartbeats so the GUI can warn
@@ -3082,6 +3099,26 @@ def cmd_resumer_run(args):
     def start(target, *a):
         work.append(threading.Thread(target=target, args=a, daemon=True))
         work[-1].start()
+
+    proving: set[int] = set()  # the requests being run, so that the feed and the heartbeat don't both start one
+
+    def prove(gid: str, seq: int):
+        """Run a goal's proof if it's still asked for: the latest request, not started, its scripts on this machine."""
+        g = client.call("GET", f"/api/goals/{gid}")
+        p = g["proof"] or {}
+        if p.get("machine") != me or not p["busy"] or p["run"]["status"] != "requested" or p["run"]["seq"] != seq \
+                or seq in proving:
+            return
+
+        def run():
+            try:
+                _prove_one(client, g, seq, log_dir)
+            except SystemExit as exc:  # the server refused: the request was taken back, or the run was given up on
+                print(f"[resumer] {gid}: proof: {exc}", flush=True)
+            finally:
+                proving.discard(seq)
+        proving.add(seq)
+        start(run)
 
     me = machine_name()
     os.makedirs(STATE_DIR, exist_ok=True)
@@ -3142,8 +3179,8 @@ def cmd_resumer_run(args):
                 # asked for again by hand, or news the feed didn't bring (a newer outcome while the last was
                 # still being told, an event while the connection was down).
                 due = client.call("GET", f"/api/resumer/due?machine={urllib.parse.quote(me)}"
-                                         f"&max_age_days={args.max_age_days:g}")["due"]
-                for x in due:
+                                         f"&max_age_days={args.max_age_days:g}")
+                for x in due["due"]:
                     path = _subject_path(x["id"])
                     if (path, x["trigger_seq"]) in runs.queued or not _sweep_due(x, args):
                         continue
@@ -3153,6 +3190,9 @@ def cmd_resumer_run(args):
                     if _wake_state(found := client.call("GET", path)).get("status") in ("pending", "waiting"):
                         wake_up(_wakeup(found))
                 if not args.no_proofs:
+                    # Asked for while this resumer was down, however long ago.
+                    for x in due["proofs"]:
+                        prove(x["id"], x["request_seq"])
                     _tend_standards(client, me, standards, started, log_dir, start)
                 if args.feedback or beat.get("feedback"):
                     due = client.call("GET", f"/api/feedback/due?machine={urllib.parse.quote(me)}")["sessions"]
@@ -3182,13 +3222,7 @@ def cmd_resumer_run(args):
             age = time.time() - datetime.fromisoformat(ev["ts"].replace("Z", "+00:00")).timestamp()
             wake = skip = None
             if ev["type"] == "proof.requested":
-                g = client.call("GET", f"/api/goals/{ev['goal_id']}")
-                p = g["proof"] or {}
-                # Only the latest request, and only where the proof's scripts live. An old request isn't
-                # caught up on: by then nobody is waiting for the answer, and it would act on a stale world.
-                if p.get("machine") == me and p["busy"] and p["run"]["status"] == "requested" \
-                        and p["run"]["seq"] == ev["seq"]:
-                    start(_prove_one, client, g, ev["seq"], log_dir)
+                prove(ev["goal_id"], ev["seq"])
             elif ev["type"] in (*PROOF_RESUME_TRIGGERS, "goal.told", APPOINTED):
                 # The proof ran wherever its scripts live; the session is woken where it lives, by that
                 # machine's resumer. The state is `capped` after too many failures in a row: leave it be. It's
@@ -4000,7 +4034,7 @@ def _main(argv):
     _resume_flags(r, "with the proof's result",
                   ". Alone, outside an agent session: the agent a standard starts sessions of")
     r.set_defaults(fn=cmd_goal_proof)
-    r = gsub.add_parser("ready", help="flag a goal as achieved and ready to prove: enables the user's Prove button")
+    r = gsub.add_parser("ready", help="flag a goal as achieved: its proof runs by itself, once the user agreed to it")
     r.add_argument("id")
     r.add_argument("--note", help="what was done, for the user")
     r.add_argument("--visual", action="append", metavar="PATH[=CAPTION]",
@@ -4177,8 +4211,8 @@ def _main(argv):
     expired_help = "don't resume sessions whose decision expired undecided (default: resume them, saying so)"
     fill_help = ("don't resume sessions to fill in an option the user added or an attribute they asked for "
                  "(default: resume them unless they're waiting on it live)")
-    proofs_help = ("don't run goals' proofs on this machine (default: run a goal's agreed command when the user "
-                   "asks for its proof, check the standards whose check lives here every interval, and start the "
+    proofs_help = ("don't run goals' proofs on this machine (default: run a goal's agreed command once an "
+                   "agent flags it ready, check the standards whose check lives here every interval, and start the "
                    "sessions their changes of condition call for)")
     update_help = ("don't update decide, the skill and this resumer when the server runs newer code (default: "
                    "follow the server, if decide was installed from it)")

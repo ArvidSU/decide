@@ -204,20 +204,20 @@ const byImportance = (a, b) => isHigh(b) - isHigh(a) || (a.due_at || "9999").loc
 const isWaiting = (d) => d.status === "open" && !!d.waiting_on?.length;
 const actionable = (d) => d.status === "open" && !isWaiting(d);
 // What a goal's proof waits on you for, as a decision does: "agree" (you haven't agreed on it, or it changed since
-// you did), "prove" (agreed on, and the agent flagged the goal ready: "Prove it" works), "judge" (a judged proof's
+// you did), "rerun" (its run was started and never reported back: "Run again"), "judge" (a judged proof's
 // result waits for your verdict), "pause" (an agent asks to pause the standard for a time), or "" for nothing.
 function proofWaiting(g) {
   const p = g.proof;
   if (g.status !== "active" || !p) return "";
   // You said it's the wrong proof: the agent proposes it anew before there's anything to agree on.
-  return p.awaiting_verdict ? "judge" : !p.agreed ? (p.wrong_proof ? "" : "agree") : p.ready && !p.busy && !p.proved ? "prove" : g.standard?.pause_asked ? "pause" : "";
+  return p.awaiting_verdict ? "judge" : !p.agreed ? (p.wrong_proof ? "" : "agree") : p.ready && !p.busy && !p.proved ? "rerun" : g.standard?.pause_asked ? "pause" : "";
 }
 const proofSince = (g) => ({ agree: g.proof.proposed_at, judge: g.proof.verdict_since, pause: g.standard?.pause_asked?.at }[proofWaiting(g)] || g.proof.ready_at);
 const byProofSince = (a, b) => proofSince(a).localeCompare(proofSince(b));
-const PROOF_WAITING = { agree: "proof to agree on", prove: "ready to prove", judge: "waiting for your verdict", pause: "pause to agree to" };
+const PROOF_WAITING = { agree: "proof to agree on", rerun: "proof never reported back", judge: "waiting for your verdict", pause: "pause to agree to" };
 const PROOF_ATTENTION = {
   agree: ["Proof to agree on", "The agent starts once you agree on how the goal is proved"],
-  prove: ["Ready to prove", "The agent flagged the goal as achieved: run the proof"],
+  rerun: ["No answer from a proof", "Its run never reported back: run it again"],
   judge: ["Verdict to give", "Look at the result and say whether it's what you agreed on"],
   pause: ["Pause to agree to", "An agent asks to pause the standard for a time: it wouldn't be checked until then"],
 };
@@ -1175,7 +1175,7 @@ const HOOK_EVENTS = {
   "Options": { "options.added": "Options added", "options.suggested": "Options suggested", "options.updated": "Options updated", "options.excluded": "Options ruled out" },
   "Dependencies": { "decision.unblocked": "Unlocked: what it waited on is settled", "dependency.changed": "Something it depends on changed", "dependency.edited": "Something it depends on was edited while open" },
   "Goals": { "goal.created": "Goal created", "goal.updated": "Goal edited", "goal.achieved": "Goal achieved", "goal.abandoned": "Goal abandoned", "goal.reactivated": "Goal active again", "goal.told": "Commented for the agent", "steward.appointed": "Steward appointed", "steward.set": "A session took the goal on", "steward.removed": "Steward removed" },
-  "Proof": { "proof.proposed": "Proof proposed", "proof.changed": "Proof changed", "proof.agreed": "Proof agreed on", "proof.ready": "Flagged ready to prove", "proof.requested": "Proof asked for", "proof.ran": "Result waiting for a verdict", "proof.passed": "Proof passed", "proof.failed": "Proof failed" },
+  "Proof": { "proof.proposed": "Proof proposed", "proof.changed": "Proof changed", "proof.agreed": "Proof agreed on", "proof.ready": "Flagged as achieved", "proof.requested": "Proof asked for", "proof.ran": "Result waiting for a verdict", "proof.passed": "Proof passed", "proof.failed": "Proof failed" },
 };
 
 async function renderSettings() {
@@ -2912,8 +2912,8 @@ function goalEventText(e) {
       return `proposed how to prove it${x.proof.command ? `: <code>${esc(x.proof.command)}</code>` : ""}${x.proof.judged ? ", judged by looking at the result" : ""}${x.proof.visuals?.length ? ` (${x.proof.visuals.length} visual${x.proof.visuals.length === 1 ? "" : "s"})` : ""}`;
     case "proof.changed": return `changed the proof (${esc(x.changed.join(", "))})${x.was_agreed ? ", so it has to be agreed on again" : ""}`;
     case "proof.agreed": return `agreed to the proof <code>${esc(x.hash.slice(0, 12))}</code>`;
-    case "proof.ready": return `flagged it as achieved and ready to prove${x.visuals?.length ? `, with ${x.visuals.length} picture${x.visuals.length === 1 ? "" : "s"} of the result` : ""}${quote(x.note)}`;
-    case "proof.not_ready": return `took back that it's ready to prove${quote(x.note)}`;
+    case "proof.ready": return `flagged it as achieved${x.visuals?.length ? `, with ${x.visuals.length} picture${x.visuals.length === 1 ? "" : "s"} of the result` : ""}${quote(x.note)}`;
+    case "proof.not_ready": return `took back that it's achieved${quote(x.note)}`;
     case "proof.requested": return "asked for the proof";
     case "proof.started": return "started running the proof";
     case "proof.ran": return `ran the proof: its result waits for a verdict${x.visuals?.length ? ` (${x.visuals.length} visual${x.visuals.length === 1 ? "" : "s"})` : ""}`;
@@ -3141,8 +3141,8 @@ function resultHtml(p, run) {
   return p.awaiting_verdict ? body : `<details class="result"><summary>The result you judged</summary>${body}</details>`;
 }
 
-// How the goal is proved achieved: what was agreed on, where it stands, and the button that asks for it.
-// The button is always there, and only works once the proof is agreed on and the agent flagged the goal ready.
+// How the goal is proved achieved: what was agreed on and where it stands. Once you've agreed and the agent flagged the
+// goal ready, it runs by itself. Only a run that never reported back is yours to ask for again.
 function proofHtml(g) {
   if (g.kind === "standard") return standardHtml(g);
   const p = g.proof;
@@ -3154,45 +3154,43 @@ function proofHtml(g) {
   const last = [...S.goalEvents].reverse().find((e) => e.type === "proof.proposed" || e.type === "proof.changed");
   const offline = rs.online ? "" : ` The resumer on ${esc(p.machine)} is offline, so it runs when that's back.`;
   const verdict = run?.detail.judged ? run.detail : null;  // your verdict on its latest result
-  let cls = "", ic = "shield", title, text, why = "", action = "";
+  const flagged = p.ready ? `${esc(p.ready.by)} flagged it as achieved ${ago(p.ready.at)}${p.ready.note ? `: “${esc(p.ready.note)}”.` : "."}` : "";
+  let cls = "", ic = "shield", title, text, action = "";
   if (p.awaiting_verdict) {
-    cls = "waiting"; ic = "eye"; title = "Your verdict"; why = "Its result waits for your verdict";
+    cls = "waiting"; ic = "eye"; title = "Your verdict";
     text = run?.status === "ran" && p.command ? `<code>${esc(p.command)}</code> passed ${ago(run.since)}. Compare the result with what you agreed on: it's achieved when you say so.`
       : `${esc(p.ready.by)} says it's done ${ago(p.ready.at)}${p.ready.note ? `: “${esc(p.ready.note)}”` : ""}. Compare what it shows with what you agreed on: it's achieved when you say so.`;
     action = `<button class="btn small primary" data-action="proof-pass">${icon("check", 14)}Pass</button><button class="btn small" data-action="proof-fail">${icon("ban", 14)}Fail</button>`;
   } else if (p.wrong_proof) {
-    cls = "bad"; ic = "pencil"; title = "The proof has to change"; why = "Agree on a proof first";
+    cls = "bad"; ic = "pencil"; title = "The proof has to change";
     text = `You said ${ago(run.since)} that what was agreed on isn't what you want: “${esc(verdict.reason)}”. The agent proposes it anew, and you agree on that.`;
     action = `<button class="btn small" data-action="proof-agree">${icon("check", 14)}Agree as it is</button>`;
   } else if (p.busy) {
-    ic = "play"; why = "It's running";
-    if (run.status === "requested") { title = "Asking for the proof…"; text = `Waiting for ${esc(p.machine)} to start it.${offline}`; cls = rs.online ? "" : "warn"; }
+    ic = "play";
+    if (run.status === "requested") { title = rs.online ? "Starting the proof…" : "Waiting to run the proof"; text = `${flagged}${rs.online ? ` ${esc(p.machine)} is about to run it.` : offline}`; cls = rs.online ? "" : "warn"; }
     else { title = "Proving…"; text = `Running on ${esc(p.machine)} since ${ago(run.since)}.`; }
   } else if (!p.agreed) {
-    cls = "waiting"; title = "Agree on what success looks like"; why = "Agree on it first";
-    text = last?.data.was_agreed ? `${esc(p.proposed_by)} changed it after you agreed (${esc(last.data.changed.join(", "))}). Read what changed: it can't run before you agree.`
-      : `${esc(p.proposed_by)} proposed this ${ago(p.proposed_at)}. Read it, then agree: it can't run before you do.`;
+    cls = "waiting"; title = "Agree on what success looks like";
+    text = last?.data.was_agreed ? `${esc(p.proposed_by)} changed it after you agreed (${esc(last.data.changed.join(", "))}). Read what changed: it can't run before you agree${p.ready && p.command ? ", and then runs at once" : ""}.`
+      : `${esc(p.proposed_by)} proposed this ${ago(p.proposed_at)}. Read it, then agree: it can't run before you do${p.ready && p.command ? ", and then runs at once" : ""}.`;
     action = `<button class="btn small primary" data-action="proof-agree">${icon("check", 14)}Agree</button>`;
   } else if (run?.status === "passed") {
     cls = "ok"; ic = "check-circle"; title = "Proved";
     text = verdict ? `You passed it ${ago(run.since)}${verdict.reason ? `: “${esc(verdict.reason)}”` : "."}`
       : `Passed ${ago(run.since)}${run.detail.duration_s != null ? ` in ${run.detail.duration_s}s` : ""}.`;
-    why = p.ready ? "" : "It passed";
   } else if (!p.ready) {
-    why = "The agent hasn't flagged the goal as achieved";
-    if (run?.status === "failed") { cls = "bad"; ic = "ban"; title = "Proof failed"; text = `${ago(run.since)}: ${verdict ? `you failed it: “${esc(verdict.reason)}”` : esc(run.detail.error || `exit ${run.detail.exit_code}`)}. ${p.command ? "The button turns back on" : "You judge it again"} when the agent flags the goal as achieved again.`; }
-    else if (run) { cls = "warn"; ic = "help"; title = "No answer"; text = `Asked ${ago(run.requested_at)}, and ${esc(p.machine)} never reported back.${offline}`; }
-    else { title = "Agreed"; text = `By ${esc(p.agreed.by)} ${ago(p.agreed.at)}. The button turns on when the agent flags the goal as achieved.`; }
+    if (run?.status === "failed") { cls = "bad"; ic = "ban"; title = "Proof failed"; text = `${ago(run.since)}: ${verdict ? `you failed it: “${esc(verdict.reason)}”` : esc(run.detail.error || `exit ${run.detail.exit_code}`)}. ${p.command ? "It runs again" : "You judge it again"} when the agent flags the goal as achieved again.`; }
+    else if (run) { cls = "warn"; ic = "help"; title = "No answer"; text = `Started ${ago(run.since)}, and ${esc(p.machine)} never reported back.`; }
+    else { title = "Agreed"; text = `By ${esc(p.agreed.by)} ${ago(p.agreed.at)}. ${p.command ? "It runs by itself" : "You judge the result"} when the agent flags the goal as achieved.`; }
   } else {
-    title = "Ready to prove"; text = `${esc(p.ready.by)} flagged it as achieved ${ago(p.ready.at)}${p.ready.note ? `: “${esc(p.ready.note)}”` : "."}${offline}`;
-    if (run && run.status !== "failed") { cls = "warn"; ic = "help"; title = "No answer"; text = `Asked ${ago(run.requested_at)}, and ${esc(p.machine)} never reported back.${offline} You can ask again.`; }
+    if (g.status === "active") { cls = "warn"; ic = "help"; }
+    title = run ? "No answer" : "Not run yet";
+    text = run ? `Started ${ago(run.since)}, and ${esc(p.machine)} never reported back.` : flagged;
+    if (g.status === "active" && p.command) action = `<button class="btn small primary" data-action="proof-run">${icon("play", 14)}${run ? "Run again" : "Run it"}</button>`;
   }
-  const can = p.agreed && p.ready && !p.busy && !p.awaiting_verdict;
-  // A judged proof without a command has nothing to run: you judge what the agent shows.
-  if (p.command) action += `<button class="btn small ${can ? "primary" : ""}" data-action="proof-run" ${can ? "" : `disabled title="${esc(why)}"`}>${icon("play", 14)}${run?.status === "passed" ? "Prove again" : "Prove it"}</button>`;
   const online = resumerState(rs, "resumer ");
   return `<section class="block proof"><div class="block-head"><h2>Proof</h2><span class="count" title="${esc(p.hash)}: identifies exactly what was agreed on">sha256 ${esc(p.hash.slice(0, 12))}</span><span class="spacer"></span>
-      <button class="btn small ghost danger" data-action="proof-remove" ${p.busy ? "disabled" : ""}>Remove</button></div>
+      <button class="btn small ghost danger" data-action="proof-remove" ${p.busy && run.status === "started" ? "disabled" : ""}>Remove</button></div>
     <div class="callout ${cls}" style="margin-top:0">${icon(ic, 18)}
       <div class="callout-main"><div><strong class="c-title">${title}</strong> <span class="muted">· ${text}</span></div>
         ${!run?.ran && run?.detail.output_tail ? `<details ${run.status === "failed" ? "open" : ""}><summary>Output</summary><pre class="small">${esc(run.detail.output_tail)}</pre></details>` : ""}</div>
@@ -3886,7 +3884,7 @@ document.addEventListener("click", async (e) => {
         : `if <code>${esc(p.command)}</code> exits 0 on ${esc(p.machine)}`;
       const ok = await ask(g.kind === "standard"
         ? { title: `Agree on how ${g.id} is checked?`, body: `<p>You're committing to this, its words${shown}, as what holding means: <code>${esc(p.command)}</code> runs on ${esc(p.machine)} ${everyWords(p.every)}, and exit 0 means it holds, 3 a notice, anything else a breach${p.start ? `. When it's ${esc(p.start.on.join(" or "))}, a fresh ${esc(p.start.agent)} session starts on ${esc(p.start.machine)}` : ""}. Any change to the check is logged and has to be agreed on again.</p>${p.start ? `<p>That session's permissions: ${leashHtml(p.start)}. You're agreeing to that too: nobody watches it. Giving it more (wider permissions, more allowed tools, another agent, directory or machine) has to be agreed on again; giving it less, or changing when it starts, is only logged.</p>${p.start.instructions ? `<p>It isn't told to create an outcome for the incident and propose its proof, as a standard's sessions usually are, but to follow the standard's own instructions. You're agreeing to them as well, and other ones have to be agreed on again:</p><div class="proof-script"><pre>${esc(p.start.instructions)}</pre></div>` : ""}` : ""}`, ok: "Agree" }
-        : { title: `Agree on how ${g.id} is proved?`, body: `<p>You're committing to this, its words${shown}, as what success looks like: ${how}, ${esc(g.id)} is achieved. Any change to it is logged and has to be agreed on again.</p>`, ok: "Agree" });
+        : { title: `Agree on how ${g.id} is proved?`, body: `<p>You're committing to this, its words${shown}, as what success looks like: ${how}, ${esc(g.id)} is achieved.${p.command ? ` It runs by itself ${p.ready ? "now, since the goal is already flagged as achieved" : "whenever the agent flags the goal as achieved"}: nobody asks you first${p.judged ? "" : ", and passing closes the goal"}.` : ""} Any change to it is logged and has to be agreed on again.</p>`, ok: "Agree" });
       if (ok === null) return;
       return goalAct(() => api("POST", `/api/goals/${g.id}/proof/agree`, { hash: p.hash, ...(g.kind === "standard" ? { start: p.start } : {}) }), "Agreed");
     }

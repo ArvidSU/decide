@@ -1,7 +1,7 @@
 """Fill a running server with demo data: python3 examples/seed.py
 
 Goals from a vision down to technical ones, decisions toward them in every state (waiting on you, waiting
-on another decision, decided, changed, expired), goals with a proof to agree on, ask for or judge, and feedback from
+on another decision, decided, changed, expired), goals with a proof to agree on, being run or to judge, and feedback from
 agents on Decisions itself, some of it asked for once a session was done.
 """
 import json
@@ -12,7 +12,7 @@ import urllib.request
 BASE = os.environ.get("DECISIONS_URL", "http://127.0.0.1:8787").rstrip("/")
 TOKEN = os.environ.get("DECISIONS_TOKEN", "")
 HERE = os.path.dirname(os.path.abspath(__file__))
-# The resumer on this machine runs the demo proofs when you press "Prove it".
+# The resumer on this machine runs the demo proofs.
 MACHINE = os.environ.get("DECISIONS_MACHINE") or socket.gethostname()
 AGENT, ME = "claude-code", "me"
 
@@ -175,7 +175,7 @@ def proof(gid, success, command, script):
     return call("PUT", f"/api/goals/{gid}/proof", body)["proof"]["hash"]
 
 
-# Agreed on and flagged ready: "Prove it" is on. With `decide resumer run` on this machine it really runs.
+# Agreed on and flagged ready: it runs by itself, once `decide resumer run` runs on this machine.
 agreed = proof(fast, "20 requests from outside answer with a **p95 under 200 ms**.",
                f"python3 prove_latency.py {BASE}/api/health", "prove_latency.py")
 call("POST", f"/api/goals/{fast}/proof/agree", {"hash": agreed}, ME)

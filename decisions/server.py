@@ -340,7 +340,9 @@ class Handler(BaseHTTPRequestHandler):
             max_age = float(days) * 86400 if days else None
         except ValueError:
             raise ApiError(400, "max_age_days must be a number")
-        return {"due": self.store.resumes_due(self.qs.get("machine", [""])[0], max_age, self.scope)}
+        machine = self.qs.get("machine", [""])[0]
+        return {"due": self.store.resumes_due(machine, max_age, self.scope),
+                "proofs": self.store.proofs_due(machine, self.scope)}
 
     @route("GET", "/api/resumer")
     def resumer(self):

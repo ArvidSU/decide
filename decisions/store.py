@@ -535,10 +535,14 @@ START_ON = ("breached",)
 # achieved, the condition changes, or what it starts is set anew (`proof.retargeted`).
 MIN_START_AGAIN = 600
 START_AGAIN_LIMIT = 3
-# How a goal is proved achieved: a command the resumer runs on the agent's machine when the user asks for it.
+# How a goal is proved achieved: a command the resumer runs on the proof's machine, once the user agreed to it and the
+# agent flagged the goal ready.
 # These events report on a run, and put it in that state.
 # `ran`: a judged proof's command passed, and its result waits for the user's verdict (`proof.passed` / `proof.failed`).
 PROOF_RUN_EVENTS = ("started", "ran", "passed", "failed")
+# What takes back a request that no resumer has started yet: it was for the proof, the claim and the goal as they were.
+PROOF_REQUEST_DROPS = ("proof.proposed", "proof.changed", "proof.removed", "proof.not_ready", "goal.achieved",
+                       "goal.abandoned")
 # The user agreeing to a proof, and then its result, wake the goal's steward, the way a resolution wakes the
 # session that asked a decision.
 PROOF_RESUME_TRIGGERS = ("proof.agreed", "proof.passed", "proof.failed")
@@ -2515,7 +2519,8 @@ class Store:
     # ------------------------------------------------------------------ proof: showing a goal was achieved
 
     def _proof_run(self, gid: str) -> dict | None:
-        """The latest time the proof was asked for, and how far it got."""
+        """The latest time the proof was asked for, and how far it got. None when that was taken back before a resumer
+        started it (`PROOF_REQUEST_DROPS`)."""
         req = self.conn.execute(
             "SELECT * FROM events WHERE goal_id=? AND type='proof.requested' ORDER BY seq DESC LIMIT 1", (gid,)).fetchone()
         if not req:
@@ -2530,6 +2535,10 @@ class Store:
             # A judged proof's result (output, and the visuals it made), kept through the verdict that follows.
             if run["status"] == "ran":
                 run["ran"] = {"seq": ev["seq"], "at": ev["ts"], "by": ev["actor"], "detail": run["detail"]}
+        if run["status"] == "requested" and self.conn.execute(
+                f"SELECT 1 FROM events WHERE goal_id=? AND seq>? AND type IN ({','.join('?' * len(PROOF_REQUEST_DROPS))}) "
+                "LIMIT 1", (gid, req["seq"], *PROOF_REQUEST_DROPS)).fetchone():
+            return None
         return run
 
     def _proof_failures(self, gid: str) -> int:
@@ -2713,8 +2722,10 @@ class Store:
         proof = {"visuals": [], "judged": False} | json.loads(row["proof"])
         run = self._proof_run(gid)
         waited = run and (datetime.now(timezone.utc) - parse_ts(run["since"])).total_seconds()
-        # Asked for and not reported back yet. Past its timeout it's given up on: the resumer died or is offline.
-        busy = bool(run and run["status"] in ("requested", "started") and waited <= proof["timeout"] + PROOF_GRACE)
+        # Asked for, it waits for its machine however long that's offline. Started, and past its timeout without a
+        # report, it's given up on: the resumer died.
+        busy = bool(run and (run["status"] == "requested" or (
+            run["status"] == "started" and waited <= proof["timeout"] + PROOF_GRACE)))
         # The user's to judge: a judged proof's command passed, or, without a command, the agent flagged it ready.
         verdict = bool(proof["judged"] and row["status"] == "active" and (
             (run and run["status"] == "ran" and run["hash"] == proof["hash"])
@@ -2775,7 +2786,7 @@ class Store:
                         self._set_condition(gid, row, "unchecked", actor, {
                             "hash": proof["hash"], "reason": "its sessions were given more than was agreed to"})
                 return self._goal_dict(gid)
-            if old and old["busy"]:
+            if old and old["busy"] and old["run"]["status"] == "started":
                 raise ApiError(409, f"{gid}'s proof is running; change it when it has finished")
             # Whether the goal is ready to be proved is the agent's claim about the work, not about the script.
             proof |= targets | ({"start_agreed": old["start_agreed"]} if old and "start_agreed" in old else
@@ -2798,7 +2809,7 @@ class Store:
         gid = norm_goal_id(raw_id)
         with self.tx():
             _, proof = self._proof_row(gid, scope)
-            if proof["busy"]:
+            if proof["busy"] and proof["run"]["status"] == "started":
                 raise ApiError(409, f"{gid}'s proof is running; remove it when it has finished")
             row = self._goal_row(gid)
             self._write_proof(gid, None)
@@ -3251,12 +3262,12 @@ class Store:
             raise ApiError(403, f"{actor} proposed this proof, so someone else has to {what}")
 
     def agree_proof(self, raw_id: str, body: dict, actor: str, scope: Scope = ALL) -> dict:
-        """Commit to the proof as it stands. `hash` is the one the caller looked at, so nobody agrees to a
-        version that changed underneath them; `start`, when given, is the standard's `start` target they looked at,
+        """Commit to the proof as it stands, which runs it at once if the goal is already flagged ready. `hash` is
+        the one the caller looked at, so nobody agrees to a version that changed underneath them; `start`, when given, is the standard's `start` target they looked at,
         which the hash doesn't cover. What that target lets its sessions do is agreed to with it (`start_agreed`)."""
         gid = norm_goal_id(raw_id)
         with self.tx():
-            _, proof = self._proof_row(gid, scope)
+            row, proof = self._proof_row(gid, scope)
             if body.get("hash") != proof["hash"]:
                 raise ApiError(409, f"{gid}'s proof changed (now {proof['hash'][:12]}); look at it again before agreeing")
             if "start" in body and body["start"] != proof.get("start"):
@@ -3266,12 +3277,14 @@ class Store:
                 self._write_proof(gid, proof | {"agreed": {"by": actor, "at": now_iso()}} | (
                     {"start_agreed": proof["start"]} if "start" in proof else {}))
                 self._event(None, "proof.agreed", actor, {"hash": proof["hash"]}, goal_id=gid)
+                if row["kind"] == "outcome":
+                    self._run_when_due(gid, actor)
             return self._goal_dict(gid)
 
     def ready_proof(self, raw_id: str, body: dict, actor: str, scope: Scope = ALL) -> dict:
         """The agent's claim that the goal is achieved (or, `ready: false`, that it isn't after all). It's what
-        lets the user ask for the proof. A `steward` given here takes the goal on: the session that claims the work
-        done is the one that hears how it went."""
+        runs the proof, once the user agreed to it. A `steward` given here takes the goal on: the session that claims
+        the work done is the one that hears how it went."""
         gid, steward = norm_goal_id(raw_id), _resume(body.get("steward"))
         ready = _opt_type(body, "ready", bool, True)
         note = _opt_type(body, "note", str, "")
@@ -3289,23 +3302,37 @@ class Store:
                     if ready else None})
                 self._event(None, "proof.ready" if ready else "proof.not_ready", actor,
                             {"note": note} | ({"visuals": shown} if shown else {}), goal_id=gid)
+            if ready:
+                self._run_when_due(gid, actor)
             return self._goal_dict(gid)
 
     def request_proof(self, raw_id: str, actor: str, scope: Scope = ALL) -> dict:
-        """The user asks for the proof. The resumer on the proof's machine hears `proof.requested` and runs it."""
+        """The user asks for the proof again: a run started and never reported back, say. Otherwise it's asked for by
+        itself (`_run_when_due`)."""
         gid = norm_goal_id(raw_id)
         with self.tx():
             row, proof = self._proof_row(gid, scope)
             self._outcome_only(row)
-            self._not_proposer(proof, actor, "ask for it")
+            if row["status"] != "active":
+                raise ApiError(409, f"{gid} is {row['status']}: there's nothing left to prove")
             if not proof["agreed"]:
                 raise ApiError(409, f"{gid}'s proof hasn't been agreed on")
             if not proof["ready"]:
                 raise ApiError(409, f"{gid} hasn't been flagged as ready to prove")
             if proof["busy"]:
-                raise ApiError(409, f"{gid}'s proof is already running")
+                raise ApiError(409, f"{gid}'s proof is already " + (
+                    "running" if proof["run"]["status"] == "started" else f"asked for: it runs when {proof['machine']} is online"))
             self._request(gid, proof, actor)
             return self._goal_dict(gid)
+
+    def _run_when_due(self, gid: str, actor: str):
+        """Ask for the proof as soon as it's both agreed to and flagged ready, whichever came last. The user agreed to
+        this command and these scripts, so there's nothing left to ask them. The resumer on the proof's machine runs
+        it, never the agent: the result isn't the agent's word. Without a command there's nothing to run."""
+        row = self._goal_row(gid)
+        proof = self._proof_view(gid, row)
+        if row["status"] == "active" and proof["command"] and proof["agreed"] and proof["ready"] and not proof["busy"]:
+            self._request(gid, proof, actor)
 
     def _request(self, gid: str, proof: dict, actor: str):
         """Log `proof.requested`. A judged proof without a command has nothing to run: what the agent showed when it
@@ -3898,6 +3925,18 @@ class Store:
                 if json.loads(row["resume"]).get("machine") == machine:
                     out += self._due(row["id"], self._wait_resume_state(row), cutoff)
         return out
+
+    def proofs_due(self, machine: str, scope: Scope = ALL) -> list[dict]:
+        """The proofs asked for on `machine` that no resumer has started, however long ago: it was offline, or its
+        event feed missed the request. A proof looks at how things are when it runs, so a late one is as good."""
+        cond, args = scope.where("space")
+        with self.lock:
+            rows = self.conn.execute("SELECT * FROM goals WHERE kind='outcome' AND status='active' AND proof IS NOT NULL"
+                                     f"{cond} ORDER BY num", args).fetchall()
+            views = [(row["id"], self._proof_view(row["id"], row)) for row in rows
+                     if json.loads(row["proof"])["machine"] == machine]
+        return [{"id": gid, "request_seq": p["run"]["seq"]} for gid, p in views
+                if p["busy"] and p["run"]["status"] == "requested"]
 
     @staticmethod
     def _due(subject: str, state: dict | None, cutoff: str) -> list[dict]:
