@@ -91,7 +91,10 @@ def load_config(path: str | None = None, overrides: dict | None = None) -> Confi
     for candidate in candidates:
         if candidate and os.path.exists(os.path.expanduser(candidate)):
             with open(os.path.expanduser(candidate), "rb") as fh:
-                data = tomllib.load(fh)
+                try:
+                    data = tomllib.load(fh)
+                except tomllib.TOMLDecodeError as exc:
+                    raise SystemExit(f"error: {candidate} isn't valid TOML, so fix it: {exc}")
             flat = {k: v for k, v in data.items() if not isinstance(v, dict)}
             for k, v in data.get("webhook", {}).items():
                 flat[f"webhook_{k}"] = v

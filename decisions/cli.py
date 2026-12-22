@@ -8,12 +8,14 @@ from __future__ import annotations
 
 import argparse
 import base64
+import errno
 import http.client
 import json
 import os
 import re
 import secrets
 import signal
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -242,11 +244,23 @@ def _summary(d: dict) -> str:
 def cmd_serve(args):
     from .server import serve
     from .store import SchemaError
+    cfg = load_config(args.config, {"host": args.host, "port": args.port, "db": args.db, "token": args.token})
     try:
-        serve(load_config(args.config, {"host": args.host, "port": args.port, "db": args.db, "token": args.token}),
-              insecure=args.insecure)
+        serve(cfg, insecure=args.insecure)
     except SchemaError as exc:
         raise SystemExit(f"error: {exc}")
+    except sqlite3.DatabaseError as exc:
+        raise SystemExit(_unreadable(cfg.db_path, exc))
+    except OSError as exc:
+        if exc.errno != errno.EADDRINUSE:
+            raise
+        raise SystemExit(f"error: port {cfg.port} on {cfg.host} is taken: a server may be running already. "
+                         "Stop it, or pick another with --port (`port` in the config).")
+
+
+def _unreadable(db_path: str, exc: Exception) -> str:
+    return (f"error: {db_path}: {exc}. It was left as it is: point --db (`db` in the config) at the database, "
+            "or put one back from backups/ next to it.")
 
 
 def _schema_change(store) -> str:
@@ -267,6 +281,8 @@ def cmd_migrate(args):
         store = Store(cfg)
     except SchemaError as exc:
         raise SystemExit(f"error: {cfg.db_path}: {exc}")
+    except sqlite3.DatabaseError as exc:
+        raise SystemExit(_unreadable(cfg.db_path, exc))
     print(f"{cfg.db_path}: {_schema_change(store)}")
 
 
@@ -275,7 +291,13 @@ def cmd_connect(args):
     url = args.url.rstrip("/")
     if "://" not in url:
         url = "http://" + url
-    cfg = Client(url=url, token=args.token or "").call("GET", "/api/config")
+    try:
+        cfg = Client(url=url, token=args.token or "").call("GET", "/api/config")
+        cfg["admin"], cfg["auth"]
+    except (ValueError, KeyError, TypeError):  # something else answered: a page of the GUI, or another app
+        sys.exit(f"error: {url.split('#')[0]} doesn't answer like a Decisions server. Give the server's own "
+                 "address, e.g. http://homeserver:8787, without a page's path or `#token=…` (the token goes in "
+                 "--token).")
     os.makedirs(os.path.dirname(CLIENT_CONFIG), exist_ok=True)
     fd = os.open(CLIENT_CONFIG, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "w") as fh:

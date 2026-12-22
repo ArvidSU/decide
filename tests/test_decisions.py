@@ -5399,6 +5399,31 @@ class RemoteTest(unittest.TestCase):
             self.assertTrue(os.path.exists(os.path.join(home, d, "decisions", "SKILL.md")), d)
         self.assertFalse(os.path.exists(os.path.join(home, ".codex")))
 
+    def test_serve_migrate_and_connect_say_what_to_do_instead_of_a_traceback(self):
+        env = {k: v for k, v in os.environ.items() if k != "DECISIONS_URL"} | {
+            "PYTHONPATH": ROOT, "DECISIONS_CLIENT_CONFIG": os.path.join(self.tmp, "client.toml")}
+        def fails(*args, says):
+            r = subprocess.run([sys.executable, "-m", "decisions", *args], env=env, cwd=self.tmp,
+                               capture_output=True, text=True, timeout=30)
+            self.assertNotEqual(r.returncode, 0, args)
+            self.assertNotIn("Traceback", r.stderr)
+            for part in says:
+                self.assertIn(part, r.stderr)
+        # A link to a page of the GUI, token and all, isn't the server's address: it's not saved or echoed.
+        fails("connect", self.base + "/map#token=s3cret", says=["doesn't answer like a Decisions server", "--token"])
+        self.assertFalse(os.path.exists(env["DECISIONS_CLIENT_CONFIG"]))
+        junk, bad = os.path.join(self.tmp, "junk.db"), os.path.join(self.tmp, "bad.toml")
+        with open(junk, "w") as fh:
+            fh.write("not a database, but someone's file" * 10)
+        with open(bad, "w") as fh:
+            fh.write('token = "unclosed\n')
+        fails("migrate", "--db", junk, says=["not a database", "left as it is"])
+        fails("serve", "--db", junk, "--port", "0", says=["not a database", "left as it is"])
+        self.assertTrue(open(junk).read().startswith("not a database"))
+        fails("serve", "--port", str(self.cfg.port), "--db", os.path.join(self.tmp, "o.db"),
+              says=["is taken", "--port"])
+        fails("serve", "--config", bad, says=["isn't valid TOML", "bad.toml"])
+
     def test_skill_install_keeps_a_symlink_to_a_checkout_and_replaces_a_broken_one(self):
         env = os.environ | {"PYTHONPATH": ROOT}
         install = lambda *a: subprocess.run([sys.executable, "-m", "decisions", "skill", "install", *a],
