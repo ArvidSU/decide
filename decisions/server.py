@@ -270,9 +270,13 @@ class Handler(BaseHTTPRequestHandler):
     @route("GET", "/api/decisions")
     def list_decisions(self):
         g = lambda k, d=None: self.qs.get(k, [d])[0]
+        try:
+            limit, offset = int(g("limit", 100)), int(g("offset", 0))
+        except ValueError:
+            raise ApiError(400, "limit and offset must be whole numbers") from None
         return {"decisions": self.store.list_decisions(
             status=g("status"), q=g("q"), tag=g("tag"), source=g("source"), space=g("space"),
-            resume=g("resume"), limit=int(g("limit", 100)), offset=int(g("offset", 0)), scope=self.scope)}
+            resume=g("resume"), limit=limit, offset=offset, scope=self.scope)}
 
     @route("POST", "/api/decisions")
     def create_decision(self):

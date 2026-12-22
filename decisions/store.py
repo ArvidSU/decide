@@ -837,6 +837,10 @@ def _is_url(text: str) -> bool:
 
 
 def _links(value) -> list:
+    if isinstance(value, (str, dict)):  # one link: iterating it would make one out of each character or key
+        value = [value]
+    if value and not isinstance(value, list):
+        raise ApiError(400, "links must be URLs or {url, title?, kind?} objects")
     out = []
     for item in value or []:
         if isinstance(item, str):

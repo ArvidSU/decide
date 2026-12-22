@@ -717,6 +717,15 @@ class DecisionsTest(unittest.TestCase):
         self.assertEqual(d["closed"]["at"], d["resolved_at"])
         self.assertEqual(d["resolution"]["resolved_at"], d["resolved_at"])
 
+    def test_a_single_link_is_one_link_not_a_link_per_character(self):
+        for given in ("https://example.com/a", {"url": "https://example.com/a"}):
+            self.assertEqual(self.create(links=given)["links"], [{"url": "https://example.com/a"}])
+        d = self.create()
+        d = self.call("PATCH", f"/api/decisions/{d['id']}", {"links": "https://example.com/b"}, expect=200)
+        self.assertEqual(d["links"], [{"url": "https://example.com/b"}])
+        self.call("PATCH", f"/api/decisions/{d['id']}", {"links": 7}, expect=400)
+        self.call("GET", "/api/decisions?limit=abc", expect=400)
+
     def test_resolve_can_silence_listeners(self):
         mine, everyone = Receiver(), Receiver()
         self.call("POST", "/api/webhooks", {"url": everyone.url}, expect=201)
