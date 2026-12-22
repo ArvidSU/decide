@@ -1864,7 +1864,7 @@ function waitsHtml(x) {
   if (!x.waits?.length) return "";
   return x.waits.map((w) => {
     const others = w.subjects.filter((id) => id !== x.id);
-    return `<p class="section-note wait-note">${icon("clock", 14)} ${esc(w.agent)} waits for this${others.length ? ` and ${subjectLinks(others)}` : ""} (${esc(w.id)}, ${w.settled.length} of ${w.subjects.length} settled), and resumes once all are settled.</p>`;
+    return `<p class="section-note wait-note">${icon("clock", 14)}<span>${esc(w.agent)} waits for this${others.length ? ` and ${subjectLinks(others)}` : ""} (${esc(w.id)}, ${w.settled.length} of ${w.subjects.length} settled), and resumes once ${others.length ? "all are" : "it's"} settled.</span></p>`;
   }).join("");
 }
 // What's held for a wait: the news doesn't wake the session itself; the wait tells it with the rest.
