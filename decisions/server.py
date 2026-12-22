@@ -496,6 +496,26 @@ class Handler(BaseHTTPRequestHandler):
     def report_condition(self, gid):
         return 201, self.store.report_condition(gid, self._body(), self.actor, self.scope)
 
+    @route("GET", "/api/permissions")
+    def permission_asks(self):
+        return {"asks": self.store.permission_asks(self.scope)}
+
+    @route("POST", "/api/permissions")
+    def ask_permissions(self):
+        return 201, self.store.ask_permissions(self._body(), self.actor, self.scope)
+
+    @route("POST", "/api/permissions/([^/]+)/allow")
+    def allow_permissions(self, aid):
+        return self.store.answer_permissions(aid, True, self._body(), self.actor, self.scope, self.session)
+
+    @route("POST", "/api/permissions/([^/]+)/decline")
+    def decline_permissions(self, aid):
+        return self.store.answer_permissions(aid, False, self._body(), self.actor, self.scope, self.session)
+
+    @route("DELETE", "/api/permissions/([^/]+)")
+    def withdraw_permissions(self, aid):
+        return self.store.withdraw_permissions(aid, self.actor, self.scope)
+
     @route("POST", "/api/goals/([^/]+)/pause")
     def ask_pause(self, gid):
         return 201, self.store.ask_pause(gid, self._body(), self.actor, self.scope)

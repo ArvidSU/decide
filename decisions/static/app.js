@@ -25,6 +25,7 @@ const S = {
   deliveries: [],
   cursor: 0,
   selection: new Set(),
+  allowing: new Set(), // what the next resolve also allows its session: ids of permission requests
   silenced: new Set(), // listener ids the next resolve won't notify ("resumer", "poll:<actor>", webhook id)
   focus: -1,
   editing: false,
@@ -116,6 +117,7 @@ const ICONS = {
   sort: '<path d="m7 15 5 5 5-5M7 9l5-5 5 5"/>',
   wifi: '<path d="M12 20h.01M8.5 16.4a5 5 0 0 1 7 0M5 12.9a10 10 0 0 1 14 0M2 9.3a15 15 0 0 1 20 0"/>',
   play: '<path d="m6 3 14 9-14 9z"/>',
+  key: '<circle cx="7.5" cy="15.5" r="5.5"/><path d="m21 2-9.6 9.6"/><path d="m15.5 7.5 3 3L22 7l-3-3"/>',
   lock: '<rect x="4" y="11" width="16" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/>',
   unlock: '<rect x="4" y="11" width="16" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 7.8-1.3"/>',
   target: '<circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="5"/><circle cx="12" cy="12" r="1"/>',
@@ -205,25 +207,29 @@ const byImportance = (a, b) => isHigh(b) - isHigh(a) || (a.due_at || "9999").loc
 // Waiting on another open decision: it can't be decided, or expire, until that one is. Not your concern yet.
 const isWaiting = (d) => d.status === "open" && !!d.waiting_on?.length;
 const actionable = (d) => d.status === "open" && !isWaiting(d);
+// A decision that's made, whose session has since asked to be allowed more. An open one asks along with the choice.
+const asksMore = (d) => d.status === "resolved" && !!d.permission_asks?.length;
 // What a goal's proof waits on you for, as a decision does: "agree" (you haven't agreed on it, or it changed since
 // you did), "rerun" (its run was started and never reported back: "Run again"), "judge" (a judged proof's
-// result waits for your verdict), "pause" (an agent asks to pause the standard for a time), or "" for nothing.
+// result waits for your verdict), "pause" (an agent asks to pause the standard for a time), "permissions" (a session
+// asks to be allowed more), or "" for nothing.
 function proofWaiting(g) {
-  const p = g.proof;
+  const p = g.proof, more = g.permission_asks?.length ? "permissions" : "";
   if (g.status !== "active") return "";
   // Without a check agreed on, only a pause in effect can be given another end.
-  if (!p) return g.standard?.paused && g.standard.pause_asked ? "pause" : "";
+  if (!p) return g.standard?.paused && g.standard.pause_asked ? "pause" : more;
   // You said it's the wrong proof: the agent proposes it anew before there's anything to agree on.
-  return p.awaiting_verdict ? "judge" : !p.agreed ? (p.wrong_proof ? "" : "agree") : p.ready && !p.busy && !p.proved ? "rerun" : g.standard?.pause_asked ? "pause" : "";
+  return p.awaiting_verdict ? "judge" : !p.agreed ? (p.wrong_proof ? more : "agree") : p.ready && !p.busy && !p.proved ? "rerun" : g.standard?.pause_asked ? "pause" : more;
 }
-const proofSince = (g) => ({ agree: g.proof?.proposed_at, judge: g.proof?.verdict_since, pause: g.standard?.pause_asked?.at }[proofWaiting(g)] || g.proof.ready_at);
+const proofSince = (g) => ({ agree: g.proof?.proposed_at, judge: g.proof?.verdict_since, pause: g.standard?.pause_asked?.at, permissions: g.permission_asks?.[0]?.asked_at }[proofWaiting(g)] || g.proof.ready_at);
 const byProofSince = (a, b) => proofSince(a).localeCompare(proofSince(b));
-const PROOF_WAITING = { agree: "proof to agree on", rerun: "proof never reported back", judge: "waiting for your verdict", pause: "pause to agree to" };
+const PROOF_WAITING = { agree: "proof to agree on", rerun: "proof never reported back", judge: "waiting for your verdict", pause: "pause to agree to", permissions: "asks for more" };
 const PROOF_ATTENTION = {
   agree: ["Proof to agree on", "The agent starts once you agree on how the goal is proved"],
   rerun: ["No answer from a proof", "Its run never reported back: run it again"],
   judge: ["Verdict to give", "Look at the result and say whether it's what you agreed on"],
   pause: ["Pause to agree to", "An agent asks to pause the standard for a time: it wouldn't be checked until then"],
+  permissions: ["More to allow", "A session that runs unattended asks for more than you agreed to"],
 };
 
 // Errors stay until dismissed; actions are [{label, run}] (`undo` is shorthand for one "Undo" action).
@@ -769,6 +775,8 @@ async function route() {
     if (first) return navigate(`/d/${first.id}`, true);
     const proof = S.goals.filter((g) => proofWaiting(g) && inSpace(g)).sort(byProofSince)[0];
     if (proof) return navigate(`/g/${proof.id}`, true);
+    const more = S.list.find((d) => asksMore(d) && inSpace(d));
+    if (more) return navigate(`/d/${more.id}`, true);
     renderEmpty();
   } catch (e) {
     // Let go of the page you were on: its title, keys and live updates must not act behind the error.
@@ -796,7 +804,7 @@ function renderSidebar() {
   const spaceTabs = $("#space-tabs");
   spaceTabs.hidden = !multiSpace();
   if (multiSpace()) {
-    const openIn = (s) => [...S.list.filter(actionable), ...S.goals.filter(proofWaiting)].filter((x) => !s || x.space === s).length;
+    const openIn = (s) => [...S.list.filter((d) => actionable(d) || asksMore(d)), ...S.goals.filter(proofWaiting)].filter((x) => !s || x.space === s).length;
     setHtml(spaceTabs, ["", ...spaces].map((s) => { const n = openIn(s);
       return `<button class="tab ${S.space === s ? "active" : ""} ${n ? "has-open" : ""}" data-space="${esc(s)}" ${s ? `data-accent="${esc(spaceColor(s))}"` : ""} aria-pressed="${S.space === s}">${s ? spaceDot(s) + esc(s) : "All spaces"}<span class="n">${n || ""}</span></button>`; }).join(""));
   }
@@ -806,10 +814,11 @@ function renderSidebar() {
   // The badge counts what you can act on: decisions, and proofs to agree on or run. Decisions waiting on another one come later.
   const open = list.filter(actionable).sort(byImportance);
   const proofs = S.goals.filter((g) => inSpace(g) && proofWaiting(g)).sort(byProofSince);
-  const waiting = open.length + proofs.length;
+  const more = list.filter(asksMore);
+  const waiting = open.length + proofs.length + more.length;
   const later = list.filter(isWaiting).length;
   setHtml($("#status-tabs"), Object.keys(STATUS_NAMES).map((t) =>
-    `<button class="tab ${S.status === t ? "active" : ""} ${t === "open" && waiting ? "has-open" : ""}" data-status="${t}" aria-pressed="${S.status === t}" title="${S.counts[t]} ${STATUS_NAMES[t].toLowerCase()}${t === "open" && later ? `, ${later} waiting on another decision` : ""}${t === "open" && proofs.length ? `, ${proofs.length} goal${proofs.length === 1 ? "" : "s"} with something to agree on, run or judge` : ""}">${STATUS_NAMES[t]}${t === "open" && waiting ? `<span class="n">${waiting}</span>` : ""}</button>`).join(""));
+    `<button class="tab ${S.status === t ? "active" : ""} ${t === "open" && waiting ? "has-open" : ""}" data-status="${t}" aria-pressed="${S.status === t}" title="${S.counts[t]} ${STATUS_NAMES[t].toLowerCase()}${t === "open" && later ? `, ${later} waiting on another decision` : ""}${t === "open" && proofs.length ? `, ${proofs.length} goal${proofs.length === 1 ? "" : "s"} with something to agree on, run, judge or allow` : ""}">${STATUS_NAMES[t]}${t === "open" && waiting ? `<span class="n">${waiting}</span>` : ""}</button>`).join(""));
   $("#settings-btn").classList.toggle("active", location.pathname === "/settings");
   $("#map-btn").classList.toggle("active", location.pathname === "/map" || !!S.goal);
   const openFeedback = S.feedback.filter((f) => inSpace(f) && f.status === "open").length;
@@ -832,9 +841,14 @@ function renderSidebar() {
         <span>${isHigh(open[0]) ? `High priority · ${esc(open[0].id)}` : open[0].due_at ? `${until(open[0].due_at) === "now" ? "Expiring now" : `Next expires in ${until(open[0].due_at)}`} · ${esc(open[0].id)}` : `Oldest: ${esc(open[0].id)}`}</span></div></a>`
     : proofs.length
     ? `<a href="/g/${proofs[0].id}" data-nav class="attention" title="${PROOF_ATTENTION[proofWaiting(proofs[0])][1]}">
-        <span class="att-ic">${icon("shield", 15)}</span>
+        <span class="att-ic">${icon(proofWaiting(proofs[0]) === "permissions" ? "key" : "shield", 15)}</span>
         <div><strong>${waiting} waiting on you</strong>
         <span>${PROOF_ATTENTION[proofWaiting(proofs[0])][0]} · ${esc(proofs[0].id)}</span></div></a>`
+    : more.length
+    ? `<a href="/d/${esc(more[0].id)}" data-nav class="attention" title="${PROOF_ATTENTION.permissions[1]}">
+        <span class="att-ic">${icon("key", 15)}</span>
+        <div><strong>${waiting} waiting on you</strong>
+        <span>${PROOF_ATTENTION.permissions[0]} · ${esc(more[0].id)}</span></div></a>`
     : `<div class="attention clear"><span class="att-ic">${icon("check", 15)}</span><div><strong>All caught up</strong><span>${later ? `${later} more once others are decided` : "Nothing is waiting on you"}</span></div></div>`);
   const tagsOf = decisionTags();
   const goalTagged = S.goals.some((g) => inSpace(g) && g.tags.length);
@@ -849,11 +863,12 @@ function renderSidebar() {
     ${S.listTags.length || S.listNotTags.length ? `<button class="btn small ghost" data-action="list-tags-clear">Show all</button>` : ""}
     ${goalTagged ? `<label class="inherit" title="A decision also has the tags of the goals it's a step toward, like on the map"><input type="checkbox" data-action="list-inherit" ${S.listInherit ? "checked" : ""}>Goals' tags too</label>` : ""}`);
   const q = S.q.toLowerCase();
-  let items = list.filter((d) => (S.status === "all" || d.status === S.status) &&
+  let items = list.filter((d) => (S.status === "all" || d.status === S.status || (S.status === "open" && asksMore(d))) &&
     passesTags(tagsOf(d), S.listTags, S.listNotTags) &&
     (!q || d.title.toLowerCase().includes(q) || d.id.toLowerCase().includes(q) || (d.source || "").toLowerCase().includes(q)));
   // What matters most first: open decisions by priority, then deadline, then those waiting on another one, then everything else.
-  items = [...items.filter(actionable).sort(byImportance), ...items.filter(isWaiting), ...items.filter((d) => d.status !== "open")];
+  items = [...items.filter(actionable).sort(byImportance), ...(S.status === "open" ? items.filter(asksMore) : []), ...items.filter(isWaiting),
+    ...items.filter((d) => d.status !== "open" && !(S.status === "open" && asksMore(d)))];
   const sep = `<span class="sep" aria-hidden="true">·</span>`;
   // Proofs to agree on or run are open too. They're on goals, so they filter by the goal's tags.
   const proofItems = ["open", "all"].includes(S.status) ? proofs.filter((g) =>
@@ -862,11 +877,11 @@ function renderSidebar() {
   const proofRows = proofItems.map((g) => {
     const current = S.goal?.id === g.id;
     return `<a href="/g/${esc(g.id)}" data-nav class="dl-item proof ${current ? "active" : ""}" ${current ? `aria-current="page"` : ""}>
-      <span class="si proof" title="A goal's proof">${icon("shield", 14)}</span><span class="dl-title">${esc(g.title)}</span>
+      <span class="si proof" title="${proofWaiting(g) === "permissions" ? "Asks to be allowed more" : "A goal's proof"}">${icon(proofWaiting(g) === "permissions" ? "key" : "shield", 14)}</span><span class="dl-title">${esc(g.title)}</span>
       <div class="dl-meta"><span class="dl-id">${esc(g.id)}</span>
         ${multiSpace() && !S.space ? `${sep}<span class="dl-space">${spaceDot(g.space)}${esc(g.space)}</span>` : ""}
         ${sep}<span class="dl-source">${PROOF_WAITING[proofWaiting(g)]}</span>
-        <span class="dl-due" title="${{ agree: "Proposed", judge: "Waiting for your verdict since", pause: "Asked for" }[proofWaiting(g)] || "Flagged ready"} ${esc(fullTime(proofSince(g)))}">${ago(proofSince(g))}</span>
+        <span class="dl-due" title="${{ agree: "Proposed", judge: "Waiting for your verdict since", pause: "Asked for", permissions: "Asked for" }[proofWaiting(g)] || "Flagged ready"} ${esc(fullTime(proofSince(g)))}">${ago(proofSince(g))}</span>
       </div></a>`;
   }).join("");
   setHtml($("#decision-list"), items.length || proofItems.length ? proofRows + items.map((d) => {
@@ -883,6 +898,7 @@ function renderSidebar() {
       ${statusIcon(d)}<span class="dl-title">${esc(d.title)}</span>
       <div class="dl-meta">${meta}
         ${isHigh(d) && d.status === "open" ? `<span class="dl-flag bad" title="High priority: it matters whether you answer this">${icon("flag", 12)}high</span>` : ""}
+        ${d.permission_asks?.length ? `<span class="dl-flag warn" title="Its session asks for more than you agreed to">${icon("key", 12)}asks</span>` : ""}
         ${pending ? `<span class="dl-flag" title="Waiting for values asked of the requester"><span class="dot"></span>attrs</span>` : ""}
         ${["pending", "failed"].includes(d.resume_state?.status) && (d.status === "resolved" || d.resume_state.trigger === "decision.cancelled") ? `<span class="dl-flag bad" title="The requesting agent hasn't been resumed"><span class="dot bad"></span>not resumed</span>` : ""}
         ${d.resume_state?.status === "waiting" ? `<span class="dl-flag warn" title="${esc(d.resume_state.detail?.reason || "")}"><span class="dot"></span>resume waits</span>` : ""}
@@ -1061,6 +1077,7 @@ function sessionNowText(x, agent) {
     case "to_wake": return st.status === "waiting" ? waitingText(st, agent).text : `${born ? "To be started: you appointed it." : `To be resumed with the news (${esc(st.trigger || "")}).`}${requestedText(st)}`;
     case "failed": return st.status === "capped" ? "The proof failed too many times in a row to resume it again." : `${born ? "Starting" : "Resuming"} it failed <span title="${esc(fullTime(st.since))}">${ago(st.since)}</span>${st.detail?.error ? `: ${esc(st.detail.error)}` : ""}.`;
     case "asks_you":
+      if (x.asks === "permissions") return "It asks to be allowed more.";
       if (x.kind === "decision") return `Open, for you to decide${isHigh(x) ? ", high priority" : ""}${x.due_at ? `, due in ${esc(until(x.due_at))}` : ""}.`;
       return { agree: "Its proof waits for you to agree to it.", judge: "Its result waits for your verdict.",
                rerun: "Its proof never reported back: run it again.", pause: "An agent asks you to pause it." }[x.asks];
@@ -1206,6 +1223,7 @@ const HOOK_EVENTS = {
   "Goals": { "goal.created": "Goal created", "goal.updated": "Goal edited", "goal.achieved": "Goal achieved", "goal.abandoned": "Goal abandoned", "goal.reactivated": "Goal active again", "goal.retired": "Standard retired", "goal.told": "Commented for the agent", "goal.commented": "Comment only, nobody told", "steward.appointed": "Steward appointed", "steward.set": "A session took the goal on", "steward.updated": "Steward's session updated", "steward.removed": "Steward removed" },
   "Proof": { "proof.proposed": "Proof proposed", "proof.changed": "Proof changed", "proof.retargeted": "Where it runs or what it starts changed", "proof.removed": "Proof removed", "proof.agreed": "Proof agreed on", "proof.ready": "Flagged as achieved", "proof.not_ready": "Flag taken back", "proof.started": "Proof started running", "proof.requested": "Proof asked for", "proof.ran": "Result waiting for a verdict", "proof.passed": "Proof passed", "proof.failed": "Proof failed" },
   "Standards": { "standard.breached": "Breached", "standard.notice": "Notice", "standard.holding": "Holding", "standard.unchecked": "Unchecked", "standard.started": "Session started for it", "standard.start_failed": "Session couldn't start", "standard.start_waits": "Session waiting for its hours", "standard.session_ended": "Session ended", "standard.pause_asked": "Pause asked for", "standard.paused": "Paused", "standard.pause_declined": "Pause declined", "standard.unpaused": "Pause ended" },
+  "Permissions": { "permissions.asked": "A session asks for more", "permissions.allowed": "More allowed", "permissions.declined": "More declined", "permissions.lapsed": "Asked for, and no longer open" },
   "Agent sessions": { "resume.requested": "Resume asked for", "resume.started": "Resume started", "resume.queued": "Queued in the open session", "resume.waiting": "Resume held off", "resume.skipped": "Left to the live session", "resume.finished": "Resumed", "resume.manual": "Resumed by hand", "resume.failed": "Resume failed" },
 };
 
@@ -1487,6 +1505,7 @@ function renderDecision() {
         <div class="mini-opts">${filtered.map((o) => miniHtml(o, "filtered")).join("")}</div></details>` : ""}
       ${excluded.length ? `<details class="subtle-list" ${u.openExcluded ? "open" : ""} data-key="openExcluded"><summary>Ruled out (${excluded.length})</summary>
         <div class="mini-opts">${excluded.map((o) => miniHtml(o, "excluded")).join("")}</div></details>` : ""}
+      ${asksHtml(d)}
       ${d.options.length ? decideBarHtml(d, single, parts) : ""}
     </section>
     <div class="cols">
@@ -1522,6 +1541,7 @@ function renderClosed(d) {
     ${issuesHtml("decision", d)}
     ${outcomeHtml(d)}
     ${outdatedHtml(d)}
+    ${asksHtml(d)}
     <div id="resume-card">${resumeHtml(d)}</div>
     <div class="closed-actions">
       ${r ? `<button class="btn primary" data-action="copy-provenance" title="Copy the choice, reason and link, e.g. for a commit message or PR">${icon("copy", 15)}Copy decision record</button>` : ""}
@@ -1914,17 +1934,56 @@ function heldParts(w, agent) {
   }
 }
 
-// What a session the resumer runs may do: the mode it's run with, and the tools allowed besides.
-function leashHtml(r) {
+// What a session the resumer runs may do: the mode it's run with, and the tools allowed besides. `held`: it runs
+// unattended, with what you agreed to and no more.
+function leashHtml(r, held) {
   const claude = r.agent === "claude-code", allow = [...(claude ? ["Bash(decide:*)"] : []), ...(r.allow || [])];
   const fallback = { "claude-code": "acceptEdits", codex: "workspace-write" }[r.agent];
-  const mode = r.permissions ? `<code>${esc(r.permissions)}</code>${r.permissions_set ? ", set by the agent" : r.appointed ? ", as you set them" : ", as the session had them"}`
+  const mode = r.permissions ? `<code>${esc(r.permissions)}</code>${held ? ", as you agreed" : r.permissions_set ? ", set by the agent" : r.appointed ? ", as you set them" : ", as the session had them"}`
     : fallback ? `<code>${fallback}</code>, the default` : "whatever the resumer's command gives it";
   return `${mode}${allow.length ? ` · also allowed: ${allow.map((x) => `<code>${esc(x)}</code>`).join(", ")}` : ""}`;
 }
 
 // The same for what's being shown now: a turn in a window has that window's permissions, not the recorded ones.
-const runLeashHtml = (r, st) => st?.status === "started" && st.detail?.window ? "the window's own, while the turn runs there" : leashHtml(r);
+const runLeashHtml = (r, st, held) => st?.status === "started" && st.detail?.window ? "the window's own, while the turn runs there" : leashHtml(r, held);
+
+// ------------------------------------------------------------------ a session asks to be allowed more
+
+// What a session runs with is what you agreed to. When the work needs more, it asks here, and goes on with what it has
+// until you allow it. On an open decision the answer goes with your choice; anywhere else it's given by itself.
+const withChoice = (d) => !!d.options && d.status === "open" && !isWaiting(d) && !!d.options.length;
+function wantsHtml(w) {
+  return [w.permissions ? `<code>${esc(w.permissions)}</code> mode` : "", ...(w.allow || []).map((x) => `<code>${esc(x)}</code>`),
+    ...(w.add_dirs || []).map((x) => `<code>${esc(x.replace(/^\/(Users|home)\/[^/]+/, "~"))}</code> to work in`)].filter(Boolean).join(", ");
+}
+function asksHtml(subject) {
+  return (subject.permission_asks || []).map((x) => {
+    const session = x.for === "session", choice = withChoice(subject), on = S.allowing.has(x.id);
+    const title = session ? "The session asks for more to carry this out" : `More is asked for the sessions ${esc(subject.id)} starts`;
+    const wants = session ? `+ ${wantsHtml(x.wants)}` : diffHtml(x.diff);
+    const after = session ? `It runs with nobody watching, so it does only what you agreed to. If you allow this, it keeps it, wherever it's resumed; no other session gets it.`
+      : `Nobody watches those sessions. If you allow this, every one it starts from then on has it.`;
+    return `<div class="callout asks" role="region" aria-label="Asks for more">${icon("key", 18)}
+      <div class="callout-main"><div><strong class="c-title">${title}</strong> <span class="muted">· ${esc(x.asked_by)}, <span title="${esc(fullTime(x.asked_at))}">${ago(x.asked_at)}</span></span></div>
+        <dl class="kv"><dt>Has</dt><dd>${x.has ? leashHtml(x.has, true) : "no sessions"}</dd><dt>Wants</dt><dd>${wants}</dd><dt>Why</dt><dd>${esc(x.why)}</dd></dl>
+        ${x.declined ? `<div class="small">You declined the same <span title="${esc(fullTime(x.declined.at))}">${ago(x.declined.at)}</span>${x.declined.note ? `: “${esc(x.declined.note)}”` : ""}.</div>` : ""}
+        <div class="small">${after} Without your answer it goes on with what it has.</div>
+        ${choice ? `<label class="check-label"><input type="checkbox" data-action="ask-tick" data-id="${esc(x.id)}" ${on ? "checked" : ""}> Allow for this session, when I decide</label>` : ""}</div>
+      <div class="callout-actions"><button class="btn small ghost" data-action="ask-decline" data-id="${esc(x.id)}">Decline…</button>
+        ${choice ? "" : `<button class="btn small primary" data-action="ask-allow" data-id="${esc(x.id)}">${icon("check", 14)}Allow</button>`}</div></div>`;
+  }).join("");
+}
+
+function permissionText(e) {
+  const x = e.data, quote = (t) => (t ? `<div class="sub">“${esc(t)}”</div>` : "");
+  const what = x.session_id ? wantsHtml(x.wants) : "more for the sessions it starts";
+  switch (e.type) {
+    case "permissions.asked": return `asked to be allowed ${what}${quote(x.why)}`;
+    case "permissions.allowed": return `<strong>allowed</strong> ${what}${x.session_id ? `, which the session <code>${esc(x.session_id.slice(0, 8))}</code> keeps` : ""}${quote(x.note)}`;
+    case "permissions.declined": return `declined ${what}${quote(x.note)}`;
+    case "permissions.lapsed": return `left unanswered whether to allow ${what}: ${esc(x.because)}`;
+  }
+}
 
 // Is the requesting agent going to be picked back up? One status line, one recovery action, details folded away.
 function resumeHtml(d) {
@@ -1939,7 +1998,8 @@ function resumeHtml(d) {
   // again when you decide.
   const fill = d.status === "open" && ["options.suggested", "attributes.requested"].includes(st?.trigger);
   const again = d.status === "open" && (fill || told || upstream);
-  const why = expired ? " to tell it this expired" : gone ? " to tell it this no longer applies" : told ? " with your comment" : fill ? " to fill in what you asked for" :
+  const answered = { "permissions.allowed": " with what you allowed", "permissions.declined": " to tell it what you declined" }[st?.trigger];
+  const why = answered ? answered : expired ? " to tell it this expired" : gone ? " to tell it this no longer applies" : told ? " with your comment" : fill ? " to fill in what you asked for" :
     upstream ? " to check this still fits what it depends on" : "";
   const copyBtn = (primary) => `<button class="btn small ${primary ? "primary" : ""}" data-action="copy-resume">${icon("terminal", 14)}${d.resume_command ? "Copy resume command" : "Copy session ID"}</button>`;
   let cls = "", ic = "play", title, text = "", actions = "";
@@ -1978,7 +2038,7 @@ function resumeHtml(d) {
   const online = resumerState(rs, "");
   return `<div class="callout resume ${cls}">${icon(ic, 18)}
     <div class="callout-main"><div><strong class="c-title">${title}</strong> <span class="muted">· ${text}</span> · ${sessionLink(r, "Session history")}</div>
-      <div class="small muted">Permissions: ${runLeashHtml(r, st)}</div>
+      <div class="small muted">Permissions: ${runLeashHtml(r, st, d.leash)}</div>
       ${progressHtml(st?.status === "held" ? st.wait.resume_state : st)}
       <details><summary>Session details</summary><dl class="kv">
         <dt>Agent</dt><dd>${agent}</dd>
@@ -2232,6 +2292,7 @@ const HEARD = {
   "decision.resolved": "Decided", "decision.expired": "Expired", "decision.cancelled": "Cancelled", "decision.reopened": "Reopened",
   "decision.told": "Your comment", "goal.told": "Your comment", "options.suggested": "Your own option", "attributes.requested": "Attribute you ask for",
   "dependency.edited": "Edit to what it depends on", "proof.agreed": "Proof agreed to", "proof.passed": "Proof passed", "proof.failed": "Proof failed",
+  "permissions.allowed": "What you allow it", "permissions.declined": "What you decline",
   "goal.reactivated": "Reactivated", "proof.removed": "Proof removed", "goal.achieved": "Achieved", "goal.abandoned": "Abandoned", "goal.retired": "Retired", "standard.breached": "Breached", "standard.notice": "Notice",
   "standard.paused": "Paused", "standard.pause_declined": "Pause declined", "standard.unpaused": "Pause over",
 };
@@ -2276,6 +2337,7 @@ const EVENT_ICONS = {
   "decision.cancelled": "ban", "decision.expired": "clock", "decision.reminded": "flag", "decision.commented": "message", "decision.told": "send", "options.added": "plus", "options.suggested": "plus", "options.updated": "pencil",
   "option.removed": "minus", "options.excluded": "x", "options.included": "undo", "attributes.requested": "help",
   "attributes.request_cancelled": "ban", "webhook.acked": "check", "webhook.redelivered": "send", "webhook.created": "webhook", "webhook.updated": "webhook", "webhook.deleted": "webhook",
+  "permissions.asked": "key", "permissions.allowed": "check", "permissions.declined": "ban", "permissions.lapsed": "clock",
   "decision.unblocked": "unlock", "dependency.changed": "link", "dependency.edited": "link", "resume.started": "play", "resume.queued": "clock", "resume.finished": "check", "resume.failed": "ban", "resume.skipped": "play", "resume.manual": "check", "resume.waiting": "clock", "resume.requested": "play",
 };
 const EVENT_TONE = { "decision.resolved": "resolved", "decision.expired": "bad", "resume.failed": "bad" };
@@ -2333,6 +2395,7 @@ function eventText(e, d = S.d) {
     case "resume.waiting": return `held off resuming the agent session${x.reason ? quote(x.reason) : ""}`;
     case "resume.manual": return "resumed the agent session by hand";
     case "resume.requested": return `asked for the agent session to be resumed again${x.note ? quote(x.note) : ""}`;
+    case "permissions.asked": case "permissions.allowed": case "permissions.declined": case "permissions.lapsed": return permissionText(e);
     case "webhook.acked": return `acknowledged a webhook delivery`;
     case "webhook.redelivered": return `re-fired a webhook delivery`;
     case "webhook.created": return `added a webhook to <span class="mono">${esc(x.webhook.url)}</span>`;
@@ -2996,6 +3059,7 @@ function goalEventText(e) {
       : "start" in x && !x.resume ? (x.start ? `made it start ${esc(x.start.agent)} sessions in <code>${esc(x.start.cwd || "~")}</code> when it's ${esc(x.start.on.join(" or "))}, with permissions ${leashHtml(x.start)}` : "made it start no sessions")
       : "start" in x ? `changed the sessions it wakes or starts${x.start ? `: a new ${esc(x.start.agent)} session when it's ${esc(x.start.on.join(" or "))}, with permissions ${leashHtml(x.start)}` : ": it starts none"}`
       : `made the ${esc(x.resume?.agent || "agent")} session <code>${esc(x.resume?.session_id || "")}</code> the one to tell how it goes`;
+    case "permissions.asked": case "permissions.allowed": case "permissions.declined": case "permissions.lapsed": return permissionText(e);
     case "steward.set": return `took the goal on: the ${esc(x.steward.agent)} session <code>${esc(x.steward.session_id.slice(0, 8))}</code> on ${esc(x.steward.machine)} is its steward${x.previous ? `, after <code>${esc(x.previous.slice(0, 8))}</code>` : ""}`;
     case "steward.updated": return `changed what the steward has: it works in <code>${esc(x.steward.cwd || "~")}</code>, with permissions ${leashHtml(x.steward)}`;
     case "steward.appointed": return `appointed a new ${esc(x.steward.agent)} session its steward, in <code>${esc(x.steward.cwd)}</code> on ${esc(x.steward.machine)}, with permissions ${leashHtml({ ...x.steward, appointed: false, permissions_set: false }).replace(", as the session had them", "")}`;
@@ -3033,8 +3097,8 @@ function stewardHtml(g) {
       <div class="callout-main"><div><strong class="c-title">Nobody is listening</strong> <span class="muted">· No agent session is on this goal, so nobody ${g.proof && !g.proof.agreed ? "starts when you agree to its proof, or " : ""}answers your comments. Appoint one, or give an agent session ${esc(g.id)}: it takes the goal on with <code>decide goal steward ${esc(g.id)}</code>.</span></div></div>
       <div class="callout-actions">${appointBtn(true)}</div></div></section>`;
   const agent = esc(r.agent), rs = S.stewardResumer || {}, where = `the ${agent} session on ${esc(r.machine)}`;
-  const news = { "proof.failed": "that the proof failed", "proof.passed": "that the proof passed", "proof.agreed": "that you agreed to the proof", "goal.told": "your comment" }[st.trigger] || "the news";
-  const doing = { "proof.failed": "fixing what failed", "proof.passed": "carrying on after the proof passed", "proof.agreed": "doing the work you agreed to", "goal.told": "working on your comment" }[st.trigger] || "working on it";
+  const news = { "proof.failed": "that the proof failed", "proof.passed": "that the proof passed", "proof.agreed": "that you agreed to the proof", "goal.told": "your comment", "permissions.allowed": "what you allowed", "permissions.declined": "what you declined" }[st.trigger] || "the news";
+  const doing = { "proof.failed": "fixing what failed", "proof.passed": "carrying on after the proof passed", "proof.agreed": "doing the work you agreed to", "goal.told": "working on your comment", "permissions.allowed": "carrying on with what you allowed", "permissions.declined": "carrying on without what you declined" }[st.trigger] || "working on it";
   const born = st.trigger === "steward.appointed";
   const copyBtn = `<button class="btn small" data-action="goal-copy-resume">${icon("terminal", 14)}${g.steward_command ? "Copy resume command" : "Copy session ID"}</button>`;
   const stale = st.status === "pending" && Date.now() - new Date(st.since).getTime() > 60000;
@@ -3074,7 +3138,7 @@ function stewardHtml(g) {
       <dt>Session</dt><dd>${sessionLink(r, `<code>${esc(r.session_id.slice(0, 8))}</code>`)} · ${r.appointed ? "you appointed it" : "it took the goal on"}</dd>
       <dt>Runs on</dt><dd>${esc(r.machine)} · ${resumerState(rs, "resumer ")}</dd>
       ${r.cwd ? `<dt>Works in</dt><dd><code>${esc(r.cwd.replace(/^\/(Users|home)\/[^/]+/, "~"))}</code></dd>` : ""}
-      <dt>Permissions</dt><dd>${leashHtml(r)}</dd></dl></details>
+      <dt>Permissions</dt><dd>${leashHtml(r, g.leash)}</dd></dl></details>
   </section>`;
 }
 
@@ -3419,6 +3483,7 @@ function renderGoal() {
     ${head}
     ${goalStatusHtml(g)}
     ${waitsHtml(g)}
+    ${asksHtml(g)}
     ${stewardHtml(g)}
     <section class="block" id="goal-listeners">${goalListenersHtml(g)}</section>
     ${proofHtml(g)}
@@ -3467,6 +3532,11 @@ function renderGoal() {
 }
 
 // Like act(), for goals: true once the server confirmed it.
+function answerAsk(id, answer, note) {
+  S.allowing.delete(id);
+  return (S.d ? act : goalAct)(() => api("POST", `/api/permissions/${encodeURIComponent(id)}/${answer}`, { note }), answer === "allow" ? "Allowed" : "Declined");
+}
+
 async function goalAct(fn, okMsg) {
   try {
     await fn();
@@ -3961,6 +4031,12 @@ document.addEventListener("click", async (e) => {
       if (!v) return;
       return goalAct(() => api("POST", `/api/goals/${g.id}/pause/agree`, { until: new Date(Date.now() + Number(v.for) * 1000).toISOString(), reason: v.reason }), `${g.id} is paused`);
     }
+    case "ask-tick": return void (S.allowing.has(a.dataset.id) ? S.allowing.delete(a.dataset.id) : S.allowing.add(a.dataset.id));
+    case "ask-allow": return answerAsk(a.dataset.id, "allow", "");
+    case "ask-decline": {
+      const note = await ask({ title: "Decline what it asks for?", body: "<p>It's told, and goes on with what it has.</p>", field: "Why? (optional: what to do instead helps it)", ok: "Decline" });
+      return note === null ? undefined : answerAsk(a.dataset.id, "decline", note);
+    }
     case "pause-agree": {
       const g = S.goal, asked = g.standard.pause_asked;
       return goalAct(() => api("POST", `/api/goals/${g.id}/pause/agree`, { until: asked.until, reason: asked.reason }), `${g.id} is paused`);
@@ -4126,6 +4202,11 @@ async function resolve() {
   S.resolveError = null;
   let ok = false;
   try {
+    // What you ticked it may do goes first, so the session has it when your choice wakes it.
+    for (const x of (d.permission_asks || []).filter((x) => S.allowing.has(x.id))) {
+      await api("POST", `/api/permissions/${encodeURIComponent(x.id)}/allow`, {});
+      S.allowing.delete(x.id);
+    }
     await api("POST", `/api/decisions/${d.id}/resolve`, { selected: [...S.selection], note, filters, silence });
     ok = true;
     S.resolving = false;

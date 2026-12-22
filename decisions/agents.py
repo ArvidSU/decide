@@ -191,6 +191,13 @@ def leash(target: dict) -> str:
     return out + (f", also allowed: {', '.join(allow)}" if allow else "")
 
 
+def more_words(wants: dict) -> str:
+    """What a session asks for besides what it may do, in words."""
+    return ", ".join([*([f"permissions {wants['permissions']}"] if wants.get("permissions") else []),
+                      *(f"allowed {x}" for x in wants.get("allow", [])),
+                      *(f"reaching {d}" for d in wants.get("add_dirs", []))])
+
+
 def detect_permissions(agent: str, session_id: str) -> str | None:
     """What the session may do right now, as the agent records it in the session's transcript: Claude Code's
     permission mode (default, acceptEdits, auto, plan, bypassPermissions, …), Codex's sandbox mode (read-only,

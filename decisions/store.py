@@ -23,7 +23,8 @@ from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 
-from .agents import AGENTS, PERMISSIONS, leash, manual_command, takes_session_id
+from .agents import AGENTS, PERMISSIONS, manual_command, more_words, takes_session_id
+from .agents import leash as leash_words
 from .config import Config
 
 SCHEMA = """
@@ -147,6 +148,32 @@ CREATE TABLE IF NOT EXISTS goals (
   pause TEXT
 );
 CREATE INDEX IF NOT EXISTS goals_by_space ON goals(space, status);
+
+-- The sessions that run with nobody watching, so that they may do only what the user agreed to: the steward the user
+-- appointed (kind `steward`) and those a standard starts (`start`), for the goal `goal_id`. `given` {agent, machine, cwd,
+-- permissions?, allow?, add_dirs?} is what that is, with what the user allowed since. It holds wherever the session is
+-- recorded. An agent that names its own sessions (Codex) has a row for that name too: `started_as` is the one it had.
+CREATE TABLE IF NOT EXISTS leashes (
+  session_id TEXT PRIMARY KEY,
+  goal_id TEXT NOT NULL REFERENCES goals(id),
+  kind TEXT NOT NULL,
+  given TEXT NOT NULL,
+  started_as TEXT
+);
+
+-- What an agent asks the user to allow besides, until it's answered: for the session `session_id`, or for those the
+-- standard `subject` starts (session_id NULL). `subject`: the decision or goal on whose page the user answers. `wants`
+-- {permissions?, allow?, add_dirs?}, only what it doesn't have; for a standard {start}, all of what it would start.
+CREATE TABLE IF NOT EXISTS permission_asks (
+  id TEXT PRIMARY KEY,
+  subject TEXT NOT NULL,
+  session_id TEXT,
+  wants TEXT NOT NULL,
+  why TEXT NOT NULL,
+  asked_by TEXT NOT NULL,
+  asked_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS permission_asks_by_subject ON permission_asks(subject);
 
 CREATE TABLE IF NOT EXISTS goal_links (
   goal_id TEXT NOT NULL REFERENCES goals(id),
@@ -306,7 +333,7 @@ CREATE INDEX IF NOT EXISTS waits_by_status ON waits(status);
 
 # The version of SCHEMA. Each database records the version it's at in `PRAGMA user_version`.
 # Changing SCHEMA means adding one to this and a migration below.
-SCHEMA_VERSION = 13
+SCHEMA_VERSION = 14
 
 # The accents a space can have. The GUI has the shades of each (app.css, `[data-accent]`).
 SPACE_COLORS = ("indigo", "teal", "orange", "pink", "green", "purple", "blue", "slate")
@@ -454,6 +481,37 @@ def _pauses(conn):
 
 MIGRATIONS[13] = _pauses
 
+
+def _leashes(conn):
+    """14: what the user agreed that an unattended session may do is kept by session, and more can be asked for. The
+    log says it for the stewards they appointed. A session a standard started had what the standard's sessions get;
+    what that was then isn't in the log, so it's taken to be what was last agreed to. Nothing is asked for yet."""
+    conn.execute("""CREATE TABLE leashes (
+        session_id TEXT PRIMARY KEY, goal_id TEXT NOT NULL REFERENCES goals(id), kind TEXT NOT NULL,
+        given TEXT NOT NULL, started_as TEXT)""")
+    conn.execute("""CREATE TABLE permission_asks (
+        id TEXT PRIMARY KEY, subject TEXT NOT NULL, session_id TEXT, wants TEXT NOT NULL, why TEXT NOT NULL,
+        asked_by TEXT NOT NULL, asked_at TEXT NOT NULL)""")
+    conn.execute("CREATE INDEX permission_asks_by_subject ON permission_asks(subject)")
+    given = lambda t: canonical({k: t[k] for k in ("agent", "machine", "cwd", "permissions", "allow", "add_dirs") if t.get(k)})
+    put = lambda *row: conn.execute("INSERT OR IGNORE INTO leashes VALUES (?,?,?,?,?)", row)
+    for gid, raw in conn.execute("SELECT goal_id, data FROM events WHERE type IN ('steward.appointed', 'steward.set') "
+                                 "AND json_extract(data, '$.steward.appointed') ORDER BY seq").fetchall():
+        data = json.loads(raw)
+        put(data["steward"]["session_id"], gid, "steward", given(data["steward"]), data.get("previous")
+            if conn.execute("SELECT 1 FROM leashes WHERE session_id=?", (data.get("previous"),)).fetchone() else None)
+    for gid, raw, proof in conn.execute(
+            "SELECT e.goal_id, e.data, g.proof FROM events e JOIN goals g ON g.id = e.goal_id WHERE e.type='standard.started' "
+            "AND json_extract(e.data, '$.session_id') IS NOT NULL ORDER BY e.seq").fetchall():
+        data, proof = json.loads(raw), json.loads(proof or "{}")
+        start = proof.get("start_agreed") or proof.get("start") or {}
+        if start.get("agent") == data.get("agent"):
+            put(data["session_id"], gid, "start", given(start | {"machine": data.get("machine") or start["machine"],
+                                                                 "cwd": data.get("cwd")}), None)
+
+
+MIGRATIONS[14] = _leashes
+
 DEFAULT_WEBHOOK_EVENTS = [
     "decision.resolved",
     "decision.reopened",
@@ -491,6 +549,14 @@ UPSTREAM_EDITED = "dependency.edited"
 # The fields of a decision whose change is news for the decisions that depend on it.
 CONTENT_FIELDS = ("title", "context", "attributes", "min_select", "max_select", "visuals")
 QUIET_EVENTS = ("decision.commented", "goal.commented")
+# An unattended session does only what the user agreed to, and can ask for more: `permissions.asked` {ask, session_id?,
+# wants, why}, on the decision or goal where the user answers. Nothing waits for the answer: the session, or the
+# standard, goes on with what it has. `allowed` gives it, `declined` {note?} doesn't, and the session asking is told of
+# either. `lapsed` {because}: nobody answered before it was settled some other way.
+PERMISSION_ANSWERS = ("permissions.allowed", "permissions.declined")
+MAX_WHY = 500
+# Why something lapsed that the session hears about with the rest: it goes on without an answer.
+UNANSWERED = ("decided without an answer to it", "the decision expired")
 DEADLINE_ACTOR = "deadline"
 # Actor for what a decision's dependencies do to it: cancel it when it no longer applies, unlock it.
 DEPENDENCY_ACTOR = "dependency"
@@ -566,11 +632,12 @@ WAIT_ACTOR = "wait"
 # steward (`_steward_state`): what `listeners` says they hear. A standard's proof is a check, which never passes or
 # fails: a breach starts a session of its own.
 REQUESTER_HEARS = {True: ("decision.resolved", "decision.expired", *FILL_TRIGGERS, "decision.told", UPSTREAM_EDITED),
-                   False: ("decision.resolved", "decision.told")}
-STEWARD_HEARS = {"outcome": (*PROOF_RESUME_TRIGGERS, "goal.told"), "standard": ("proof.agreed", "goal.told")}
+                   False: ("decision.resolved", "decision.told", *PERMISSION_ANSWERS)}
+STEWARD_HEARS = {"outcome": (*PROOF_RESUME_TRIGGERS, "goal.told", *PERMISSION_ANSWERS),
+                 "standard": ("proof.agreed", "goal.told", *PERMISSION_ANSWERS)}
 # The events of a decision and of a goal, by how their types start: which of a webhook's are about which.
-SUBJECT_EVENTS = {"D": ("decision.", "option", "attributes.", "dependency.", "resume."),
-                  "G": ("goal.", "proof.", "standard.", "steward.", "resume.")}
+SUBJECT_EVENTS = {"D": ("decision.", "option", "attributes.", "dependency.", "permissions.", "resume."),
+                  "G": ("goal.", "proof.", "standard.", "steward.", "permissions.", "resume.")}
 # Every type of event there is, by what it's about: what a wait, a webhook or the feed can be asked for. A type is
 # never taken out: the log keeps the events of old ones, and they can still be asked for.
 EVENT_TYPES = tuple(f"{family}.{name}" for family, names in {
@@ -585,6 +652,7 @@ EVENT_TYPES = tuple(f"{family}.{name}" for family, names in {
                 "pause_declined unpaused",
     "steward": "set updated appointed removed",
     "wait": "created done cancelled",
+    "permissions": "asked allowed declined lapsed",
     "resume": "requested started queued waiting skipped finished failed manual",
     "webhook": "created updated deleted acked redelivered",
     "feedback": "sent updated asked ask_finished ask_failed",
@@ -1098,7 +1166,8 @@ def _start(value) -> dict | None:
         raise ApiError(400, "start.on must be a list of the conditions that start a session: notice, breached")
     out = _resume(value | {"session_id": "-"})
     del out["session_id"]
-    out.pop("started_as", None)
+    for k in ("started_as", "why"):
+        out.pop(k, None)
     if "prompt" in out:
         raise ApiError(400, "start.prompt isn't taken: the session is told about the standard. start.instructions "
                             "replaces the steps it's given (create an outcome, propose its proof)")
@@ -1168,8 +1237,7 @@ def start_widened(agreed: dict | None, now: dict | None) -> list[str]:
         return ["sessions"]
     wider = [k for k in ("agent", "machine", "cwd") if (agreed.get(k) or "") != (now.get(k) or "")]
     wider += [k for k in ("add_dirs", "allow") if set(now.get(k) or []) - set(agreed.get(k) or [])]
-    mode = lambda t: t.get("permissions") or (AGENTS[t["agent"]].permissions if t["agent"] in AGENTS else "")
-    was, to = mode(agreed), mode(now)
+    was, to = _mode(agreed), _mode(now)
     if "agent" not in wider and was != to and not any(was in order and to in order and order.index(to) < order.index(was)
                              for order in MODE_ORDER):
         wider.append("permissions")
@@ -1185,8 +1253,8 @@ def start_words(start: dict | None) -> str:
     if not start:
         return "no sessions"
     return "\n".join([f"{start['agent']} sessions on {start['machine']}", f"in {start.get('cwd') or '~'}",
-                      *(f"also reaching {d}" for d in start.get("add_dirs", [])), *leash(start).split(", also allowed: ", 1)[:1], *(
-                          f"also allowed: {x}" for x in leash(start).split(", also allowed: ", 1)[1:]),
+                      *(f"also reaching {d}" for d in start.get("add_dirs", [])), *leash_words(start).split(", also allowed: ", 1)[:1], *(
+                          f"also allowed: {x}" for x in leash_words(start).split(", also allowed: ", 1)[1:]),
                       *([f"starting only between {' and '.join(start['between'])}, {start['machine']}'s time"]
                         if start.get("between") else []),
                       *(["told what to do by Decisions: an outcome for each incident, and its proof"]
@@ -1215,17 +1283,53 @@ def _proved(proof: dict) -> bool:
     return bool(run and run["status"] == "passed" and run["hash"] == proof["hash"])
 
 
-def _as_appointed(gid: str, old: dict, target: dict) -> dict:
-    """What's recorded when the session the user appointed {gid}'s steward records itself, there or anywhere else it's
-    to be resumed for: where it works and what it may do stay as the user set them, since nobody watches it. It can
-    give itself less; more is a new appointment."""
-    given = [k for k in ("add_dirs", "allow") if k in target] + (
-        ["permissions", "permissions_set"] if target.get("permissions_set") else [])
-    if wider := [k for k in start_widened(old, target) if k in given]:
-        raise ApiError(403, f"the user appointed this session {gid}'s steward with {leash(old)}, and nobody watches it, so "
-                            f"it can't give itself more ({', '.join(wider)}). Leave that out. If the work needs it, say so "
-                            f"with `decide goal comment {gid}`: the user can appoint a steward that may do more")
-    return old | {k: target[k] for k in ("session_id", "prompt") if k in target} | {k: target[k] for k in given}
+def _given(target: dict) -> dict:
+    """The part of a session's or a standard's target that the user agrees to: where it works and what it may do."""
+    return {k: target[k] for k in ("agent", "machine", "cwd", "permissions", "allow", "add_dirs") if target.get(k)}
+
+
+def _mode(target: dict) -> str:
+    return target.get("permissions") or (AGENTS[target["agent"]].permissions if target["agent"] in AGENTS else "")
+
+
+def _within(given: dict, target: dict) -> tuple[dict, dict]:
+    """What `target` asks for, apart: what it's recorded with, no more than `given` to it, and what it wants besides.
+    Where it works stays as it was given. Only what was set on purpose counts: the permissions a session has now
+    (without `permissions_set`) ask for nothing."""
+    out, wants = dict(given), {}
+    for k in ("allow", "add_dirs"):
+        if k in target:
+            if more := [x for x in target[k] if x not in given.get(k, [])]:
+                wants[k] = more
+            else:
+                out[k] = target[k]
+    if target.get("permissions_set") and target.get("permissions"):
+        if "permissions" in start_widened(given, given | {"permissions": target["permissions"]}):
+            wants["permissions"] = target["permissions"]
+        else:
+            out |= {"permissions": target["permissions"], "permissions_set": True}
+    return out, wants
+
+
+def _with_more(target: dict, wants: dict, had: str | None = None) -> dict:
+    """`target` with what was allowed besides. `had`: the mode that was given before: one that recorded itself with
+    less than that asked for less, and keeps it."""
+    out = target | {k: list(dict.fromkeys([*target.get(k, []), *wants[k]])) for k in ("allow", "add_dirs") if k in wants}
+    if "permissions" in wants and (had is None or _mode(target) == had):
+        out = {k: v for k, v in out.items() if k != "permissions_set"} | {"permissions": wants["permissions"]}
+    return out
+
+
+def start_name(gid: str, start: dict) -> str:
+    """What a session a standard starts goes by until it has an id: an agent that names its own is told this, and says
+    it (`started_as`) when it records itself."""
+    return f"{gid}/{start['trigger_seq']}/{start.get('attempt', 1)}"
+
+
+def _why(value) -> str:
+    if value is not None and (not isinstance(value, str) or len(value) > MAX_WHY):
+        raise ApiError(400, f"why must be text of at most {MAX_WHY} characters")
+    return (value or "").strip()
 
 
 def _resume(value) -> dict | None:
@@ -1235,7 +1339,7 @@ def _resume(value) -> dict | None:
     required = ("session_id", "agent", "machine")
     if not isinstance(value, dict) or not all(isinstance(value.get(k), str) and value[k].strip() for k in required):
         raise ApiError(400, "resume must be an object with 'session_id', 'agent' and 'machine' (and usually 'cwd')")
-    for k in ("cwd", "prompt", "started_as"):
+    for k in ("cwd", "prompt", "started_as", "why"):
         if k in value and not isinstance(value[k], str):
             raise ApiError(400, f"resume.{k} must be a string")
     dirs = value.get("add_dirs")
@@ -1257,7 +1361,7 @@ def _resume(value) -> dict | None:
     if not isinstance(value.get("permissions_set", False), bool):
         raise ApiError(400, "resume.permissions_set must be true or false")
     # add_dirs: directories besides cwd that the resumed session may reach (e.g. a git worktree of the project).
-    out = {k: value[k] for k in ("session_id", "cwd", "agent", "prompt", "machine", "permissions", "started_as") if k in value}
+    out = {k: value[k] for k in ("session_id", "cwd", "agent", "prompt", "machine", "permissions", "started_as", "why") if k in value}
     if value.get("permissions_set") and "permissions" in out:
         out["permissions_set"] = True
     if allow:
@@ -1509,7 +1613,7 @@ class Store:
             if goal is None and goal_id:
                 goal = self._goal_dict(goal_id)
             # What the snapshot doesn't have: a comment's words, what was edited upstream.
-            said = data if etype == UPSTREAM_EDITED else \
+            said = data if etype == UPSTREAM_EDITED or etype.startswith("permissions.") else \
                 {"text": data["text"]} if etype in TOLD_EVENTS + QUIET_EVENTS and data.get("text") else None
             self._enqueue(sub, seq, ts, decision_id, etype, actor, snapshot, goal=goal, said=said)
 
@@ -1624,6 +1728,8 @@ class Store:
             "resume": (resume := json.loads(row["resume"]) if row["resume"] else None),
             "resume_command": manual_command(resume),
             "resume_state": self._resume_state(did, row),
+            "leash": self._leash_ref(resume),
+            "permission_asks": self._asks(did),
             "selected_options": [o for o in options if resolution and o["id"] in resolution["selected"]],
             "pending_attribute_requests": pending,
             "pending_descriptions": undescribed,
@@ -1795,6 +1901,7 @@ class Store:
                          f", falling back on {picked}" if selected else "") +
                         f", and this only applied if it picked {' or '.join(when)}.")
                 self.conn.execute("UPDATE decisions SET status='cancelled', updated_at=? WHERE id=?", (now_iso(), did))
+                self._lapse(did, DEPENDENCY_ACTOR, "the decision was cancelled")
                 self._event(did, "decision.cancelled", DEPENDENCY_ACTOR,
                             {"note": note, "previous_status": "open", "previous_resolution": None, "dependency": change})
                 self._settle_dependents(did, was_open=True)
@@ -1831,7 +1938,8 @@ class Store:
         if res and (w := self._holding_wait(did, resume, res["type"], res["seq"])):
             state = self._held_state(state, w)
         return self._with_comments("decision_id", did, state, start,
-                                   resume["session_id"] if row["status"] == "open" else None)
+                                   resume["session_id"] if row["status"] == "open" else None,
+                                   answered=resume["session_id"], wakes=row["status"] != "open")
 
     def _told_cancelled(self, did: str, row) -> bool:
         """Whether a cancelled decision wakes the session that asked it: when a decision it depended on cancelled it,
@@ -1898,20 +2006,29 @@ class Store:
             return None
         return {k: v for k, v in p.items() if k not in ("pid", "ts")}
 
-    def _with_comments(self, col: str, subject: str, state: dict, after: int, upstream_for: str | None = None) -> dict:
+    def _with_comments(self, col: str, subject: str, state: dict, after: int, upstream_for: str | None = None,
+                       answered: str | None = None, wakes: bool = True) -> dict:
         """A comment sent to the agent (`*.told`) since `after`, and after what `state` is about, is the latest
         thing to wake its session with; so is an edit to a decision it depends on (`dependency.edited`), with
         `upstream_for` the session to tell (None: not while it's closed), except an edit that session made itself.
         What it hadn't been woken with yet comes along (`also`), so one wake-up tells it everything. `comments`
         and `updates`: what was sent to it, and the edits upstream, that it hasn't heard since it was last woken
-        (or a live wait was left to hear it), while it's still to be woken."""
-        types = ("decision.told", "goal.told", *((UPSTREAM_EDITED,) if upstream_for else ()))
-        own = lambda r: r["type"] == UPSTREAM_EDITED and json.loads(r["data"]).get("session") == upstream_for
+        (or a live wait was left to hear it), while it's still to be woken.
+        The user's answer to what it asked to be allowed (`answered`: the session) wakes it too, or while its decision
+        is open (`wakes` False), waits for that; `permissions`: the answers it hasn't heard, and what lapsed."""
+        types = ("decision.told", "goal.told", *((UPSTREAM_EDITED,) if upstream_for else ()),
+                 *PERMISSION_ANSWERS, "permissions.lapsed")
+        def own(r):  # not news for this session
+            data = json.loads(r["data"])
+            return (r["type"] == UPSTREAM_EDITED and data.get("session") == upstream_for) or (
+                r["type"].startswith("permissions.") and data.get("session_id") not in (None, answered)) or (
+                r["type"] == "permissions.lapsed" and data["because"] not in UNANSWERED)
+        quiet = lambda r: r["type"] == "permissions.lapsed" or (r["type"] in PERMISSION_ANSWERS and not wakes)
         rows = lambda lo, hi=None: [r for r in self.conn.execute(
             f"SELECT * FROM events WHERE {col}=? AND type IN ({','.join('?' * len(types))}) AND seq>?"
             + (" AND seq<=?" if hi is not None else "") + " ORDER BY seq",
             (subject, *types, lo, *((hi,) if hi is not None else ()))) if not own(r)]
-        told = (rows(max(after, state.get("trigger_seq") or 0)) or [None])[-1]
+        told = ([r for r in rows(max(after, state.get("trigger_seq") or 0)) if not quiet(r)] or [None])[-1]
         if told:
             earlier = state
             state = self._wake_state(col, subject, told["type"], told["seq"], told["ts"])
@@ -1926,8 +2043,11 @@ class Store:
                 "('resume.started', 'resume.queued', 'resume.manual', 'resume.skipped')", (subject, state["trigger_seq"])).fetchone()[0]
             unheard = rows(heard, state["trigger_seq"])
             if comments := [{"seq": r["seq"], "ts": r["ts"], "actor": r["actor"], "text": json.loads(r["data"])["text"]}
-                            for r in unheard if r["type"] != UPSTREAM_EDITED]:
+                            for r in unheard if r["type"] in TOLD_EVENTS]:
                 state["comments"] = comments
+            if answers := [{"type": r["type"], "seq": r["seq"], "ts": r["ts"], "actor": r["actor"]} | json.loads(r["data"])
+                           for r in unheard if r["type"].startswith("permissions.")]:
+                state["permissions"] = answers
             if updates := [{"seq": r["seq"], "ts": r["ts"]} | json.loads(r["data"])
                            for r in unheard if r["type"] == UPSTREAM_EDITED]:
                 state["updates"] = [{k: v for k, v in u.items() if k != "session"} for u in updates]
@@ -1975,6 +2095,7 @@ class Store:
             shown, files = visuals(body.get("visuals"))
             deps = self._check_dependencies(did, space, _dependencies(body.get("depends_on", [])), applies=True)
             goals = self._check_goals(_goal_ids(body.get("goals", []), "goals"), space)
+            resume, more = self._leashed(_resume(body.get("resume")))
             priority = _priority(_opt_type(body, "priority", str, "normal"))
             due_reason = _opt_type(body, "due_reason", str, "").strip()
             # The clock starts once it can be decided, not while it waits on another decision.
@@ -1999,7 +2120,7 @@ class Store:
                  canonical(_links(body.get("links"))), canonical(_issues(body.get("issues") or [])),
                  canonical(_opt_type(body, "tags", list, [])),
                  canonical(_opt_type(body, "metadata", dict, {})), due_at,
-                 key, ts, ts, canonical(r) if (r := self._leashed(_resume(body.get("resume")))) else None, canonical(shown),
+                 key, ts, ts, canonical(resume) if resume else None, canonical(shown),
                  priority, due_reason, canonical(fallback) if fallback else None,
                  None if waiting else next_reminder(priority, due_at)),
             )
@@ -2011,6 +2132,7 @@ class Store:
             hooks = body.get("webhooks") or ([body["webhook"]] if body.get("webhook") else [])
             created_subs = [self._create_sub(h, did, space) for h in hooks]
             self._event(did, "decision.created", actor, {"decision": self._decision_dict(did)})
+            self._ask_more(did, resume, more, actor)
             out = self._decision_dict(did)
             # Secrets are only ever revealed in the response that created them.
             out["webhooks"] = created_subs
@@ -2087,7 +2209,7 @@ class Store:
                     k: d[k] for k in ("id", "space", "url", "title", "source", "status", "tags", "created_at",
                                       "updated_at", "resolved_at", "priority", "due_at", "due_reason", "resolution", "closed",
                                       "pending_attribute_requests", "min_select", "max_select", "resume",
-                                      "resume_state", "waiting_on", "outdated_by", "issues")
+                                      "resume_state", "permission_asks", "waiting_on", "outdated_by", "issues")
                 } | {"option_count": counts[0], "excluded_count": counts[1] or 0,
                      "goals": [g["goal"] for g in d["goals"]]})
         return out
@@ -2134,9 +2256,13 @@ class Store:
                     if val != old:
                         changes[field] = [old, val]
                         sets[field] = canonical(val)
+            asks_more = None
             if "resume" in body:
-                val = self._leashed(_resume(body["resume"]))
+                val, more = self._leashed(_resume(body["resume"]))
                 old = json.loads(row["resume"]) if row["resume"] else None
+                asks_more = val and more and (val, more)
+                if old and (not val or val["session_id"] != old["session_id"]):
+                    self._lapse(did, actor, "another session is resumed for it", old["session_id"])
                 if val != old:
                     changes["resume"] = [old, val]
                     sets["resume"] = canonical(val) if val else None
@@ -2196,6 +2322,8 @@ class Store:
                 # Dropping the last dependency it was waiting on lets it be decided now.
                 if "depends_on" in changes and row["status"] == "open" and was_waiting and not self._open_upstreams(did):
                     self._unlock(did, None)
+            if asks_more:
+                self._ask_more(did, *asks_more, actor)
             if body.get("add_options"):
                 news += self._add_options(did, _opt_type(body, "add_options", list), actor)
             self._tell_dependents(did, actor, session, decision_edit_diff(changes) + news)
@@ -2281,6 +2409,8 @@ class Store:
             data = {"resolution": resolution, "previous_status": row["status"], "previous_resolution": previous}
             if silence:
                 data["silenced"] = silence
+            if row["status"] == "open":
+                self._lapse(did, actor, UNANSWERED[0])
             self._event(did, "decision.resolved", actor, data, ts=ts)
             if not _confirms(data):
                 self._settle_dependents(did, was_open=row["status"] == "open")
@@ -2323,6 +2453,8 @@ class Store:
             self.conn.execute(
                 "UPDATE decisions SET status=?, resolution=NULL, resolved_at=NULL, due_at=?, due_reason=?, remind_at=?, "
                 "updated_at=? WHERE id=?", (status, *clock.values(), now_iso(), did))
+            if status == "cancelled":
+                self._lapse(did, actor, "the decision was cancelled")
             self._event(did, etype, actor, data)
             if status != row["status"]:
                 self._settle_dependents(did, was_open=row["status"] == "open")
@@ -2347,6 +2479,7 @@ class Store:
                     continue
                 self.conn.execute("UPDATE decisions SET status='expired', updated_at=? WHERE id=?",
                                   (now_iso(), row["id"]))
+                self._lapse(row["id"], DEADLINE_ACTOR, UNANSWERED[1])
                 self._event(row["id"], "decision.expired", DEADLINE_ACTOR,
                             {"due_at": row["due_at"], "due_reason": row["due_reason"], "priority": row["priority"],
                              "fallback": self._fallback_view(row), "previous_status": "open"})
@@ -2480,6 +2613,8 @@ class Store:
             "steward": (steward := json.loads(row["steward"]) if row["steward"] else None),
             "steward_command": manual_command(steward),
             "steward_state": self._steward_state(gid, row, proof),
+            "leash": self._leash_ref(steward),
+            "permission_asks": self._asks(gid, proof),
             "proof": proof,
             "standard": self._standard_view(gid, row, proof),
             "serves": [self._goal_ref(up) for up in self._serves_ids(gid)],
@@ -2499,7 +2634,7 @@ class Store:
             raise ApiError(400, f"{'an' if kind == 'outcome' else 'a'} {kind}'s status is one of {', '.join(KIND_STATUSES[kind])}")
         steward = _resume(body.get("steward"))
         with self.tx():
-            steward = self._leashed(steward)
+            steward, more = self._leashed(steward)
             num = self.conn.execute("SELECT COALESCE(MAX(num), 0) + 1 FROM goals").fetchone()[0]
             gid, ts = f"G-{num}", now_iso()
             serves = self._check_serves(gid, space, _goal_ids(body.get("serves", []), "serves"))
@@ -2512,9 +2647,9 @@ class Store:
                  None if status == "active" else ts, kind, "unchecked" if kind == "standard" else None,
                  canonical(steward) if steward else None))
             self._write_serves(gid, serves)
-            out = self._goal_dict(gid)
-            self._event(None, "goal.created", actor, {"goal": out}, goal_id=gid)
-            return out
+            self._event(None, "goal.created", actor, {"goal": self._goal_dict(gid)}, goal_id=gid)
+            self._ask_more(gid, steward, more, actor)
+            return self._goal_dict(gid)
 
     def get_goal(self, raw_id: str, scope: Scope = ALL) -> dict:
         gid = norm_goal_id(raw_id)
@@ -2567,6 +2702,7 @@ class Store:
                                             "session_id": steward["session_id"],
                                             "status": self._steward_state(row["id"], row, p)["status"]},
                     "standard": self._standard_view(row["id"], row, p),
+                    "permission_asks": self._asks(row["id"], p),
                     "decisions": {"total": n["total"], "open": n["open"], "resolved": n["resolved"]}})
         return out
 
@@ -2622,6 +2758,7 @@ class Store:
             if changes:
                 self._event(None, "goal.updated", actor, {"changes": changes}, goal_id=gid)
             if status != row["status"]:
+                self._lapse(gid, actor, f"the goal is {status}")
                 self._event(None, GOAL_EVENTS[status], actor, {"note": note, "previous_status": row["status"]},
                             goal_id=gid)
                 # Abandoning it took back the run that was asked for. One that was achieved isn't proved again
@@ -2686,7 +2823,7 @@ class Store:
             "SELECT COALESCE(MAX(seq), 0) FROM events WHERE goal_id=? AND type IN ('proof.proposed', 'proof.retargeted') "
             "AND COALESCE(json_extract(data, '$.resume'), json_extract(data, '$.proof.resume')) IS NOT NULL",
             (gid,)).fetchone()[0]
-        return self._with_comments("goal_id", gid, state, owned)
+        return self._with_comments("goal_id", gid, state, owned, answered=steward["session_id"])
 
     def _write_steward(self, gid: str, row, steward: dict | None, actor: str):
         """Make a session the goal's steward (`steward.set`), or record it anew with other directories or permissions
@@ -2695,30 +2832,226 @@ class Store:
         same = old and steward and old["session_id"] == steward["session_id"]
         if old and steward and old.get("appointed") and not same and self._is_appointed(gid, old, steward):
             steward = steward | {"started_as": old["session_id"]}
-        steward = self._leashed(steward, gid)
-        if steward == old or not steward:
-            return
-        self.conn.execute("UPDATE goals SET steward=?, updated_at=? WHERE id=?", (canonical(steward), now_iso(), gid))
-        self._event(None, "steward.updated" if same else "steward.set", actor, {"steward": steward} | (
-            {"previous": old["session_id"]} if old and not same else {}), goal_id=gid)
+        steward, more = self._leashed(steward, gid)
+        if steward and steward != old:
+            if old and not same:
+                self._lapse(gid, actor, "another session took the goal on", old["session_id"])
+            self.conn.execute("UPDATE goals SET steward=?, updated_at=? WHERE id=?", (canonical(steward), now_iso(), gid))
+            self._event(None, "steward.updated" if same else "steward.set", actor, {"steward": steward} | (
+                {"previous": old["session_id"]} if old and not same else {}), goal_id=gid)
+        self._ask_more(gid, steward, more, actor)
 
-    def _leashed(self, target: dict | None, gid: str | None = None) -> dict | None:
-        """`target`, the session to resume, with no more than the user gave it if they appointed it: that holds
-        whatever it's recorded for (another goal, a decision, a wait), and after it stepped down. The log says what
-        that was: the last time it was recorded as the steward of the goal it was appointed to. `appointed` is only
-        kept for that goal (`gid`), and `started_as`, the id it was appointed with when it named itself (Codex), isn't."""
+    # ------------------------------------------------------------------ what an unattended session may do
+
+    def _leash(self, session_id: str | None) -> dict | None:
+        row = session_id and self.conn.execute("SELECT * FROM leashes WHERE session_id=?", (session_id,)).fetchone()
+        return dict(row) | {"given": json.loads(row["given"])} if row else None
+
+    def _leash_ref(self, target: dict | None) -> dict | None:
+        """Why the session `target` may do only what the user agreed to: {goal, kind}. None when nobody has to."""
+        x = target and self._leash(target["session_id"])
+        return {"goal": x["goal_id"], "kind": x["kind"]} if x else None
+
+    def _put_leash(self, session_id: str, gid: str, kind: str, given: dict, started_as: str | None = None):
+        self.conn.execute("INSERT OR REPLACE INTO leashes (session_id, goal_id, kind, given, started_as) VALUES (?,?,?,?,?)",
+                          (session_id, gid, kind, canonical(_given(given)), started_as))
+
+    def _leashed(self, target: dict | None, gid: str | None = None) -> tuple[dict | None, dict | None]:
+        """`target`, the session to resume, with no more than the user agreed to if it runs unattended by their leave
+        (`leashes`): that holds whatever it's recorded for (another goal, a decision, a wait), and after it stepped
+        down. And what it asks for besides, {wants, why}, for `_ask_more`. `appointed` is only kept for the goal it was
+        appointed to (`gid`). A session that isn't in `leashes` has what it says."""
         if not target:
-            return None
-        started_as = target.get("started_as")
-        target = {k: v for k, v in target.items() if k != "started_as"}
-        ev = self.conn.execute(
-            "SELECT goal_id, data FROM events WHERE type IN (?, 'steward.set', 'steward.updated') AND "
-            "json_extract(data, '$.steward.session_id') IN (?, ?) AND json_extract(data, '$.steward.appointed') "
-            "ORDER BY seq DESC LIMIT 1", (APPOINTED, target["session_id"], started_as)).fetchone()
-        if not ev:
-            return target
-        out = _as_appointed(ev["goal_id"], json.loads(ev["data"])["steward"], target)
-        return out if ev["goal_id"] == gid else {k: v for k, v in out.items() if k != "appointed"}
+            return None, None
+        started_as, why = target.get("started_as"), _why(target.get("why"))
+        target = {k: v for k, v in target.items() if k not in ("started_as", "why")}
+        leash = self._leash(target["session_id"])
+        if not leash and (leash := self._leash(started_as)):  # it names itself: from now on it's known by that
+            self._put_leash(target["session_id"], leash["goal_id"], leash["kind"], leash["given"], started_as)
+            leash["started_as"] = started_as
+        if not leash:
+            return target, None
+        out, wants = _within(leash["given"], target)
+        if wants and not why:
+            raise ApiError(400, f"this session runs with nobody watching, with what the user agreed to "
+                                f"({leash_words(leash['given'])}): " + (
+                                    f"they appointed it {leash['goal_id']}'s steward" if leash["kind"] == "steward" else
+                                    f"{leash['goal_id']} started it") + f". It can ask for more ({more_words(wants)}): say why the work "
+                                "needs it, with --why \"…\", and the user answers that. Until they allow it, it goes on with "
+                                "what it has")
+        out |= {"session_id": target["session_id"]} | {k: target[k] for k in ("prompt",) if k in target}
+        if leash["started_as"]:
+            out["started_as"] = leash["started_as"]
+        if leash["kind"] == "steward" and leash["goal_id"] == gid:
+            out["appointed"] = True
+        return out, {"wants": wants, "why": why} if wants else None
+
+    def _place_to_ask(self, session_id: str, space: str | None = None) -> str:
+        """Where the user is asked what a session wants, when it doesn't say: the goal it tends, the one it runs for
+        first, or else the decision it asked last. The answer wakes the session there."""
+        leash = self._leash(session_id)
+        inside, args = (" AND space=?", (space,)) if space else ("", ())
+        for sql, extra in (("SELECT id FROM goals WHERE status='active' AND json_extract(steward, '$.session_id')=?" + inside
+                            + " ORDER BY id=? DESC, updated_at DESC", (leash["goal_id"],)),
+                           ("SELECT id FROM decisions WHERE status IN ('open', 'resolved') AND json_extract(resume, "
+                            "'$.session_id')=?" + inside + " ORDER BY num DESC", ())):
+            if found := self.conn.execute(sql + " LIMIT 1", (session_id, *args, *extra)).fetchone():
+                return found["id"]
+        raise ApiError(409, "the user is asked on the page of a goal this session tends or a decision it asked, and it has "
+                            "none yet. For an incident or a piece of work, create its outcome first (`decide goal create "
+                            "\"…\" --serves " + leash["goal_id"] + "`): this session is then its steward, and can ask there")
+
+    def _ask_more(self, subject: str | None, target: dict | None, more: dict | None, actor: str, space: str | None = None):
+        """Ask the user to allow a session what it wants besides (`_leashed`), on `subject`, or where they'd be asked for
+        it. Asking again there replaces what it asked before; the same again changes nothing."""
+        if more:
+            sid = target["session_id"]
+            self._write_ask(subject or self._place_to_ask(sid, space), sid, more["wants"], more["why"], actor)
+
+    def _write_ask(self, subject: str, session_id: str | None, wants: dict, why: str, actor: str):
+        old = self.conn.execute("SELECT * FROM permission_asks WHERE subject=? AND session_id IS ?", (subject, session_id)).fetchone()
+        if old and (json.loads(old["wants"]), old["why"]) == (wants, why):
+            return
+        if old:
+            self.conn.execute("DELETE FROM permission_asks WHERE id=?", (old["id"],))
+        aid = f"pa-{uuid.uuid4().hex[:12]}"
+        self.conn.execute("INSERT INTO permission_asks VALUES (?,?,?,?,?,?,?)",
+                          (aid, subject, session_id, canonical(wants), why, actor, now_iso()))
+        self._on(subject, "permissions.asked", actor, {"ask": aid, "session_id": session_id, "wants": wants, "why": why}
+                 | ({"replaces": old["id"]} if old else {}))
+
+    def _on(self, subject: str, etype: str, actor: str, data: dict) -> int:
+        return self._event(None, etype, actor, data, goal_id=subject) if subject.startswith("G-") else \
+            self._event(subject, etype, actor, data)
+
+    def _asks(self, subject: str, proof: dict | None = None) -> list[dict]:
+        """What the user is asked to allow on a decision's or goal's page, oldest first."""
+        return [self._ask_view(r, proof) for r in self.conn.execute(
+            "SELECT * FROM permission_asks WHERE subject=? ORDER BY asked_at, id", (subject,)).fetchall()]
+
+    def _ask_view(self, row, proof: dict | None = None) -> dict:
+        """`has`: what the session (or, `for: start`, the sessions the standard starts) may do now. `declined`: when the
+        user last said no to the same."""
+        wants, sid, subject = json.loads(row["wants"]), row["session_id"], row["subject"]
+        out = {"id": row["id"], "subject": subject, "subject_status": self._subject_row(subject)["status"], "for": "session" if sid else "start", "session_id": sid, "wants": wants,
+               "why": row["why"], "asked_by": row["asked_by"], "asked_at": row["asked_at"]}
+        if sid:
+            leash = self._leash(sid)
+            out |= {"has": leash["given"], "goal": leash["goal_id"]}
+        else:
+            proof = proof or json.loads(self._goal_row(subject)["proof"])
+            out |= {"has": proof.get("start"), "goal": subject, "widened": start_widened(proof.get("start"), wants["start"]),
+                    "diff": _line_diff(start_words(proof.get("start")), start_words(wants["start"]))}
+        no = self.conn.execute(
+            "SELECT ts, data FROM events WHERE type='permissions.declined' AND json_extract(data, '$.session_id') IS ? AND "
+            "json_extract(data, '$.wants')=? AND (? IS NOT NULL OR goal_id=?) ORDER BY seq DESC LIMIT 1",
+            (sid, row["wants"], sid, subject)).fetchone()
+        return out | {"declined": {"at": no["ts"], "note": json.loads(no["data"]).get("note", "")} if no else None}
+
+    def _lapse(self, subject: str, actor: str, because: str, session_id: str | None = None, start: bool = False):
+        """What was asked for there and nobody answered is off (`permissions.lapsed`): all of it, what `session_id` asked
+        for, or with `start`, what was asked for the sessions the standard starts."""
+        cond, args = (" AND session_id IS NULL", ()) if start else (" AND session_id=?", (session_id,)) if session_id else ("", ())
+        for r in self.conn.execute("SELECT * FROM permission_asks WHERE subject=?" + cond, (subject, *args)).fetchall():
+            self.conn.execute("DELETE FROM permission_asks WHERE id=?", (r["id"],))
+            self._on(subject, "permissions.lapsed", actor, {
+                "ask": r["id"], "session_id": r["session_id"], "wants": json.loads(r["wants"]), "because": because})
+
+    def permission_asks(self, scope: Scope = ALL) -> list[dict]:
+        """Everything the user is asked to allow, oldest first."""
+        with self.lock:
+            rows = self.conn.execute("SELECT * FROM permission_asks ORDER BY asked_at, id").fetchall()
+            return [self._ask_view(r) | {"title": subject["title"]} for r in rows
+                    if scope.allows((subject := self._subject_row(r["subject"]))["space"])]
+
+    def _subject_row(self, subject: str, scope: Scope = ALL):
+        return self._goal_row(subject, scope) if subject.startswith("G-") else self._decision_row(subject, scope)
+
+    def ask_permissions(self, body: dict, actor: str, scope: Scope = ALL) -> dict:
+        """An unattended session asks for more than the user agreed to: `{session: {session_id, agent, machine,
+        permissions? (with permissions_set), allow?, add_dirs?, why}, on?}`. `on`: the goal it tends or the decision it
+        asked where the user is asked; left out, `_place_to_ask`. They're told there what it has, what it wants and
+        why, and the session goes on with what it has until they allow it."""
+        target = _resume(body.get("session"))
+        if not target:
+            raise ApiError(400, "session: the one that asks ({session_id, agent, machine}); `decide permissions ask` says it")
+        on = norm_subject(body["on"]) if body.get("on") else None
+        with self.tx():
+            if on:
+                row = self._subject_row(on, scope)
+                own = json.loads(row["steward" if on.startswith("G-") else "resume"] or "{}").get("session_id")
+                if own != target["session_id"]:
+                    raise ApiError(409, f"{on} isn't this session's, so it wouldn't be told the answer there. Leave --on out, and "
+                                        "it's asked on the goal this session tends or the decision it asked")
+                if row["status"] not in ("active", "open", "resolved"):
+                    raise ApiError(409, f"{on} is {row['status']}: nothing is asked there any more")
+            clean, more = self._leashed(target)
+            if not self._leash(target["session_id"]):
+                raise ApiError(409, "nobody has to allow this session more: it isn't one the user appointed or a standard started. "
+                                    "Set what it's resumed with where it's recorded, with --permissions and --allow (`decide "
+                                    "edit D-12 …`, `decide goal steward G-3 …`)")
+            if not more:
+                raise ApiError(409, f"this session has that already: {leash_words(self._leash(target['session_id'])['given'])}")
+            on = on or self._place_to_ask(target["session_id"])
+            self._subject_row(on, scope)
+            self._ask_more(on, clean, more, actor)
+            return self._ask_view(self.conn.execute("SELECT * FROM permission_asks WHERE subject=? AND session_id=?",
+                                                    (on, target["session_id"])).fetchone())
+
+    def _ask_row(self, aid: str, scope: Scope):
+        row = self.conn.execute("SELECT * FROM permission_asks WHERE id=?", (aid,)).fetchone()
+        if not row or not scope.allows(self._subject_row(row["subject"])["space"]):
+            raise ApiError(404, f"nobody asks for {aid} any more: it was answered, asked anew, or the work moved on")
+        return row
+
+    def answer_permissions(self, aid: str, allow: bool, body: dict, actor: str, scope: Scope = ALL,
+                           session: str | None = None) -> dict:
+        """The user allows what an agent asked for (`permissions.allowed`), exactly that and for good, or declines it
+        (`permissions.declined`), with a `note` for the agent. A session has it from its next turn, wherever it's
+        recorded; a standard's sessions from the next one it starts. Returns the decision or goal it was asked on."""
+        note = _opt_type(body, "note", str, "").strip()
+        with self.tx():
+            row = self._ask_row(aid, scope)
+            subject, sid, wants = row["subject"], row["session_id"], json.loads(row["wants"])
+            if session or actor == row["asked_by"]:
+                raise ApiError(403, "an agent asked for this, so the user answers it, on "
+                                    f"{self.cfg.public_url}/{'g' if subject.startswith('G-') else 'd'}/{subject}")
+            self.conn.execute("DELETE FROM permission_asks WHERE id=?", (aid,))
+            data = {"ask": aid, "session_id": sid, "wants": wants, "why": row["why"], "asked_by": row["asked_by"]} | (
+                {"note": note} if note else {})
+            if allow and sid:
+                data["given"] = self._give(sid, wants)
+            self._on(subject, "permissions.allowed" if allow else "permissions.declined", actor, data)
+            if allow and not sid:
+                proof = self._proof_view(subject, self._goal_row(subject))
+                self._write_proof(subject, proof | {"start": wants["start"], "start_agreed": wants["start"]})
+                self._event(None, "proof.retargeted", actor, {"hash": proof["hash"], "start": wants["start"], "ask": aid},
+                            goal_id=subject)
+            return self._goal_dict(subject) if subject.startswith("G-") else self._decision_dict(subject)
+
+    def _give(self, sid: str, wants: dict) -> dict:
+        """Give a session more, for good, everywhere it's to be resumed. Returns what it may do now."""
+        leash = self._leash(sid)
+        had, given = _mode(leash["given"]), _with_more(leash["given"], wants)
+        self._put_leash(sid, leash["goal_id"], leash["kind"], given, leash["started_as"])
+        for table, col in (("decisions", "resume"), ("goals", "steward"), ("waits", "resume")):
+            for r in self.conn.execute(f"SELECT id, {col} FROM {table} WHERE json_extract({col}, '$.session_id')=?", (sid,)).fetchall():
+                self.conn.execute(f"UPDATE {table} SET {col}=? WHERE id=?",
+                                  (canonical(_with_more(json.loads(r[col]), wants, had)), r["id"]))
+        # What it asked for elsewhere, and has now.
+        for r in self.conn.execute("SELECT * FROM permission_asks WHERE session_id=?", (sid,)).fetchall():
+            _, left = _within(given, json.loads(r["wants"]) | {"permissions_set": True})
+            if not left:
+                self._lapse(r["subject"], "permissions", "it was allowed elsewhere", sid)
+        return given
+
+    def withdraw_permissions(self, aid: str, actor: str, scope: Scope = ALL) -> dict:
+        """The agent takes back what it asked for (`permissions.lapsed`)."""
+        with self.tx():
+            row = self._ask_row(aid, scope)
+            view = self._ask_view(row)
+            self._lapse(row["subject"], actor, "taken back", row["session_id"], start=not row["session_id"])
+            return view
 
     def _is_appointed(self, gid: str, old: dict, steward: dict) -> bool:
         """Whether the session is the one the user appointed, saying who it is: an agent that names its own sessions
@@ -2751,6 +3084,9 @@ class Store:
                 raise ApiError(409, f"{gid} is {row['status']}: make it active again to appoint a steward")
             old = json.loads(row["steward"]) if row["steward"] else None
             self.conn.execute("UPDATE goals SET steward=?, updated_at=? WHERE id=?", (canonical(steward), now_iso(), gid))
+            if old:
+                self._lapse(gid, actor, "the user appointed another steward", old["session_id"])
+            self._put_leash(steward["session_id"], gid, "steward", steward)
             self._event(None, APPOINTED, actor, {"steward": steward} | ({"previous": old["session_id"]} if old else {}),
                         goal_id=gid)
             return self._goal_dict(gid)
@@ -2763,6 +3099,7 @@ class Store:
             if not row["steward"]:
                 raise ApiError(409, f"{gid} has no steward")
             self.conn.execute("UPDATE goals SET steward=NULL, updated_at=? WHERE id=?", (now_iso(), gid))
+            self._lapse(gid, actor, "it stepped down", json.loads(row["steward"])["session_id"])
             self._event(None, "steward.removed", actor, {"previous": json.loads(row["steward"])["session_id"]}, goal_id=gid)
             return self._goal_dict(gid)
 
@@ -2892,7 +3229,8 @@ class Store:
         """Propose how the goal is proved achieved, or change it. A change is logged with both hashes and
         has to be agreed on again. `steward` (as a decision's `resume`): the session that proposes it, which takes
         the goal on. A standard's `start` is kept when left out, and isn't part of the hash, but what it lets the sessions it starts do is agreed to: giving them more than
-        that (`start_widened`) takes the agreement back, as a change to the check does. Less doesn't."""
+        that (`start_widened`) is asked for (`permission_asks`, with a `why`), and the check goes on as agreed until the user allows
+        it. In a new proposal it's agreed to with the check. Less takes no agreement."""
         gid, steward = norm_goal_id(raw_id), _resume(body.get("steward"))
         with self.tx():
             row = self._goal_row(gid, scope)
@@ -2908,20 +3246,27 @@ class Store:
             leashed = (old["start_agreed"] if "start_agreed" in old else old.get("start")) if old and standard else None
             if old and old["hash"] == proof["hash"]:
                 if any(v != old.get(k) for k, v in targets.items()):
-                    widened = start_widened(leashed, targets["start"]) if standard and old["agreed"] else []
-                    # The one who asks for more is the proposer of that, and can't agree to it.
-                    again = {"agreed": None, "start_agreed": leashed, "proposed_by": actor,
-                             "proposed_at": now_iso()} if widened else (
-                                 {"start_agreed": leashed} if standard and old["agreed"] else {})
-                    self._write_proof(gid, old | targets | again)
-                    self._event(None, "proof.retargeted", actor, {"hash": proof["hash"]} | targets | (
-                        {"was_agreed": True, "widened": widened} if widened else {}), goal_id=gid)
-                    if widened:
-                        self._set_condition(gid, row, "unchecked", actor, {
-                            "hash": proof["hash"], "reason": "its sessions were given more than was agreed to"})
+                    if old["agreed"] and (widened := start_widened(leashed, targets["start"])):
+                        # More than was agreed to is asked for. The check goes on meanwhile, with what it starts as it is.
+                        if not (why := _why(body.get("why"))):
+                            raise ApiError(400, f"that gives the sessions {gid} starts more than the user agreed to "
+                                                f"({', '.join(widened)}), and nobody watches those: say why they need it, with --why "
+                                                "\"…\", and the user answers that. Until they allow it, the check and its sessions "
+                                                "go on as agreed")
+                        self._write_ask(gid, None, {"start": targets["start"]}, why, actor)
+                        return self._goal_dict(gid)
+                    self._lapse(gid, actor, "what it starts was changed", start=True)
+                    self._write_proof(gid, old | targets | ({"start_agreed": leashed} if old["agreed"] else {}))
+                    self._event(None, "proof.retargeted", actor, {"hash": proof["hash"]} | targets, goal_id=gid)
                 return self._goal_dict(gid)
             if old and old["busy"] and old["run"]["status"] == "started":
                 raise ApiError(409, f"{gid}'s proof is running; change it when it has finished")
+            # What was asked for the sessions it starts goes along in the new proposal, and is agreed to with it.
+            asked = old and self.conn.execute("SELECT wants FROM permission_asks WHERE subject=? AND session_id IS NULL", (gid,)).fetchone()
+            if asked:
+                if targets.get("start") == old.get("start"):
+                    targets["start"] = json.loads(asked["wants"])["start"]
+                self._lapse(gid, actor, "it's part of the check proposed since", start=True)
             # Whether the goal is ready to be proved is the agent's claim about the work, not about the script.
             proof |= targets | ({"start_agreed": old["start_agreed"]} if old and "start_agreed" in old else
                                 {"start_agreed": leashed} if old and standard and old["agreed"] else {})
@@ -2947,6 +3292,7 @@ class Store:
                 raise ApiError(409, f"{gid}'s proof is running; remove it when it has finished")
             row = self._goal_row(gid)
             self._write_proof(gid, None)
+            self._lapse(gid, actor, "the check was removed", start=True)
             self._event(None, "proof.removed", actor, {"hash": proof["hash"]}, goal_id=gid)
             if row["kind"] == "standard":
                 self._set_condition(gid, row, "unchecked", actor, {"reason": "no proof"})
@@ -3251,6 +3597,9 @@ class Store:
                 self._event(None, "standard.session_ended", actor, data, goal_id=gid)
                 return self._goal_dict(gid)
             data |= {k: str(body[k])[:1000] for k in ("session_id", "agent", "cwd", "log", "error") if body.get(k)}
+            if status == "started":
+                # An agent that names its own sessions says which one it is with `started_as`.
+                self._put_leash(data.get("session_id") or start_name(gid, data), gid, "start", proof["start"])
             self._event(None, "standard.started" if status == "started" else "standard.start_failed", actor, data,
                         goal_id=gid)
             return self._goal_dict(gid)
@@ -3515,6 +3864,7 @@ class Store:
             ts, note = now_iso(), f"Proved: {proof['success'].splitlines()[0]}"
             self.conn.execute("UPDATE goals SET status='achieved', status_note=?, closed_at=?, updated_at=? "
                               "WHERE id=?", (note, ts, ts, gid))
+            self._lapse(gid, actor, "the goal is achieved")
             self._event(None, GOAL_EVENTS["achieved"], actor,
                         {"note": note, "previous_status": row["status"], "proof": proof["hash"]}, goal_id=gid)
 
@@ -3926,7 +4276,7 @@ class Store:
                                 "cwd}); `decide after` records the one it runs in. Without a session, wait live with "
                                 "`decide wait " + " ".join(ids) + "`")
         with self.tx():
-            resume = self._leashed(resume)
+            resume, more = self._leashed(resume)
             spaces = {(self._goal_row(x, scope) if x.startswith("G-") else self._decision_row(x, scope))["space"]
                       for x in ids}
             if len(spaces) > 1:
@@ -3935,6 +4285,7 @@ class Store:
             for w in self.conn.execute("SELECT * FROM waits WHERE status='waiting' AND space=?", (space,)).fetchall():
                 if set(json.loads(w["subjects"])) == set(ids) and \
                         json.loads(w["resume"])["session_id"] == resume["session_id"]:
+                    self._ask_more(None, resume, more, actor, space)
                     return self._wait_dict(w)
             if all(self._settled(x) for x in ids):
                 raise ApiError(409, f"{', '.join(ids)} {'are all' if len(ids) > 1 else 'is'} settled already: there's "
@@ -3945,6 +4296,7 @@ class Store:
             self.conn.execute("INSERT INTO waits (id, num, space, subjects, resume, created_by, created_seq, created_at) "
                               "VALUES (?,?,?,?,?,?,?,?)", (wid, num, space, canonical(ids), canonical(resume), actor,
                                                            seq, ts))
+            self._ask_more(None, resume, more, actor, space)
             return self._wait_dict(self._wait_row(wid))
 
     def get_wait(self, raw_id: str, scope: Scope = ALL) -> dict:
@@ -4236,7 +4588,7 @@ class Store:
             raise ApiError(400, f"kind must be one of {', '.join(FEEDBACK_KINDS)}")
         title, text = _req_str(body, "title"), _opt_type(body, "body", str, "")
         session = _resume(body.get("session"))
-        session = session and {k: v for k, v in session.items() if k not in ("prompt", "started_as")}
+        session = session and {k: v for k, v in session.items() if k not in ("prompt", "started_as", "why")}
         with self.tx():
             space = self._space_for(scope, body.get("space"))
             num = self.conn.execute("SELECT COALESCE(MAX(num), 0) + 1 FROM feedback").fetchone()[0]
@@ -4438,8 +4790,9 @@ class Store:
                               "options": self._option_labels(row["id"]), "resume_state": wake,
                               "waiting_on": (locked := self._open_upstreams(row["id"]) if open_ else []),
                               # A locked decision isn't for the user yet: it waits for the ones it depends on.
-                              "activity": "waiting" if locked and self._activity("wait", True, wake, None) == "waiting"
-                              else self._activity("decision", open_, wake, "decide" if open_ else None)})
+                              "asks": (more := "permissions" if self._asks(row["id"]) else None),
+                              "activity": "waiting" if locked and not more and self._activity("wait", True, wake, None) == "waiting"
+                              else self._activity("decision", open_ or bool(more), wake, "decide" if open_ else more)})
         for row in rows.get("goals", []):
             p = self._proof_view(row["id"], row)
             wake = self._steward_state(row["id"], row, p)
@@ -4453,6 +4806,8 @@ class Store:
                 ask = ("judge" if p["awaiting_verdict"] else (None if p["wrong_proof"] else "agree") if not p["agreed"]
                        else "rerun" if p["ready"] and not p["busy"] and not _proved(p)
                        else "pause" if paused.get("asked") else None)
+            if not ask and active and self._asks(row["id"], p):
+                ask = "permissions"
             goals.append({"id": row["id"], "space": row["space"], "title": row["title"], "status": row["status"],
                           "created_at": row["created_at"], "updated_at": row["updated_at"],
                           "proof": p and {"agreed": p["agreed"], "awaiting_verdict": p["awaiting_verdict"],

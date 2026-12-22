@@ -736,7 +736,8 @@ class DecisionsTest(unittest.TestCase):
         opened = ["decision.resolved", "decision.expired", "options.suggested", "attributes.requested", "decision.told",
                   "dependency.edited"]
         self.assertEqual(hears(did), [("requester", "s1", opened)])
-        self.assertEqual(hears(gid), [("steward", "s1", ["proof.agreed", "proof.passed", "proof.failed", "goal.told"])])
+        self.assertEqual(hears(gid), [("steward", "s1", ["proof.agreed", "proof.passed", "proof.failed", "goal.told",
+                                                       "permissions.allowed", "permissions.declined"])])
         self.assertEqual(hears(alone), [])
         self.assertFalse(one(did, "requester")["online"])
         self.call("POST", "/api/resumer/heartbeat", {"machine": "mb", "pid": 1})
@@ -770,7 +771,7 @@ class DecisionsTest(unittest.TestCase):
         self.assertEqual(listed, {gid: ["steward"], did: ["requester"], alone: []})
         # Once it's decided, a comment still wakes the session, and so does another choice. The overview has moved on.
         self.call("POST", f"/api/decisions/{did}/resolve", {"selected": ["1"]}, actor="me")
-        self.assertEqual(hears(did)[0], ("requester", "s1", ["decision.resolved", "decision.told"]))
+        self.assertEqual(hears(did)[0], ("requester", "s1", ["decision.resolved", "decision.told", "permissions.allowed", "permissions.declined"]))
         self.assertNotIn(did, [x["id"] for x in self.call("GET", "/api/listeners")["subjects"]])
         out = subprocess.run([sys.executable, "-m", "decisions", "listeners", gid, alone], capture_output=True, text=True,
                              env=os.environ | {"DECISIONS_URL": self.base, "PYTHONPATH": ROOT})
@@ -790,7 +791,7 @@ class DecisionsTest(unittest.TestCase):
             "command": "./check.sh", "success": "It holds", "machine": "mb", "cwd": "/w",
             "start": {"agent": "claude-code", "machine": "mb", "cwd": "/w", "on": ["breached", "notice"]}}, expect=200)["proof"]
         # Nothing runs, so nothing starts, until the user has agreed to it. The steward isn't told of a breach.
-        steward = ("steward", ["proof.agreed", "goal.told"])
+        steward = ("steward", ["proof.agreed", "goal.told", "permissions.allowed", "permissions.declined"])
         self.assertEqual(listeners(), [steward])
         self.call("POST", f"/api/goals/{gid}/proof/agree", {"hash": proof["hash"], "start": proof["start"]}, actor="me")
         self.assertEqual(listeners(), [steward, ("start", ["standard.notice", "standard.breached"])])
@@ -3831,64 +3832,67 @@ class DecisionsTest(unittest.TestCase):
         self.call("POST", f"/api/goals/{gid}/proof/agree", {"hash": p["hash"]}, actor="me", expect=200)
         return gid, p["hash"]
 
-    def test_giving_a_standards_sessions_more_than_was_agreed_to_has_to_be_agreed_on_again(self):
+    def test_more_for_a_standards_sessions_is_asked_for_while_the_check_goes_on_as_agreed(self):
         gid, h = self.standard()
         start = {"agent": "claude-code", "machine": "mb", "cwd": self.tmp, "permissions": "acceptEdits",
                  "allow": ["WebFetch", "Bash(gh:*)"], "add_dirs": ["/a"]}
         body = {"success": "The latest release is less than 14 days old", "command": "sh check.sh", "machine": "mb",
                 "every": 3600}
-        put = lambda s, **kw: self.call("PUT", f"/api/goals/{gid}/proof", body | {"start": s}, expect=200, **kw)
-        events = lambda: self.call("GET", f"/api/goals/{gid}/events")["events"]
-        agree = lambda p, **kw: self.call("POST", f"/api/goals/{gid}/proof/agree",
-                                          {"hash": p["hash"], "start": p["start"]}, **kw)
-        # More than what was agreed to (rules, a directory): the agreement is taken back, and it isn't checked.
-        self.call("POST", f"/api/goals/{gid}/standard/condition", {"hash": h, "condition": "breached", "checks": 1},
-                  expect=201)
-        g = put(start)
-        p = g["proof"]
-        self.assertEqual((p["hash"], p["agreed"], sorted(p["start_widened"])), (h, None, ["add_dirs", "allow"]))
-        self.assertEqual((g["standard"]["condition"], g["standard"]["start"]), ("unchecked", {"status": "none"}))
-        ev = [e for e in events() if e["type"] == "proof.retargeted"][-1]
-        self.assertEqual((ev["data"]["was_agreed"], sorted(ev["data"]["widened"])), (True, ["add_dirs", "allow"]))
-        part = [x for x in p["changes"]["parts"] if x["what"] == "start"][0]
-        self.assertIn("+also allowed: Bash(decide:*), WebFetch, Bash(gh:*)", part["diff"])
-        self.call("POST", f"/api/goals/{gid}/standard/condition", {"hash": h, "condition": "holding", "checks": 1},
-                  expect=409)
-        # Whoever asked for more can't agree to it; the user agrees to the target they looked at.
-        agree(p, actor="agent", expect=403)
-        self.call("POST", f"/api/goals/{gid}/proof/agree", {"hash": h, "start": start | {"allow": []}}, actor="me",
-                  expect=409)
-        p = agree(p, actor="me", expect=200)["proof"]
-        self.assertEqual((bool(p["agreed"]), p["start_widened"], p["start_agreed"]), (True, [], p["start"]))
-        # Less takes no agreement: a narrower mode, fewer rules and directories, another schedule, no sessions.
+        put = lambda s, expect=200, **kw: self.call("PUT", f"/api/goals/{gid}/proof", body | {"start": s} | kw, expect=expect)
+        events = lambda: [e["type"] for e in self.call("GET", f"/api/goals/{gid}/events")["events"]]
+        answer = lambda x, how, expect=200, note="", **kw: self.call("POST", f"/api/permissions/{x['id']}/{how}", {"note": note},
+                                                            expect=expect, **{"actor": "me"} | kw)
+        self.call("POST", f"/api/goals/{gid}/standard/condition", {"hash": h, "condition": "breached", "checks": 1}, expect=201)
+        was = self.call("GET", f"/api/goals/{gid}")
+        # More takes a reason, and then it's asked for: the check stays agreed on, and starts what it did.
+        self.assertIn("with --why", put(start, expect=400)["error"])
+        g = put(start, why="It opens the release PR")
+        self.assertEqual((g["proof"]["agreed"], g["proof"]["start"], g["standard"]["condition"], g["standard"]["start"]["status"]),
+                         (was["proof"]["agreed"], was["proof"]["start"], "breached", "due"))
+        x, = g["permission_asks"]
+        self.assertEqual((x["for"], sorted(x["widened"]), x["why"], x["has"]), ("start", ["add_dirs", "allow"], "It opens the release PR", was["proof"]["start"]))
+        self.assertIn("+also allowed: Bash(decide:*), WebFetch, Bash(gh:*)", x["diff"])
+        n = len(events())
+        put(start, why="It opens the release PR")  # the same again asks nothing new
+        self.assertEqual(len(events()), n)
+        # Whoever asked can't allow it, nor any agent session; the user can.
+        answer(x, "allow", actor="agent", expect=403)
+        answer(x, "allow", session="s9", expect=403)
+        g = answer(x, "allow")
+        self.assertEqual((g["proof"]["start"]["allow"], g["proof"]["start_agreed"], g["permission_asks"], bool(g["proof"]["agreed"])),
+                         (start["allow"], g["proof"]["start"], [], True))
+        self.assertEqual((events()[-2:], g["standard"]["condition"]), (["permissions.allowed", "proof.retargeted"], "breached"))
+        answer(x, "allow", expect=404)
+        # Less takes no agreement, and back up to what was agreed to is no more than that.
         for less in (start | {"permissions": "default"}, start | {"allow": ["WebFetch"], "add_dirs": []},
-                     start | {"on": ["notice", "breached"], "again": 3600}, None):
+                     start | {"on": ["notice", "breached"], "again": 3600}, None, start):
             p = put(less)["proof"]
             self.assertTrue(p["agreed"], less)
             self.assertEqual(p["start"] and p["start"].get("permissions"), less and less["permissions"])
-        # Back up to what was agreed to is no more than that. Beyond it, by any step, is.
-        self.assertTrue(put(start)["proof"]["agreed"])
         for more, what in ((start | {"permissions": "bypassPermissions"}, ["permissions"]),
                            (start | {"permissions": "someNewMode"}, ["permissions"]),
                            (start | {"cwd": "/elsewhere"}, ["cwd"]), (start | {"machine": "other"}, ["machine"]),
                            ({k: v for k, v in start.items() if k != "allow"} | {"agent": "codex",
                                                                                "permissions": "read-only"}, ["agent"])):
-            put(None), put(start | {"permissions": "plan"})
-            p = put(more)["proof"]
-            self.assertEqual((p["agreed"], p["start_widened"]), (None, what), more)
-            # Taking it back needs agreeing too: it was the check that was agreed on, and it stopped.
-            p = put(start)["proof"]
-            self.assertEqual((p["agreed"], p["start_widened"]), (None, []))
-            agree(p, actor="me", expect=200)
+            g = put(more, why="Needed")
+            self.assertEqual((g["permission_asks"][0]["widened"], g["proof"]["start"]["permissions"]), (what, "acceptEdits"), more)
+        # Declined: they go on as before, and asked again, the page says so. Setting less drops what was asked.
+        g = answer(g["permission_asks"][0], "decline", note="Not on Codex")
+        self.assertEqual((g["permission_asks"], bool(g["proof"]["agreed"])), ([], True))
+        self.assertEqual(put(more, why="Still needed")["permission_asks"][0]["declined"]["note"], "Not on Codex")
+        self.assertEqual(put(start | {"permissions": "plan"})["permission_asks"], [])
+        self.assertEqual(events()[-2:], ["permissions.lapsed", "proof.retargeted"])
         # No sessions was agreed to: starting any is more.
         gid2, _ = self.standard(start=None)
-        p = self.call("PUT", f"/api/goals/{gid2}/proof", body | {"start": start}, expect=200)["proof"]
-        self.assertEqual((p["agreed"], p["start_widened"]), (None, ["sessions"]))
-        # A change to the check keeps what was agreed that its sessions may do, to show it against.
-        p = self.call("PUT", f"/api/goals/{gid}/proof", body | {"command": "sh other.sh", "start": start | {
-            "permissions": "auto"}}, expect=200)["proof"]
-        self.assertEqual((p["agreed"], p["start_widened"]), (None, ["permissions"]))
+        g = self.call("PUT", f"/api/goals/{gid2}/proof", body | {"start": start, "why": "Fix it"}, expect=200)
+        self.assertEqual((bool(g["proof"]["agreed"]), g["proof"]["start"], g["permission_asks"][0]["widened"]), (True, None, ["sessions"]))
+        # A change to the check is agreed on with what its sessions may do, and takes along what was asked for them.
+        put(start | {"permissions": "auto"}, why="Quicker")
+        g = put(start | {"permissions": "plan"}, command="sh other.sh")
+        p = g["proof"]
+        self.assertEqual((p["agreed"], p["start_widened"], p["start"]["permissions"], g["permission_asks"]), (None, ["permissions"], "auto", []))
         self.assertIn("+permissions auto", [x for x in p["changes"]["parts"] if x["what"] == "start"][0]["diff"])
+        self.assertTrue(self.call("GET", "/api/events/verify")["ok"])
 
     def test_a_check_agreed_on_before_its_sessions_were_keeps_them_as_agreed_to(self):
         gid, h = self.standard(start={"agent": "claude-code", "machine": "mb", "cwd": self.tmp, "allow": ["WebFetch"]})
@@ -3904,8 +3908,8 @@ class DecisionsTest(unittest.TestCase):
         self.assertEqual((bool(p["agreed"]), p["start_agreed"]["allow"]), (True, ["WebFetch"]))
         p = self.call("PUT", f"/api/goals/{gid}/proof", body | {"start": start | {"allow": ["WebFetch"]}}, expect=200)
         self.assertTrue(p["proof"]["agreed"])
-        p = self.call("PUT", f"/api/goals/{gid}/proof", body | {"start": start | {"allow": ["Bash"]}}, expect=200)
-        self.assertEqual((p["proof"]["agreed"], p["proof"]["start_widened"]), (None, ["allow"]))
+        p = self.call("PUT", f"/api/goals/{gid}/proof", body | {"start": start | {"allow": ["Bash"]}, "why": "It builds"}, expect=200)
+        self.assertEqual((bool(p["proof"]["agreed"]), p["permission_asks"][0]["widened"]), (True, ["allow"]))
 
     def test_a_standard_gives_its_sessions_its_own_instructions_in_place_of_an_outcome_and_proof(self):
         from decisions import cli
@@ -3922,21 +3926,19 @@ class DecisionsTest(unittest.TestCase):
         self.assertIn("2. Create an outcome for this incident", prompt)
         self.assertIn("4. If the standard itself is wrong", prompt)
         self.assertNotIn("instructions", prompt)
-        # They're what its unwatched sessions do, so giving them takes the agreement back, like more permissions.
+        # They're what its unwatched sessions do, so giving them is asked for, like more permissions.
         for bad in (7, "x" * 8001):
             put(start | {"instructions": bad}, expect=400)
         put(start | {"prompt": "do this"}, expect=400)
-        g = put(start | {"instructions": f"\n{told}\n"}, expect=200)
-        p = g["proof"]
-        self.assertEqual((p["hash"], p["agreed"], p["start_widened"], p["start"]["instructions"]),
-                         (h, None, ["instructions"], told))
-        self.assertEqual(g["standard"]["condition"], "unchecked")
-        diff = [x for x in p["changes"]["parts"] if x["what"] == "start"][0]["diff"]
+        ask = lambda s: self.call("PUT", f"/api/goals/{gid}/proof", body | {"start": s, "why": "It asks, item by item"}, expect=200)
+        g = ask(start | {"instructions": f"\n{told}\n"})
+        self.assertEqual((g["proof"]["hash"], bool(g["proof"]["agreed"]), "instructions" in g["proof"]["start"]), (h, True, False))
+        self.assertEqual((g["standard"]["condition"], g["permission_asks"][0]["widened"]), ("breached", ["instructions"]))
+        diff = g["permission_asks"][0]["diff"]
         self.assertIn("-told what to do by Decisions: an outcome for each incident, and its proof", diff)
         self.assertIn("+  Create no outcome.", diff)
-        agree = lambda p: self.call("POST", f"/api/goals/{gid}/proof/agree", {"hash": p["hash"], "start": p["start"]},
-                                    actor="me", expect=200)["proof"]
-        self.assertEqual(agree(p)["start_agreed"]["instructions"], told)
+        allow = lambda g: self.call("POST", f"/api/permissions/{g['permission_asks'][0]['id']}/allow", {}, actor="me", expect=200)["proof"]
+        self.assertEqual(allow(g)["start_agreed"]["instructions"], told)
         # The brief keeps the standard, what the check said and the leash, and gives them for steps 2 and 3.
         prompt = cli._standard_prompt(breach())
         for kept in ("is breached", "What holding means, as agreed with the user", "This session runs with permissions",
@@ -3946,14 +3948,11 @@ class DecisionsTest(unittest.TestCase):
         self.assertTrue(prompt.endswith("The standard's instructions:\n" + told), prompt)
         for gone in ("Create an outcome for this incident", "Do the work. Whether you work in a git worktree", "4. "):
             self.assertNotIn(gone, prompt)
-        # The same text again, or another schedule, is no change. Another text, or none, is agreed on again.
+        # The same text again, or another schedule, is no change. Another text, or none, is asked for again.
         self.assertTrue(put(start | {"instructions": told, "again": 3600}, expect=200)["proof"]["agreed"])
         for other in (start | {"instructions": told + " And tidy up."}, start):
-            p = put(other, expect=200)["proof"]
-            self.assertEqual((p["agreed"], p["start_widened"]), (None, ["instructions"]), other)
-            p = put(start | {"instructions": told}, expect=200)["proof"]
-            self.assertEqual((p["agreed"], p["start_widened"]), (None, []))
-            agree(p)
+            g = ask(other)
+            self.assertEqual((g["permission_asks"][0]["widened"], g["proof"]["start"]["instructions"]), (["instructions"], told), other)
         self.assertTrue(self.call("GET", "/api/events/verify")["ok"])
 
         # decide goal proof reads them from a file, keeps them when left out, and drops them when told to.
@@ -3976,9 +3975,9 @@ class DecisionsTest(unittest.TestCase):
         self.assertIn("    Create no outcome.", decide("goal", "get", gid).stdout)
         p = self.call("GET", f"/api/goals/{gid}")["proof"]
         self.call("POST", f"/api/goals/{gid}/proof/agree", {"hash": p["hash"], "start": p["start"]}, actor="me", expect=200)
-        out = decide("goal", "proof", gid, "--no-start-instructions")
-        self.assertIn("not what the user agreed to (instructions), so it has to be agreed on again", out.stdout, out.stderr)
-        self.assertNotIn("instructions", start())
+        out = decide("goal", "proof", gid, "--no-start-instructions", "--why", "The usual steps will do")
+        self.assertIn("asks the user to allow the sessions it starts more", out.stdout, out.stderr)
+        self.assertEqual(start()["instructions"], told)
         open(path, "w").close()
         self.assertIn("is empty", decide("goal", "proof", gid, "--start-instructions", path).stderr)
         self.assertIn("can't read", decide("goal", "proof", gid, "--start-instructions", path + ".none").stderr)
@@ -4364,14 +4363,19 @@ class DecisionsTest(unittest.TestCase):
         self.assertNotEqual(decide("goal", "proof", gid, "--start-again", "5m").returncode, 0)
         decide("goal", "proof", gid, "--start-again", "never")
         self.assertNotIn("again", self.call("GET", f"/api/goals/{gid}")["proof"]["start"])
-        # Once the user has agreed, less for its sessions is free, and more says that it has to be agreed on again.
+        # Once the user has agreed, less for its sessions is free, and more is asked for, with a reason.
         q = self.call("GET", f"/api/goals/{gid}")["proof"]
         self.call("POST", f"/api/goals/{gid}/proof/agree", {"hash": q["hash"], "start": q["start"]}, actor="me", expect=200)
         self.assertNotIn("agreed on again", decide("goal", "proof", gid, "--start-permissions", "acceptEdits").stdout)
         self.assertTrue(self.call("GET", f"/api/goals/{gid}")["proof"]["agreed"])
         out = decide("goal", "proof", gid, "--start-allow", "WebFetch", "--start-allow", "Bash")
-        self.assertIn("more than the user agreed to (allow), so it has to be agreed on again", out.stdout, out.stderr)
-        self.assertIsNone(self.call("GET", f"/api/goals/{gid}")["proof"]["agreed"])
+        self.assertIn("more than the user agreed to (allow), and nobody watches those: say why they need it, with --why", out.stderr)
+        out = decide("goal", "proof", gid, "--start-allow", "WebFetch", "--start-allow", "Bash", "--why", "It runs the build")
+        self.assertIn("asks the user to allow the sessions it starts more", out.stdout, out.stderr)
+        self.assertIn("+also allowed: Bash(decide:*), WebFetch, Bash (pa-", out.stdout)
+        self.assertIn("why: It runs the build", out.stdout)
+        g = self.call("GET", f"/api/goals/{gid}")
+        self.assertEqual((bool(g["proof"]["agreed"]), g["proof"]["start"]["allow"]), (True, ["WebFetch"]))
 
     def test_resumer_checks_a_standard_and_starts_a_fresh_session_when_it_breaks(self):
         from unittest import mock
@@ -4708,19 +4712,17 @@ class DecisionsTest(unittest.TestCase):
                   {"status": "waiting", "trigger_seq": st["trigger_seq"], "until": "2020-01-01T00:00:00Z"}, expect=400)
 
         # Fewer hours take no agreement. More hours than the user agreed to do, like anything else its sessions get.
-        put = lambda between: self.call("PUT", f"/api/goals/{gid}/proof", check | {
+        put = lambda between: self.call("PUT", f"/api/goals/{gid}/proof", check | {"why": "It takes all day",
             "start": target | ({"between": between} if between else {})}, expect=200)["proof"]
+        asked = lambda: self.call("GET", f"/api/goals/{gid}")["permission_asks"][0]
         p = put([hhmm(2), hhmm(3)])
         self.assertEqual((bool(p["agreed"]), p["start_widened"]), (True, []))
+        put(None)
+        self.assertEqual(asked()["widened"], ["between"])
         p = put([hhmm(-1), hhmm(3)])
-        self.assertEqual((p["agreed"], p["start_widened"]), (None, ["between"]))
-        self.assertIn(f"-starting only between {hhmm(2)} and {hhmm(4)}, mb's time",
-                      next(x["diff"] for x in p["changes"]["parts"] if x["what"] == "start"))
-        self.assertEqual(state(), {"status": "none"})
-        self.call("POST", f"/api/goals/{gid}/proof/agree", {"hash": p["hash"], "start": p["start"]}, actor="me", expect=200)
-        self.assertEqual(put(None)["start_widened"], ["between"])
-        p = put([hhmm(-1), hhmm(3)])
-        self.call("POST", f"/api/goals/{gid}/proof/agree", {"hash": p["hash"], "start": p["start"]}, actor="me", expect=200)
+        self.assertEqual((p["start"]["between"], asked()["widened"]), ([hhmm(2), hhmm(3)], ["between"]))
+        self.assertIn(f"-starting only between {hhmm(2)} and {hhmm(3)}, mb's time", asked()["diff"])
+        self.call("POST", f"/api/permissions/{asked()['id']}/allow", {}, actor="me", expect=200)
 
         # Inside its hours the session starts, and is told them.
         self.call("POST", f"/api/goals/{gid}/standard/condition", {"hash": h, "condition": "breached", "checks": 1},
@@ -5232,16 +5234,18 @@ class DecisionsTest(unittest.TestCase):
         self.assertIn(f"1. Run `decide goal steward {gid}`", cli._goal_wakeup(codex)["prompt"])
         g = self.call("POST", f"/api/goals/{gid}/steward", {"steward": {"session_id": "thread", "agent": "codex", "machine": "mb",
                                                                          "cwd": "/tickets"}}, expect=200)
-        # Where it works and what it may do stay as the user set them. It can give itself less, not more.
-        self.assertEqual(g["steward"], where | {"agent": "codex", "permissions": "workspace-write", "session_id": "thread",
-                                                 "appointed": True})
+        # Where it works and what it may do stay as the user set them. It can give itself less, and ask for more.
+        self.assertEqual({k: v for k, v in g["steward"].items() if k != "started_as"}, where | {
+            "agent": "codex", "permissions": "workspace-write", "session_id": "thread", "appointed": True})
         tend = lambda expect=200, **x: self.call("POST", f"/api/goals/{gid}/steward", {"steward": {
             "session_id": sid, "agent": "claude-code", "machine": "mb", "cwd": "/tickets/sub"} | x}, expect=expect)
         g = appoint(where | {"permissions": "acceptEdits"}, expect=201)
         sid = g["steward"]["session_id"]
         self.assertEqual(tend(permissions="auto")["steward"], g["steward"])
         for more in ({"permissions": "bypassPermissions", "permissions_set": True}, {"allow": ["Bash(gh:*)"]}, {"add_dirs": ["/"]}):
-            self.assertIn("can't give itself more", tend(403, **more)["error"])
+            self.assertIn("say why the work needs it, with --why", tend(400, **more)["error"])
+            asked = tend(**more, why="The work needs it")
+            self.assertEqual((asked["steward"], len(asked["permission_asks"])), (g["steward"], 1))
         self.assertEqual(tend(permissions="plan", permissions_set=True)["steward"]["permissions"], "plan")
         # Another session that takes the goal on is an ordinary steward, with its own.
         self.assertNotIn("appointed", tend(session_id="other", permissions="auto")["steward"])
@@ -5268,8 +5272,8 @@ class DecisionsTest(unittest.TestCase):
             for name, (method, path, key, body) in places.items():
                 with self.subTest(name):
                     for wider in (more, me | {"allow": ["Bash(gh:*)"]}, me | {"add_dirs": ["/"]}):
-                        res = self.call(method, path, body | {key: wider}, expect=403)
-                        self.assertIn("can't give itself more", res["error"])
+                        res = self.call(method, path, body | {key: wider}, expect=400)
+                        self.assertIn("say why the work needs it", res["error"])
                     kept = self.call(method, path, body | {key: me | ({"prompt": "Go on"} if key == "resume" else {})})[key]
                     self.assertEqual({k: kept[k] for k in where}, where)
                     self.assertEqual((kept.get("appointed"), kept.get("prompt")),
@@ -5290,6 +5294,181 @@ class DecisionsTest(unittest.TestCase):
         self.assertEqual(free["steward"]["permissions"], "bypassPermissions")
         self.assertTrue(self.call("GET", "/api/events/verify")["ok"])
 
+    def appointed(self, title="Close the tickets", **x):
+        """A goal whose steward the user appointed: its id, and the session as `decide` names it."""
+        gid = self.goal(title)["id"]
+        s = self.call("POST", f"/api/goals/{gid}/steward/appoint", {"agent": "claude-code", "machine": "mb", "cwd": self.tmp,
+                                                                   "permissions": "acceptEdits"} | x, actor="me", expect=201)["steward"]
+        # It has read up on the goal.
+        self.told(gid)
+        return gid, {k: s[k] for k in ("session_id", "agent", "machine")}
+
+    def told(self, subject):
+        kind, key = ("goals", "steward_state") if subject.startswith("G") else ("decisions", "resume_state")
+        seq = self.call("GET", f"/api/{kind}/{subject}")[key]["trigger_seq"]
+        self.call("POST", f"/api/{kind}/{subject}/resume-events", {"status": "finished", "trigger_seq": seq}, actor="resumer", expect=201)
+
+    def asks(self, me, on=None, expect=201, **x):
+        return self.call("POST", "/api/permissions", {"session": me | {"why": "Opening the release PR needs gh"} | x} | (
+            {"on": on} if on else {}), expect=expect)
+
+    def answers(self, x, how, note="", expect=200, **kw):
+        return self.call("POST", f"/api/permissions/{x['id']}/{how}", {"note": note}, expect=expect, **{"actor": "me"} | kw)
+
+    def test_an_unattended_session_asks_for_more_and_has_it_everywhere_once_the_user_allows_it(self):
+        from unittest import mock
+        from decisions import cli
+        gid, me = self.appointed()
+        other = self.goal("Another", steward=me)["id"]
+        less = self.goal("Read only", steward=me | {"permissions": "plan", "permissions_set": True})["id"]
+        did = self.create(resume=me)["id"]
+        wait = self.call("POST", "/api/waits", {"on": [did, other], "resume": me}, expect=201)["id"]
+        x = self.asks(me, allow=["Bash(gh:*)"], permissions="auto", permissions_set=True)
+        self.assertEqual((x["subject"], x["wants"], x["has"]["permissions"], x["goal"]),
+                         (gid, {"allow": ["Bash(gh:*)"], "permissions": "auto"}, "acceptEdits", gid))
+        g = self.call("GET", f"/api/goals/{gid}")
+        # It goes on with what it has, and asking wakes nobody.
+        self.assertEqual((g["steward"]["permissions"], g["steward_state"]["status"], g["leash"]), ("acceptEdits", "finished", {"goal": gid, "kind": "steward"}))
+        self.assertEqual([a["id"] for a in self.call("GET", "/api/permissions")["asks"]], [x["id"]])
+        self.assertEqual(self.call("GET", f"/api/sessions/{me['session_id']}")["state"], "asks_you")
+        self.answers(x, "allow", actor="agent", expect=403)
+        self.answers(x, "allow", session=me["session_id"], expect=403)
+        g = self.answers(x, "allow", note="PRs only")
+        self.assertEqual((g["steward_state"]["status"], g["steward_state"]["trigger"]), ("pending", "permissions.allowed"))
+        self.assertEqual([(d["id"], d["trigger"]) for d in self.call("GET", "/api/resumer/due?machine=mb")["due"]], [(gid, "permissions.allowed")])
+        with mock.patch.object(cli.agents, "has_transcript", return_value=True):
+            prompt = cli._goal_wakeup(g)["prompt"]
+        # Answered before it ever ran, the answer is in what it starts with.
+        self.assertIn("me allowed what you asked for", cli._goal_wakeup(g)["prompt"])
+        for text in ("me allowed what you asked for: permissions auto, allowed Bash(gh:*)", '"PRs only"', "keeps it", "Carry on where you were"):
+            self.assertIn(text, prompt)
+        # Wherever it's recorded, now and later. Where it asked for less, it keeps the narrower mode.
+        subject = lambda path, key: {k: v for k, v in self.call("GET", path)[key].items() if k in ("permissions", "allow")}
+        wide = {"permissions": "auto", "allow": ["Bash(gh:*)"]}
+        for path, key in ((f"/api/goals/{gid}", "steward"), (f"/api/goals/{other}", "steward"), (f"/api/decisions/{did}", "resume"),
+                          (f"/api/waits/{wait}", "resume")):
+            self.assertEqual(subject(path, key), wide, path)
+        self.assertEqual(subject(f"/api/goals/{less}", "steward"), wide | {"permissions": "plan"})
+        later = self.create(resume=me | {"allow": ["Bash(gh:*)"], "permissions": "auto", "permissions_set": True})
+        self.assertEqual((later["resume"]["permissions"], later["permission_asks"]), ("auto", []))
+        self.assertIn("has that already", self.asks(me, allow=["Bash(gh:*)"], expect=409)["error"])
+        # No other session gets it.
+        _, them = self.appointed("Something else")
+        self.assertIn("say why", self.call("POST", "/api/goals", {"title": "Theirs", "steward": them | {"allow": ["Bash(gh:*)"]}}, expect=400)["error"])
+        self.assertTrue(self.call("GET", "/api/events/verify")["ok"])
+
+    def test_what_a_session_asks_for_on_a_decision_is_answered_with_it_or_lapses(self):
+        from decisions import cli
+        gid, me = self.appointed()
+        more = me | {"allow": ["Bash(gh:*)"], "why": "The PR"}
+        types = lambda did: [e["type"] for e in self.call("GET", f"/api/decisions/{did}/events")["events"]]
+        resolve = lambda did: self.call("POST", f"/api/decisions/{did}/resolve", {"selected": ["1"]}, actor="me", expect=200)
+        # Allowed with the choice: that wakes nobody by itself, and the outcome says it.
+        d = self.create(resume=more)
+        self.assertEqual((d["permission_asks"][0]["why"], "allow" in d["resume"]), ("The PR", False))
+        d = self.answers(d["permission_asks"][0], "allow")
+        self.assertEqual((d["status"], d["resume_state"]["status"]), ("open", "armed"))
+        d = resolve(d["id"])
+        self.assertEqual((d["resume_state"]["trigger"], d["resume"]["allow"]), ("decision.resolved", ["Bash(gh:*)"]))
+        self.assertIn("me allowed what you asked for: allowed Bash(gh:*)", cli._resume_prompt(d))
+        self.told(d["id"])
+        # Not answered: it lapses with the choice, and the session is told so with it.
+        d = self.create(resume=me | {"allow": ["WebFetch"], "why": "To read the docs"})
+        d = resolve(d["id"])
+        self.assertEqual((types(d["id"])[-2:], d["permission_asks"], d["resume"]["allow"]),
+                         (["permissions.lapsed", "decision.resolved"], [], ["Bash(gh:*)"]))
+        self.assertIn("You asked for allowed WebFetch, and got no answer", cli._resume_prompt(d))
+        self.told(d["id"])
+        # Asked while doing what was decided, it stays there to answer, and the answer wakes the session.
+        x = self.asks(me, on=d["id"], allow=["WebFetch"])
+        self.assertEqual((x["subject"], x["subject_status"]), (d["id"], "resolved"))
+        listed = next(y for y in self.call("GET", "/api/decisions?status=resolved")["decisions"] if y["id"] == d["id"])
+        self.assertEqual(listed["permission_asks"][0]["id"], x["id"])
+        d = self.answers(x, "decline", note="Read the copy in docs/")
+        self.assertEqual((d["resume_state"]["status"], d["resume_state"]["trigger"], d["resume"]["allow"]), ("pending", "permissions.declined", ["Bash(gh:*)"]))
+        self.assertIn('declined what you asked for: allowed WebFetch. They said: "Read the copy in docs/".', cli._resume_prompt(d))
+        self.told(d["id"])
+        # The page says that the same was declined before.
+        self.assertEqual(self.asks(me, on=d["id"], allow=["WebFetch"])["declined"]["note"], "Read the copy in docs/")
+        # Asking anew replaces it, and the agent can take it back; neither tells anyone.
+        x = self.asks(me, on=d["id"], allow=["WebSearch"])
+        self.assertEqual([y["id"] for y in self.call("GET", "/api/permissions")["asks"]], [x["id"]])
+        self.call("DELETE", f"/api/permissions/{x['id']}", expect=200)
+        d = self.call("GET", f"/api/decisions/{d['id']}")
+        self.assertEqual((d["permission_asks"], d["resume_state"]["status"], types(d["id"])[-1]), ([], "finished", "permissions.lapsed"))
+        # One cancelled or expired takes its request along.
+        d = self.create(resume=me | {"allow": ["WebFetch"], "why": "Docs"})
+        self.call("POST", f"/api/decisions/{d['id']}/cancel", {}, actor="me", expect=200)
+        self.assertEqual(types(d["id"])[-2:], ["permissions.lapsed", "decision.cancelled"])
+        self.assertTrue(self.call("GET", "/api/events/verify")["ok"])
+
+    def test_where_a_session_can_ask_for_more(self):
+        gid, me = self.appointed()
+        # Not a session that sets its own, not where it wouldn't hear the answer, and not without a place.
+        free = {"session_id": "free", "agent": "claude-code", "machine": "mb"}
+        self.goal("Mine", steward=free)
+        self.assertIn("nobody has to allow this session more", self.asks(free, allow=["WebFetch"], expect=409)["error"])
+        d = self.create()["id"]
+        self.assertIn("isn't this session's", self.asks(me, on=d, allow=["WebFetch"], expect=409)["error"])
+        self.assertIn("say why", self.asks(me, allow=["WebFetch"], why=" ", expect=400)["error"])
+        self.asks(me, on=gid, allow=["WebFetch"])
+        # Another session that takes the goal on ends what the one before asked there.
+        self.call("POST", f"/api/goals/{gid}/steward", {"steward": free}, expect=200)
+        self.assertEqual(self.call("GET", f"/api/goals/{gid}")["permission_asks"], [])
+        self.assertIn("create its outcome first", self.asks(me, allow=["WebFetch"], expect=409)["error"])
+        self.assertIn("create its outcome first", self.call("POST", "/api/waits", {
+            "on": [d], "resume": me | {"allow": ["WebFetch"], "why": "Docs"}}, expect=409)["error"])
+        mine = self.create(resume=me)["id"]
+        self.assertEqual(self.asks(me, allow=["WebFetch"])["subject"], mine)
+        # A goal that's closed takes its request along.
+        own = self.goal("Its own", steward=me)["id"]
+        self.assertEqual(self.asks(me, allow=["WebSearch"])["subject"], own)
+        self.call("PATCH", f"/api/goals/{own}", {"status": "abandoned"}, actor="me", expect=200)
+        self.assertEqual([x["subject"] for x in self.call("GET", "/api/permissions")["asks"]], [mine])
+
+    def test_the_sessions_a_standard_starts_are_held_to_what_was_agreed_and_can_ask(self):
+        from decisions import cli
+        for agent, sid in (("claude-code", "s-std"), ("codex", None)):
+            with self.subTest(agent):
+                gid, h = self.standard(start={"agent": agent, "machine": "mb", "cwd": self.tmp})
+                g = self.call("POST", f"/api/goals/{gid}/standard/condition", {"hash": h, "condition": "breached", "checks": 1}, expect=201)
+                self.assertIn("decide permissions ask", cli._standard_prompt(g))
+                claim = {"trigger_seq": g["standard"]["start"]["trigger_seq"], "attempt": 1, "agent": agent, "cwd": self.tmp}
+                self.call("POST", f"/api/goals/{gid}/standard/start", claim | ({"session_id": sid} if sid else {}), actor="resumer", expect=201)
+                me = {"session_id": sid, "agent": agent, "machine": "mb"} if sid else {
+                    "session_id": "thread-2", "agent": agent, "machine": "mb", "started_as": cli.start_name(gid, claim)}
+                more = {"permissions": "bypassPermissions" if sid else "danger-full-access", "permissions_set": True}
+                self.assertIn(f"{gid} started it", self.call("POST", "/api/goals", {"title": "Fix", "steward": me | more}, expect=400)["error"])
+                fix = self.goal("Fix it", steward=me)["id"]
+                me.pop("started_as", None)
+                x = self.asks(me, **more)
+                self.assertEqual((x["subject"], x["goal"]), (fix, gid))
+                self.assertEqual(self.answers(x, "allow")["steward"]["permissions"], more["permissions"])
+                # The standard's next sessions have what was agreed to for them.
+                self.assertNotIn("permissions", self.call("GET", f"/api/goals/{gid}")["proof"]["start"])
+
+    def test_cli_a_session_asks_for_more_and_hears_the_answer(self):
+        gid, me = self.appointed()
+        env = {k: v for k, v in os.environ.items() if k not in ("CODEX_THREAD_ID", "RESUME_SESSION_ID")} | {
+            "DECISIONS_URL": self.base, "PYTHONPATH": ROOT, "DECISIONS_MACHINE": "mb", "CLAUDE_CODE_SESSION_ID": me["session_id"]}
+        decide = lambda *a: subprocess.run([sys.executable, "-m", "decisions", *a], cwd=self.tmp, capture_output=True, text=True, env=env)
+        self.assertIn("nobody asks", decide("permissions").stdout)
+        self.assertIn("say what it needs", decide("permissions", "ask", "--why", "Because").stderr)
+        out = decide("permissions", "ask", "--allow", "Bash(gh:*)", "--why", "Opening the PR needs gh")
+        self.assertIn(f"asked on {gid}", out.stdout, out.stderr)
+        self.assertIn("end your turn", out.stdout)
+        for cmd in (("permissions",), ("goal", "get", gid)):
+            self.assertIn("why: Opening the PR needs gh", decide(*cmd).stdout)
+        x, = json.loads(decide("permissions", "--json").stdout)
+        self.assertIn("taken back", decide("permissions", "drop", x["id"]).stdout)
+        d = decide("create", "--title", "Which?", "-o", "A", "-q", "--allow", "Bash(gh:*)", "--why", "The PR")
+        self.assertIn("allowed Bash(gh:*)", d.stderr)
+        self.assertIn("asks the user to allow", decide("get", d.stdout.strip()).stdout)
+        after = self.call("GET", "/api/config")["cursor"]
+        self.answers(self.asks(me, on=gid, allow=["WebFetch"]), "decline", note="No web")
+        out = decide("goal", "wait", gid, "--after", str(after), "--timeout", "5")
+        self.assertIn('They said: "No web"', out.stdout, out.stderr)
+
     def test_cli_a_codex_session_the_user_appointed_is_held_to_it_before_it_said_which_it_is(self):
         gid = self.goal("Close the tickets")["id"]
         given = self.call("POST", f"/api/goals/{gid}/steward/appoint", {
@@ -5299,16 +5478,20 @@ class DecisionsTest(unittest.TestCase):
             "RESUME_SESSION_ID": given["session_id"], "RESUME_AGENT": "codex"}
         decide = lambda *a: subprocess.run([sys.executable, "-m", "decisions", *a], cwd=self.tmp, capture_output=True, text=True, env=env)
         res = decide("create", "--title", "Which?", "-o", "A", "--permissions", "danger-full-access")
-        self.assertIn("can't give itself more", res.stderr)
+        self.assertIn("It can ask for more (permissions danger-full-access)", res.stderr)
         did = decide("create", "--title", "Which?", "-o", "A", "-q").stdout.strip()
         kept = self.call("GET", f"/api/decisions/{did}")["resume"]
-        self.assertEqual((kept["session_id"], kept["permissions"], "started_as" in kept), ("thread", "read-only", False))
+        self.assertEqual((kept["session_id"], kept["permissions"], kept["started_as"]), ("thread", "read-only", given["session_id"]))
         self.assertEqual(decide("goal", "steward", gid, "--none").returncode, 0)
         self.assertEqual(decide("goal", "steward", gid).returncode, 0)
-        self.assertEqual(self.call("GET", f"/api/goals/{gid}")["steward"], given | {"session_id": "thread"})
+        self.assertEqual(self.call("GET", f"/api/goals/{gid}")["steward"], given | {
+            "session_id": "thread", "started_as": given["session_id"]})
         # From then on it's known by its own id.
         del env["RESUME_SESSION_ID"]
-        self.assertIn("can't give itself more", decide("goal", "create", "Mine", "--permissions", "workspace-write").stderr)
+        self.assertIn("It can ask for more", decide("goal", "create", "Mine", "--permissions", "workspace-write").stderr)
+        res = decide("goal", "create", "Mine", "-q", "--permissions", "workspace-write", "--why", "It writes the fix")
+        self.assertIn("asks the user to allow session thread more: permissions workspace-write", res.stderr)
+        self.assertEqual(self.call("GET", f"/api/goals/{res.stdout.strip()}")["steward"]["permissions"], "read-only")
 
     def test_a_steward_is_told_only_what_it_will_hear_of_a_standard_or_a_closed_goal(self):
         from decisions.cli import _steward_line, _steward_prompt
@@ -7143,7 +7326,11 @@ class SpacesTest(unittest.TestCase):
         fb = post("/api/feedback", {"kind": "bug", "title": "Private bug"})
         hook = post("/api/webhooks", {"url": "http://127.0.0.1:9/", "decision_id": d["id"]})
         delivery = self.call("GET", "/api/deliveries", token="tok-private")["deliveries"]
-        ids = {"decisions": (d["id"], "D-999"), "goals": (goal["id"], "G-999"), "waits": (wait["id"], "W-999"),
+        appointed = post(f"/api/goals/{goal['id']}/steward/appoint", {"agent": "claude-code", "machine": "m", "cwd": "/tmp"})["steward"]
+        asked = post("/api/permissions", {"session": {k: appointed[k] for k in ("session_id", "agent", "machine")} | {
+            "allow": ["Bash(gh:*)"], "why": "PRs"}})
+        self.assertEqual(self.call("GET", "/api/permissions", token="tok-work")["asks"], [])
+        ids = {"decisions": (d["id"], "D-999"), "permissions": (asked["id"], "pa-000000000000"), "goals": (goal["id"], "G-999"), "waits": (wait["id"], "W-999"),
                "feedback": (fb["id"], "F-999"), "webhooks": (hook["id"], "wh_000000000000"),
                "sessions": ("s-private", "s-nobody"),
                "deliveries": (delivery[0]["id"] if delivery else "dl_private", "dl_nothing")}
@@ -7656,11 +7843,18 @@ class SchemaTest(unittest.TestCase):
     @staticmethod
     def before_stewards(conn):
         """Take a database back to before version 12: the session to wake is the proof's `resume`."""
+        SchemaTest.before_leashes(conn)
         for gid, proof, steward in conn.execute("SELECT id, proof, steward FROM goals WHERE proof IS NOT NULL").fetchall():
             old = json.loads(proof) | {"resume": json.loads(steward) if steward else None}
             conn.execute("UPDATE goals SET proof=? WHERE id=?", (json.dumps(old), gid))
         conn.execute("ALTER TABLE goals DROP COLUMN steward")
         conn.execute("ALTER TABLE goals DROP COLUMN pause")
+
+    @staticmethod
+    def before_leashes(conn):
+        """Take a database back to before version 14."""
+        conn.execute("DROP TABLE leashes")
+        conn.execute("DROP TABLE permission_asks")
 
     @staticmethod
     def before_checked_at(conn):
@@ -7830,6 +8024,7 @@ class SchemaTest(unittest.TestCase):
         store.agree_proof(gid, {"hash": p["hash"]}, "me")
         store.report_condition(gid, {"hash": p["hash"], "condition": "breached"}, "resumer")
         before = [store.get_goal(g) for g in (outcome, gid)]
+        self.before_leashes(store.conn)
         store.conn.execute("ALTER TABLE goals DROP COLUMN pause")
         store.conn.execute("PRAGMA user_version=12")
         store.conn.close()
@@ -7840,6 +8035,42 @@ class SchemaTest(unittest.TestCase):
         self.assertEqual((kept["condition"], kept["paused"], kept["pause_asked"]), ("breached", None, None))
         until = (datetime.now(timezone.utc) + timedelta(days=1)).isoformat()
         self.assertEqual(store.agree_pause(gid, {"until": until, "reason": "maintenance"}, "me")["standard"]["paused"]["by"], "me")
+        fresh = sqlite3.connect(":memory:")
+        fresh.executescript(st.SCHEMA)
+        self.assertEqual(st.schema_differences(st.schema_structure(store.conn), st.schema_structure(fresh)), [])
+        self.assertTrue(store.verify_chain()["ok"])
+
+    def test_version_14_keeps_what_the_user_gave_each_unattended_session(self):
+        from decisions import store as st
+        store = self.open()
+        gid = store.create_goal({"title": "Close the tickets"}, "me")["id"]
+        std = store.create_goal({"title": "Kept", "kind": "standard"}, "me")["id"]
+        where = {"agent": "codex", "machine": "mb", "cwd": "/tickets", "permissions": "workspace-write"}
+        first = store.appoint_steward(gid, where, "me")["steward"]["session_id"]
+        store.set_steward(gid, {"steward": {"session_id": "thread", "agent": "codex", "machine": "mb", "started_as": first}}, "agent")
+        start = {"agent": "claude-code", "machine": "mb", "cwd": "/std", "allow": ["WebFetch"]}
+        p = store.set_proof(std, {"success": "it holds", "command": "true", "machine": "mb", "start": start}, "agent")["proof"]
+        store.agree_proof(std, {"hash": p["hash"], "start": p["start"]}, "me")
+        g = store.report_condition(std, {"hash": p["hash"], "condition": "breached", "checks": 1}, "resumer")
+        store.record_start(std, {"trigger_seq": g["standard"]["start"]["trigger_seq"], "session_id": "s-std",
+                                 "agent": "claude-code", "cwd": "/std"}, "resumer")
+        leashes = lambda: {r["session_id"]: (r["goal_id"], r["kind"], json.loads(r["given"])) for r in
+                           store.conn.execute("SELECT * FROM leashes")}
+        before, goals = leashes(), [store.get_goal(g) for g in (gid, std)]
+        self.assertEqual(set(before), {first, "thread", "s-std"})
+        self.before_leashes(store.conn)
+        store.conn.execute("PRAGMA user_version=13")
+        store.conn.close()
+        store = self.open()
+        self.assertEqual((store.schema_was, self.version()), (13, st.SCHEMA_VERSION))
+        self.assertEqual(leashes(), before)
+        self.assertEqual([store.get_goal(g) for g in (gid, std)], goals)
+        self.assertEqual(store.permission_asks(), [])
+        # It's still held to it, and can ask.
+        store.ask_permissions({"session": {"session_id": "s-std", "agent": "claude-code", "machine": "mb", "allow": ["Bash(gh:*)"],
+                                           "why": "PRs"}, "on": store.create_goal({"title": "Fix", "steward": {
+                                               "session_id": "s-std", "agent": "claude-code", "machine": "mb"}}, "agent")["id"]}, "agent")
+        self.assertEqual(store.permission_asks()[0]["has"], start)
         fresh = sqlite3.connect(":memory:")
         fresh.executescript(st.SCHEMA)
         self.assertEqual(st.schema_differences(st.schema_structure(store.conn), st.schema_structure(fresh)), [])
@@ -8129,7 +8360,7 @@ class ShellGuiTest(unittest.TestCase):
 const location = {}, document = {}, els = {};
 const $ = (s) => (els[s] ||= { classList: { toggle() {} } });
 const setHtml = (el, html) => { el.html = html; }, esc = String, icon = () => "";
-const applyAccent = () => {}, multiSpace = () => false, inSpace = () => true, actionable = () => true, isWaiting = () => false,
+const applyAccent = () => {}, multiSpace = () => false, inSpace = () => true, actionable = () => true, isWaiting = () => false, asksMore = () => false,
   proofWaiting = () => "", byImportance = () => 0, byProofSince = () => 0, decisionTags = () => () => [], passesTags = () => true;
 const STATUS_NAMES = { open: "Open" };
 """ + self.fn("renderSidebar") + """

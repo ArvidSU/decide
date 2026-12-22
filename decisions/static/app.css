@@ -273,6 +273,10 @@ h5.md-h, h6.md-h { font-size: 14.5px; }
 .callout.urgent { background: var(--bad-soft); border-color: transparent; }
 .callout.urgent > .i, .callout.urgent .deadline-left { color: var(--bad); }
 .callout .fallback { margin-top: 4px; }
+.callout.asks { align-items: flex-start; background: var(--warn-soft); }
+.callout.asks > .i { color: var(--warn); }
+.callout.asks .kv { margin: 6px 0; }
+.callout.asks .check-label { margin-top: 8px; font-weight: 600; }
 .callout.ok > .i { color: var(--good); }
 .callout.warn { background: var(--warn-soft); border-color: transparent; }
 .callout.warn > .i { color: var(--warn); }

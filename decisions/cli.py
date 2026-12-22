@@ -32,9 +32,9 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from . import agents, turns
 from .config import STATE_DIR, load_config
 from .markdown import FIELDS
-from .store import (APPOINTED, FILL_TRIGGERS, GOAL_EVENTS, MAX_VISUAL, MAX_VISUALS, NOTICE_EXIT, PROOF_RESUME_TRIGGERS, SPACE_COLORS,
+from .store import (APPOINTED, FILL_TRIGGERS, GOAL_EVENTS, MAX_VISUAL, MAX_VISUALS, NOTICE_EXIT, PERMISSION_ANSWERS, PROOF_RESUME_TRIGGERS, SPACE_COLORS,
                     START_AGAIN_LIMIT, STATUSES, TOLD_EVENTS,
-                    VISUAL_TYPES, WAIT_SETTLING, ApiError, clock_minutes, event_matches, event_types, iso, now_iso, parse_ts, script_hash,
+                    VISUAL_TYPES, WAIT_SETTLING, ApiError, clock_minutes, event_matches, event_types, iso, now_iso, parse_ts, script_hash, start_name, start_words,
                     start_opens)
 from .webhooks import verify
 
@@ -212,6 +212,8 @@ def _summary(d: dict) -> str:
         lines.append(f"  {lead}: {_fallback_text(d['fallback'])}")
     if d.get("resume") and d["status"] == "open":
         lines.append(_leash_line(d["resume"], "when decided"))
+    if d["permission_asks"]:
+        lines.append(_ask_lines(d["permission_asks"]))
     rs = d.get("resume_state") or {}
     if rs.get("status") == "waiting":
         lines.append(f"  resume waits: {rs['detail'].get('reason')}")
@@ -414,7 +416,7 @@ def cmd_create(args):
         body["resume"] = target
     d = Client().call("POST", "/api/decisions", body)
     if d["resume"]:  # not on stdout, which is the id or JSON
-        print(_leash_line(d["resume"], "when decided"), file=sys.stderr)
+        print("\n".join(x for x in (_leash_line(d["resume"], "when decided"), _ask_lines(d["permission_asks"])) if x), file=sys.stderr)
     if args.quiet:
         print(d["id"])
     else:
@@ -552,7 +554,15 @@ def _resume_target(args) -> dict | None:
     # An agent that names its own sessions (Codex) runs under another id than the one the resumer started it with.
     if (run := os.environ.get("RESUME_SESSION_ID")) and os.environ.get("RESUME_AGENT") == detected[0] and run != detected[1]:
         target["started_as"] = run
+    elif started := os.environ.get(STARTED_AS):
+        target["started_as"] = started
+    if why := getattr(args, "why", None):
+        target["why"] = why
     return target | ({"add_dirs": dirs} if (dirs := _add_dirs(getattr(args, "add_dir", None))) else {})
+
+
+# What a session that a standard started, and that names itself (Codex), is known by until it says who it is.
+STARTED_AS = "DECISIONS_STARTED_AS"
 
 
 def _permissions(mode: str | None, allow: list[str] | None) -> dict:
@@ -584,6 +594,17 @@ def _leash_line(target: dict | None, when: str, new: bool = False) -> str:
         ", unless it's still open: then it hears it there, with the permissions it has there")
     return (f"  {who} on {target['machine']}" + (f" in {target['cwd']}" if target.get("cwd") else "") + f" {when}\n"
             f"    with {agents.leash(target)}. Nobody is there to allow it more{still_open}")
+
+
+def _ask_lines(asks: list[dict]) -> str:
+    """What the user is asked to allow besides, a line or two each."""
+    out = []
+    for x in asks:
+        who, what = (f"session {x['session_id']}", agents.more_words(x["wants"])) if x["for"] == "session" else (
+            "the sessions it starts", "; ".join(line for line in x["diff"].splitlines() if line[:1] in ("+", "-")))
+        out.append(f"  asks the user to allow {who} more: {what} ({x['id']})\n    why: {x['why']}\n"
+                   f"    until they answer on {x['subject']}'s page, it goes on with what it has")
+    return "\n".join(out)
 
 
 def _add_dirs(raw: list[str] | None) -> list[str]:
@@ -767,7 +788,7 @@ def cmd_edit(args):
             sys.exit(f"error: {args.id} has no session to resume; name one with --session (and --agent)")
         if target["machine"] != machine_name() and (args.cwd or args.add_dir):
             sys.exit(f"error: {args.id} resumes a session on {target['machine']}; run this there")
-        target = target | _permissions(args.permissions, args.allow)
+        target = target | _permissions(args.permissions, args.allow) | ({"why": args.why} if args.why else {})
         if args.cwd:
             target = target | {"cwd": _resume_cwd(args.cwd)}
         if args.add_dir or args.no_add_dirs:
@@ -919,7 +940,7 @@ def cmd_goal_create(args):
         body["steward"] = target
     g = Client().call("POST", "/api/goals", body)
     if g["steward"]:  # not on stdout, which is the id or JSON
-        print(_steward_line(g), file=sys.stderr)
+        print("\n".join(x for x in (_steward_line(g), _ask_lines(g["permission_asks"])) if x), file=sys.stderr)
     if args.quiet:
         print(g["id"])
     else:
@@ -975,7 +996,7 @@ def _goal_leash(g: dict) -> str:
         *(["  told what to do by the standard's own instructions, in place of an outcome for each incident and its "
            "proof (--start-instructions FILE, agreed to by the user):",
            *(f"    {line}".rstrip() for line in start["instructions"].splitlines())]
-          if start and start.get("instructions") else [])) if line)
+          if start and start.get("instructions") else []), _ask_lines(g["permission_asks"])) if line)
 
 
 def _steward_line(g: dict) -> str:
@@ -1142,6 +1163,8 @@ def cmd_goal_proof(args):
             sys.exit(f"error: can't read script {path}: {exc}")
     body = {"command": command or "", "success": success, "scripts": scripts, "cwd": cwd, "machine": machine_name(),
             "timeout": args.timeout or old.get("timeout"), "visuals": shown, "judged": judged}
+    if args.why:
+        body["why"] = args.why
     if goal["kind"] == "standard":
         body["every"] = _parse_every(args.every) if args.every else old.get("every")
         # The session that proposes it hears that it was agreed to; each change of condition starts a new one, and
@@ -1162,10 +1185,9 @@ def cmd_goal_proof(args):
         return _print(g)
     print(f"{g['id']}  {_proof_line(g['proof'])}\n  {g['url']}")
     print(_goal_leash(g), end="")
-    if wider := g["proof"].get("start_widened"):
-        print(f"  that is {'more than' if wider != ['instructions'] else 'not what'} the user agreed to "
-              f"({', '.join(wider)}), so it has to be agreed on again: until "
-              f"then {g['id']} isn't checked and starts no sessions. Tell the user why its sessions need it.")
+    if g["proof"].get("start_widened"):
+        print(f"  the user agrees to what its sessions may do along with the check: until then {g['id']} isn't checked and "
+              "starts no sessions")
 
 
 def cmd_goal_ready(args):
@@ -1199,7 +1221,7 @@ def cmd_goal_steward(args):
     print(f"{g['id']}  [{g['status']}]  {g['title']}\n  {g['url']}")
     if g["proof"]:
         print("  " + _proof_line(g["proof"]))
-    print(_steward_line(g))
+    print("\n".join(x for x in (_steward_line(g), _ask_lines(g["permission_asks"])) if x))
     if said := (g["steward_state"] or {}).get("comments"):
         print(f"  nobody heard these comments of the user's yet, so you're resumed with them once this turn is over:\n"
               f"{_comment_lines(g['steward_state'])}")
@@ -1250,6 +1272,8 @@ def cmd_goal_wait(args):
     print(f"event: {ev['type']} by {ev['actor']}")
     if ev["type"] == "goal.told":
         print(f"{ev['actor']} commented, for you: {ev['data']['text']}")
+    if ev["type"] in PERMISSION_ANSWERS:
+        print(_answer_lines({"permissions": [ev["data"] | {"type": ev["type"], "actor": ev["actor"]}]}, g["id"]))
     print(f"{g['id']}  [{g['status']}]  {g['title']}")
     if ev["type"] in GOAL_EVENTS.values() and ev["data"].get("note"):
         print(f"  {ev['data']['note']}")
@@ -1286,6 +1310,38 @@ def _pause_until(raw: str) -> str:
         return iso(datetime.fromisoformat(raw.strip().replace("Z", "+00:00")).astimezone())
     except ValueError:
         sys.exit(f"error: --until {raw!r}: give how long from now, like 6h, 2d or 1w, or a time like 2026-01-05T08:00")
+
+
+def cmd_permissions(args):
+    asks = Client().call("GET", "/api/permissions")["asks"]
+    if getattr(args, "json", False):
+        return _print(asks)
+    for x in asks:
+        print(f"{x['subject']}  {x['title']}\n{_ask_lines([x])}")
+    if not asks:
+        print("nobody asks the user to be allowed more")
+
+
+def cmd_permissions_ask(args):
+    """This session runs unattended and needs more than the user agreed to: ask them."""
+    target = _resume_target(argparse.Namespace(**vars(args) | {"no_resume": False}))
+    if not target:
+        sys.exit("error: no agent session here to ask for: run this in the session that needs more, or name it with --session "
+                 "and --agent")
+    if not (args.permissions or args.allow or args.add_dir):
+        sys.exit("error: say what it needs: --allow 'Bash(gh:*)', --permissions MODE or --add-dir DIR")
+    x = Client().call("POST", "/api/permissions", {"session": target} | ({"on": args.on} if args.on else {}))
+    if args.json:
+        return _print(x)
+    then = ("The answer comes with the decision" if x["subject"].startswith("D-") and x["subject_status"] == "open" else
+            "You're resumed with the answer, and what they allow holds from then on")
+    print(f"asked on {x['subject']}:\n{_ask_lines([x])}\n{then}: do what you can without it, then end your turn. Don't wait for it "
+          f"here: a session that runs doesn't get more.\nto take it back: decide permissions drop {x['id']}")
+
+
+def cmd_permissions_drop(args):
+    x = Client().call("DELETE", f"/api/permissions/{args.id}")
+    print(f"{x['subject']}: what was asked for is taken back")
 
 
 def cmd_goal_pause(args):
@@ -1409,6 +1465,8 @@ def cmd_after(args):
         target["prompt"] = args.prompt
     w = c.call("POST", "/api/waits", {"on": args.ids, "resume": target})
     print(w["id"] if args.quiet else _wait_summary(w))
+    if args.why and (asks := [x for x in c.call("GET", "/api/permissions")["asks"] if x["session_id"] == w["resume"]["session_id"]]):
+        print(_ask_lines(asks), file=sys.stderr)
     for x in w["subjects"]:
         if x["kind"] == "goal" and not x["settled"] and c.call("GET", f"/api/goals/{x['id']}")["kind"] == "standard":
             print(f"{x['id']} is a standard: it's never achieved, so {w['id']} isn't done until it's retired. To wait "
@@ -1863,7 +1921,8 @@ def _session_activity(x: dict) -> str:
             "failed": ("starting" if appointed else "resuming") + " the session failed" + (f": {st['detail']['error']}" if (st.get("detail") or {}).get("error") else ""),
             "asks_you": "waits for the user" + {"agree": " to agree to the proof", "judge": " to give a verdict",
                                                 "rerun": " to run the proof again: it never reported back",
-                                                "pause": " to agree to a pause"}.get(x.get("asks"), "")
+                                                "pause": " to agree to a pause",
+                                                "permissions": " to allow the session more"}.get(x.get("asks"), "")
                         + (", high priority" if x.get("priority") == "high" else "")
                         + (f", due {_until(x['due_at'])}" if x.get("due_at") else ""),
             "waiting": "resumes once " + ", ".join(left) + f" {'are' if len(left) > 1 else 'is'} settled",
@@ -2020,7 +2079,46 @@ def _upstream_prompt(d: dict) -> str:
                   f'resumed when it\'s decided. Full details: `decide get {did} --json`.')
 
 
+def _answer_lines(state: dict, subject: str) -> str:
+    """The user's answers to what a session (or for a standard, its steward) asked to be allowed, that it hasn't heard."""
+    out = []
+    for x in state.get("permissions") or []:
+        mine = x.get("session_id")
+        what = agents.more_words(x["wants"]) if mine else f"what the sessions {subject} starts may do ({start_words(x['wants']['start']).replace(chr(10), '; ')})"
+        said = f' They said: "{x["note"]}".' if x.get("note") else ""
+        if x["type"] == "permissions.allowed":
+            out.append(f"- {x['actor']} allowed what you asked for: {what}.{said} " + (
+                f"This session has it now, and keeps it: {agents.leash(x['given'])}." if mine else "The next one it starts has it."))
+        elif x["type"] == "permissions.declined":
+            out.append(f"- {x['actor']} declined what you asked for: {what}.{said} " + (
+                "This session goes on with what it had" if mine else "They go on with what they had")
+                + ": do the work another way, or say what can't be done without it. Don't ask for the same again unless something "
+                  "changed.")
+        else:
+            out.append(f"- You asked for {what}, and got no answer: go on with what you had. If the work gets stuck without it, "
+                       f"finish what you can and ask again with `decide permissions ask --on {subject} … --why …`.")
+    return "\n".join(out)
+
+
+def _with_answers(text: str, state: dict, subject: str) -> str:
+    """The news, with the answers it comes with."""
+    lines = _answer_lines(state, subject)
+    return f"{text}\n\nAbout what this session may do:\n{lines}" if lines else text
+
+
 def _resume_prompt(d: dict) -> str:
+    st = d["resume_state"]
+    if st["trigger"] not in PERMISSION_ANSWERS:
+        return _with_answers(_decision_prompt(d), st, d["id"])
+    text = f'[decisions] {d["id"]} "{d["title"]}": the user answered what you asked to be allowed.\n{_answer_lines(st, d["id"])}'
+    if st.get("comments"):
+        text += f"\n\nThey also sent you comments that you haven't heard yet:\n{_comment_lines(st)}"
+    if st.get("also"):
+        return text + "\n\nThere's also this, which you haven't heard yet:\n\n" + _decision_news(d)
+    return text + (f'\n\nCarry on with the work that followed from the decision. Full details: `decide get {d["id"]} --json`.')
+
+
+def _decision_prompt(d: dict) -> str:
     """What the session that asked is told: the outcome, a request to fill values in, an edit to a decision it
     depends on, or comments the user sent it, with whatever of the first two it hasn't heard yet."""
     st = d["resume_state"]
@@ -2116,6 +2214,19 @@ def _decision_news(d: dict) -> str:
 
 
 def _goal_resume_prompt(g: dict) -> str:
+    state = g["steward_state"]
+    if _is_new(g) or state["trigger"] not in PERMISSION_ANSWERS or (state.get("also") or {}).get("trigger") == APPOINTED:
+        return _with_answers(_goal_prompt(g), state, g["id"])
+    text = f'[decisions] {g["id"]} "{g["title"]}": the user answered what you asked to be allowed.\n{_answer_lines(state, g["id"])}'
+    if state.get("comments"):
+        text += f"\n\nThey also sent you comments that you haven't heard yet:\n{_comment_lines(state)}"
+    if state.get("also"):
+        return text + "\n\nThere's also this, which you haven't heard yet:\n\n" + _proof_news(g, state["also"])
+    return text + (f'\n\nCarry on where you were. What\'s next: {_next_step(g)} Then end your turn. Don\'t run `decide goal wait`. '
+                   f'Details: `decide goal get {g["id"]} --json`.')
+
+
+def _goal_prompt(g: dict) -> str:
     """What a goal's steward is told when its proof was agreed to or has run, or the user sent it comments on the
     goal: what happened, and what to do now. A new one is told where the goal stands."""
     p, state = g["proof"], g["steward_state"]
@@ -2196,6 +2307,10 @@ def _next_step(g: dict) -> str:
             f"when it passes run `decide goal ready {gid} --note \"what you did\"`.")
 
 
+ASK_FOR_MORE = ("If the work needs more, don't work around it: do what you can, ask with `decide permissions ask --allow "
+                "'Bash(gh:*)' --why \"…\"` (or --permissions, --add-dir), and end your turn. You're resumed with the user's answer.")
+
+
 def _steward_prompt(g: dict) -> str:
     """What a new session is told that the user appointed as a goal's steward: it knows nothing else."""
     gid, s, state, p = g["id"], g["steward"], g["steward_state"], g["proof"]
@@ -2203,7 +2318,7 @@ def _steward_prompt(g: dict) -> str:
              f"session that tends this goal: you're resumed {_steward_hears(g)}. Nobody is watching this session live: the "
              "user answers through Decisions.",
              "", f"This session works in {s.get('cwd') or '~'} on {s['machine']}, with {agents.leash(s)}. Nobody is there to "
-                 "allow it more."]
+                 f"allow it more while it runs. {ASK_FOR_MORE}"]
     if g["description"].strip():
         lines += ["", "What the goal is:", g["description"].strip()]
     if g["serves"]:
@@ -3052,12 +3167,12 @@ def _standard_prompt(g: dict) -> str:
                   f"watches. If you're still working at {b}, stop where the next session can carry on, and say on the "
                   "goal (`decide goal comment`) or in its outcomes what's left.", ""]
     if p["start"]:
-        lines.append(f"This session runs with {agents.leash(p['start'])}. Nobody is there to allow it more. That is "
-                     "what the user agreed to: if the next sessions need more, "
-                     f"`decide goal proof {g['id']} --start-permissions … --start-allow …` asks for it, and the "
-                     "standard isn't checked, and starts no session, until the user has agreed to that. Say why in a "
-                     "comment on the goal. Giving them less takes no agreement." + (
-                         " Other instructions for them (--start-instructions FILE) have to be agreed on as well."
+        lines.append(f"This session runs with {agents.leash(p['start'])}. That is what the user agreed to, and nobody is there "
+                     f"to allow it more while it runs. {ASK_FOR_MORE} They're asked on the page of the outcome or decision you "
+                     "made for this work, so make that first. If every session this standard starts will need it, ask "
+                     f"for them instead: `decide goal proof {g['id']} --start-allow … --why \"…\"` (or --start-permissions). "
+                     "The check and its sessions go on as agreed until the user allows it. Giving them less takes no agreement." + (
+                         " Other instructions for them (--start-instructions FILE) are asked for the same way."
                          if told else ""))
     if data.get("output_tail") or data.get("error"):
         lines += ["", f"What the check said ({data.get('error') or 'exit %s' % data.get('exit_code')}):",
@@ -3121,7 +3236,8 @@ def _start_one(client: Client, g: dict, log_dir: str):
                                          "RESUME_AGENT": agent, "RESUME_PROMPT": _standard_prompt(g),
                                          "RESUME_ADD_DIRS": os.pathsep.join(dirs),
                                          "RESUME_PERMISSIONS": target.get("permissions", ""),
-                                         "RESUME_ALLOW": "\n".join(target.get("allow", []))}
+                                         "RESUME_ALLOW": "\n".join(target.get("allow", [])),
+                                         **({} if session else {STARTED_AS: start_name(g["id"], claim)})}
     print(f"[resumer] {g['id']}: {g['standard']['condition']}: starting a {agent} session"
           f"{' ' + session if session else ''} in {cwd} (log {log})", flush=True)
     locked = bool(session) and turns.claim(session, g["id"], now_iso(), start=True)
@@ -3386,7 +3502,7 @@ def cmd_resumer_run(args):
                                           for a in dict.fromkeys([*agents.AGENTS, *overrides]))
     types = ",".join(["decision.resolved", *([] if args.no_expired else ["decision.expired"]),
                       "decision.cancelled", *([] if args.no_fill else FILL_TRIGGERS), *([] if args.no_proofs else ["proof.requested"]),
-                      *PROOF_RESUME_TRIGGERS, *TOLD_EVENTS, APPOINTED, "wait.done", "dependency.edited"])
+                      *PROOF_RESUME_TRIGGERS, *TOLD_EVENTS, *PERMISSION_ANSWERS, APPOINTED, "wait.done", "dependency.edited"])
 
     def wake_up(wake: dict):
         dirs = _resume_dirs(wake["resume"])
@@ -3471,7 +3587,8 @@ def cmd_resumer_run(args):
             wake = skip = None
             if ev["type"] == "proof.requested":
                 prove(ev["goal_id"], ev["seq"])
-            elif ev["type"] in (*PROOF_RESUME_TRIGGERS, "goal.told", APPOINTED):
+            elif ev["type"] in (*PROOF_RESUME_TRIGGERS, "goal.told", APPOINTED) or (
+                    ev["type"] in PERMISSION_ANSWERS and ev["goal_id"]):
                 # The proof ran wherever its scripts live; the session is woken where it lives, by that
                 # machine's resumer. The state is `capped` after too many failures in a row: leave it be. It's
                 # `armed` again, with nothing to tell, when the proof has changed or moved on since the event.
@@ -3953,6 +4070,11 @@ def _permission_flags(parser, prefix: str, who: str, default: str, runs: str = "
                         help=f"what {who} may do: a permission mode (Claude Code: acceptEdits, auto, bypassPermissions, "
                              f"…) or sandbox mode (Codex: workspace-write, danger-full-access, …). {runs}, so "
                              f"what this doesn't allow is refused. Default: {default}")
+    if not prefix:
+        parser.add_argument("--why", metavar="TEXT",
+                            help="why the work needs more than the user agreed to, when this session runs unattended (they "
+                                 "appointed it a goal's steward, or a standard started it): what goes beyond that is asked of "
+                                 "them with this, and the session goes on with what it has until they allow it")
     parser.add_argument(f"--{prefix}allow", action="append", metavar="RULE",
                         help=f"a tool {who} may use besides, as Claude Code's --allowedTools takes it, like "
                              f"'Bash(gh:*)' or 'mcp__linear__*' (repeatable; replaces the rules recorded, '' forgets "
@@ -4308,9 +4430,9 @@ def _main(argv):
     r = gsub.add_parser("wait", help="block until something happens to a goal's proof, or the goal is closed")
     r.add_argument("id")
     r.add_argument("--on", default="proof.agreed,proof.passed,proof.failed,proof.removed,goal.told,goal.achieved,"
-                                     "goal.abandoned,goal.retired",
+                                     "goal.abandoned,goal.retired," + ",".join(PERMISSION_ANSWERS),
                    help="comma-separated event types to wake on (default: the proof is agreed to, passes, fails or is "
-                        "removed, the user comments, or the goal is closed)")
+                        "removed, the user comments, answers what the session asked to be allowed, or the goal is closed)")
     r.add_argument("--after", type=int, help="only events after this sequence number (default: from now)")
     r.add_argument("--timeout", type=float, default=0, help="seconds (default: no limit)")
     r.add_argument("--reconnect", type=float, default=600, metavar="SECONDS",
@@ -4429,6 +4551,34 @@ def _main(argv):
     s.add_argument("--history", type=int, default=20, metavar="N", help="show its latest N events (default 20)")
     s.add_argument("--json", action="store_true")
     s.set_defaults(fn=cmd_session)
+    s = sub.add_parser("permissions", help="what unattended sessions ask the user to allow besides what they agreed to",
+                       description="A session that runs with nobody watching (a steward the user appointed, one a standard "
+                                   "started) does only what the user agreed to. When the work needs more, it asks, and the "
+                                   "user answers on the goal's or decision's page. Without a command: what's asked for now.")
+    s.add_argument("--json", action="store_true")
+    s.set_defaults(fn=cmd_permissions)
+    psub = s.add_subparsers(dest="permissions_cmd")
+    r = psub.add_parser("ask", help="ask the user to allow this session more",
+                        description="Ask the user to allow this session more than they agreed to. They see what it has, what it "
+                                    "wants and why. Nothing waits for them: the session goes on with what it has, and is "
+                                    "resumed with the answer. What they allow, it keeps, wherever it's resumed. Asking again "
+                                    "in the same place replaces what it asked there.")
+    r.add_argument("--permissions", metavar="MODE", help="a wider mode: Claude Code's (acceptEdits, auto, …) or Codex's sandbox "
+                                                         "(workspace-write, …). Ask for a rule instead when one will do")
+    r.add_argument("--allow", action="append", metavar="RULE", help="a tool besides, like 'Bash(gh:*)' or 'mcp__linear__*' (repeatable; "
+                                                                    "added to what it has)")
+    r.add_argument("--add-dir", action="append", metavar="DIR", help="a directory besides (repeatable)")
+    r.add_argument("--why", required=True, metavar="TEXT", help="why the work needs it: what the user decides by")
+    r.add_argument("--on", metavar="ID", help="the goal this session tends or the decision it asked, where the user is asked "
+                                              "(default: the goal, or else the latest decision)")
+    r.add_argument("--session", help="the session that asks (default: this one)")
+    r.add_argument("--agent", help="which agent --session belongs to")
+    r.add_argument("--json", action="store_true")
+    r.set_defaults(fn=cmd_permissions_ask)
+    r = psub.add_parser("drop", help="take back what was asked for")
+    r.add_argument("id", metavar="PA-ID")
+    r.set_defaults(fn=cmd_permissions_drop)
+
     s = sub.add_parser("sessions", help="the agent sessions that asked something here, busy ones first")
     s.add_argument("--limit", type=int, default=50)
     s.add_argument("--json", action="store_true")

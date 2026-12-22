@@ -128,7 +128,7 @@ def decisions(status):
 
 
 PROOF_WAITING = {"agree": "proof to agree on", "rerun": "proof never reported back", "judge": "waiting for your verdict",
-                 "pause": "pause to agree to"}
+                 "pause": "pause to agree to", "permissions": "asks to be allowed more"}
 
 
 def goal_waiting(g):
@@ -136,15 +136,16 @@ def goal_waiting(g):
     p, st = g.get("proof"), g.get("standard") or {}
     if g["status"] != "active":
         return ""
+    more = "permissions" if g.get("permission_asks") else ""
     if not p:
-        return "pause" if st.get("paused") and st.get("pause_asked") else ""
+        return "pause" if st.get("paused") and st.get("pause_asked") else more
     if p.get("awaiting_verdict"):
         return "judge"
     if not p["agreed"]:
-        return "" if p["wrong_proof"] else "agree"
+        return more if p["wrong_proof"] else "agree"
     if p["ready"] and not p["busy"] and not p["proved"]:
         return "rerun"
-    return "pause" if st.get("pause_asked") else ""
+    return "pause" if st.get("pause_asked") else more
 
 
 def open_list():
