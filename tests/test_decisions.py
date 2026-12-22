@@ -3876,6 +3876,10 @@ class DecisionsTest(unittest.TestCase):
         self.assertIn("starts a new claude-code session on always-on", out.stdout, out.stderr)
         p = self.call("GET", f"/api/goals/{gid}")["proof"]
         self.assertEqual((p["start"]["agent"], p["start"]["on"], p.get("resume")), ("claude-code", ["breached"], None))
+        # --no-start takes away the one there is, rather than leaving the start target out, which keeps it.
+        out = decide("goal", "proof", gid, "--no-start", DECISIONS_AGENT="claude-code", DECISIONS_SESSION_ID="s1")
+        self.assertNotIn("starts a new", out.stdout, out.stderr)
+        self.assertIsNone(self.call("GET", f"/api/goals/{gid}")["proof"]["start"])
         self.assertTrue(self.call("GET", "/api/events/verify")["ok"])
 
     def test_the_agent_sets_what_its_sessions_may_do(self):

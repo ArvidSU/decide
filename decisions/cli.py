@@ -1114,7 +1114,9 @@ def cmd_goal_proof(args):
     # Inside an agent session: that session hears that the proof was agreed to, and how it went, through the resumer.
     if target := _resume_target(args):
         body["steward"] = _keep_given(target, goal["steward"])
-    g = c.call("PUT", f"/api/goals/{args.id}/proof", {k: v for k, v in body.items() if v is not None}, timeout=180)
+    # A `start` of None says --no-start: left out, the one there is would be kept.
+    g = c.call("PUT", f"/api/goals/{args.id}/proof", {k: v for k, v in body.items() if v is not None or k == "start"},
+               timeout=180)
     if args.json:
         return _print(g)
     print(f"{g['id']}  {_proof_line(g['proof'])}\n  {g['url']}")
