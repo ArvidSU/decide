@@ -601,6 +601,13 @@ class DecisionsTest(unittest.TestCase):
         self.assertEqual(d["options"][0]["label"], "B")
         self.assertEqual(self.call("DELETE", f"/api/decisions/{did}/options/my%20coat")["options"], [])
 
+    def test_a_mark_that_isnt_an_object_doesnt_break_the_decision(self):
+        did = self.create(options=[{"label": "A", "attributes": {"size": 1},
+                                    "attribute_meta": {"price": None, "size": "estimate"}}])["id"]
+        d = self.call("POST", f"/api/decisions/{did}/attribute-requests", {"key": "price"}, actor="me", expect=201)
+        self.assertEqual(d["options"][0]["attribute_meta"], {})
+        self.assertIn("Which jacket?", self.call("GET", f"/api/decisions/{did}/markdown"))
+
     def test_listeners_show_long_pollers_and_webhooks(self):
         d = self.create(webhooks=[{"url": "http://127.0.0.1:9/"}])
         t = threading.Thread(target=lambda: self.call("GET", f"/api/decisions/{d['id']}/wait?timeout=3", actor="haiku"))

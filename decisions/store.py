@@ -1505,7 +1505,8 @@ class Store:
             "url": row["url"],
             "image": row["image"],
             "attributes": json.loads(row["attributes"]),
-            "attribute_meta": json.loads(row["attribute_meta"]),
+            # A mark that isn't an object says nothing, and readers would trip on it.
+            "attribute_meta": {k: v for k, v in json.loads(row["attribute_meta"]).items() if isinstance(v, dict)},
             "excluded": bool(row["excluded"]),
             "exclude_reason": row["exclude_reason"],
             "suggested_by": row["suggested_by"],
