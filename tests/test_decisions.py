@@ -775,6 +775,20 @@ class DecisionsTest(unittest.TestCase):
                     break
                 time.sleep(0.1)
             self.assertEqual(found, {"pid": procs[-1].pid, "client": "a terminal", "busy": False})
+            # A command that a listed session runs itself may name the session, and isn't another copy of it.
+            procs.append(subprocess.Popen(["/bin/sh", "-c", "sleep 30 & sh -c 'sleep 30; :' x SID=sess-tool; :"],
+                                          start_new_session=True))
+            tool = procs[-1]
+            self.addCleanup(lambda: subprocess.run(["pkill", "-g", str(tool.pid)]))
+            for _ in range(50):
+                if found := agents.live_session("sess-tool"):
+                    break
+                time.sleep(0.1)
+            self.assertIsNone(found["busy"])
+            with open(os.path.join(home, "sessions", f"{tool.pid}.json"), "w") as fh:
+                json.dump({"pid": tool.pid, "sessionId": "sess-tool", "entrypoint": "claude-desktop", "status": "idle"}, fh)
+            self.assertEqual(agents.live_session("sess-tool"),
+                             {"pid": tool.pid, "client": "the Claude desktop app", "busy": False})
             # An entry whose process has gone, or is another that got its pid, isn't a live session.
             with open(os.path.join(home, "sessions", "999999.json"), "w") as fh:
                 json.dump({"pid": 999999, "sessionId": "sess-gone", "entrypoint": "cli"}, fh)

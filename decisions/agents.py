@@ -424,7 +424,8 @@ def live_session(session_id: str, besides: int | None = None) -> dict | None:
     """A process on this machine that has the session open right now: one that Claude Code lists among its running
     sessions (~/.claude/sessions/<pid>.json, which is how the desktop app's sessions show), or any process whose
     command line names the session (`claude --resume <id>`, `codex resume <id>`). Processes under `besides` (the
-    resumer, whose own runs and feedback forks name the session too) don't count. {"pid", "client", "busy"}: where
+    resumer, whose own runs and feedback forks name the session too) don't count, nor do the commands a listed one runs
+    itself. {"pid", "client", "busy"}: where
     it runs, for saying so, and whether it's in the middle of a turn: True or False as Claude Code says, None when
     nothing says (a Codex session, an entry from a Claude Code that doesn't). None if there's none."""
     if not session_id:
@@ -447,7 +448,7 @@ def live_session(session_id: str, besides: int | None = None) -> dict | None:
         return seen
 
     ours = lambda pid: besides in chain(pid)
-    found, registered = [], set()
+    found, registered, listed = [], set(), set()
     for s in registry():
         pid = s.get("pid")
         if s.get("sessionId") != session_id or not isinstance(pid, int):
@@ -455,12 +456,13 @@ def live_session(session_id: str, besides: int | None = None) -> dict | None:
         # An entry outlives a session that crashed: only a process that is still the one that wrote it counts.
         if pid in procs and not ours(pid) and _started(pid, s.get("procStart")):
             registered.update(chain(pid))  # and the desktop app's wrapper around it, which names the session too
+            listed.add(pid)
             status = s.get("status")
             found.append({"pid": pid, "client": client_name(s),
                           "busy": {"busy": True, "idle": False}.get(status)})
     named = {pid for pid, (_, args) in procs.items()
              if any(t == session_id or t.endswith("=" + session_id) for t in args.split())
-             and not ours(pid) and pid not in registered}
+             and not ours(pid) and pid not in registered and not listed & set(chain(pid))}
     # The outermost of them: the desktop app runs each session's `claude` under a wrapper that names it too.
     for pid in sorted(named):
         if procs[pid][0] not in named:
