@@ -3065,6 +3065,25 @@ class DecisionsTest(unittest.TestCase):
         withdrawn = [x for x in self.call("GET", "/api/insights")["reversals"] if x["decision"] == isolation["id"]]
         self.assertEqual((withdrawn[0]["withdrawn"], withdrawn[0]["upstream"]), (True, [tenancy["id"]]))
 
+    def test_insights_count_an_expired_decisions_fallback_as_its_pick(self):
+        keep = self.goal("Stay up", kind="standard")
+        ids = {}
+        for name, fallback in (("same", "a"), ("other", "b"), ("none", None)):
+            d = self.create(title=name, goals=[keep["id"]], options=[{"id": "a", "label": f"A {name}"}, {"id": "b", "label": f"B {name}"}],
+                            **({"fallback": {"option": fallback}} if fallback else {}))
+            ids[d["id"]] = name
+            self.call("POST", f"/api/decisions/{d['id']}/resolve", {"selected": ["a"]}, expect=200)
+            self.call("POST", f"/api/decisions/{d['id']}/reopen", {}, expect=200)
+        for did in ids:
+            self.overdue(did)
+        self.assertEqual(self.store.expire_due(), list(ids))
+        self.call("PATCH", f"/api/goals/{keep['id']}", {"status": "retired"}, expect=200)
+        i = self.call("GET", "/api/insights")
+        self.assertEqual({ids[x["decision"]]: (x["to"], x["withdrawn"]) for x in i["reversals"]},
+                         {"other": (["B other"], False), "none": ([], True)})
+        self.assertEqual(sorted(x["label"] for x in i["dead_ends"]), ["A none", "A other"])
+        self.assertEqual(i["abandoned_goals"], [])
+
     def test_the_map_filters_on_tags(self):
         vision = self.goal("Grid planning for every utility", tags=["business"])
         sales = self.goal("Win three utilities this year", [vision["id"]], tags=["business"])

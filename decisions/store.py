@@ -3434,7 +3434,8 @@ class Store:
 
     def _history(self, dids: set[str]) -> dict[str, dict]:
         """Per decision: every pick it has made (`picks`, oldest first) and every `turn`: a pick it later dropped,
-        by changing to something else or by being withdrawn (cancelled or expired after a reopen)."""
+        by changing to something else or by being withdrawn (cancelled, or expired with no fallback, after a reopen).
+        Expiring with a fallback picks it, since that's what the agent goes with."""
         out = {did: {"picks": [], "turns": []} for did in dids}
         for ev in self.conn.execute(
                 "SELECT * FROM events WHERE type IN ('decision.resolved', 'decision.cancelled', 'decision.expired') "
@@ -3444,9 +3445,13 @@ class Store:
                 continue
             data = json.loads(ev["data"])
             last = h["picks"][-1] if h["picks"] and not h.get("withdrawn") else None
-            if ev["type"] == "decision.resolved":
-                pick = {"selected": data["resolution"]["selected"], "seq": ev["seq"], "at": ev["ts"], "by": ev["actor"],
-                        "note": data["resolution"].get("note", "")}
+            fallback = ev["type"] == "decision.expired" and data.get("fallback")
+            if fallback and (not fallback["option"] or fallback["excluded"]):
+                fallback = None
+            if ev["type"] == "decision.resolved" or fallback:
+                res = {"selected": [fallback["option"]]} if fallback else data["resolution"]
+                pick = {"selected": res["selected"], "seq": ev["seq"], "at": ev["ts"], "by": ev["actor"],
+                        "note": res.get("note", "")}
                 if last and set(last["selected"]) != set(pick["selected"]):
                     h["turns"].append({"from": last["selected"], "to": pick["selected"], "seq": ev["seq"],
                                        "at": ev["ts"], "by": ev["actor"], "note": pick["note"], "withdrawn": False})
@@ -3581,7 +3586,7 @@ class Store:
             stats = {}
             for did, row in decisions.items():
                 picked = {s for p in history[did]["picks"] for s in p["selected"]}
-                current = set(json.loads(row["resolution"])["selected"]) if row["status"] == "resolved" else set()
+                current = set(self._picked(row))
                 goal_status = {goals[g]["status"] for g in goals_of.get(did, []) if g in goals}
                 for o in options.get(did, []):
                     s = stats.setdefault(_label_key(o["label"]), {
