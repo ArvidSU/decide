@@ -2086,6 +2086,9 @@ def _next_step(g: dict) -> str:
     if not p["agreed"]:
         return ("its proof waits for the user to agree to it. See that it's right, and change it with `decide goal proof "
                 f"{gid}` if it isn't. Don't start the work before they agreed.")
+    if not p["command"]:
+        return (f"its proof is agreed on, so do the work. When you believe the goal is achieved, run `decide goal ready "
+                f"{gid} --visual shot.png --note \"what you did\"` with pictures of the result: they're what the user judges.")
     return (f"its proof is agreed on, so do the work. When you believe the goal is achieved, run the command yourself, and "
             f"when it passes run `decide goal ready {gid} --note \"what you did\"`.")
 
@@ -2137,6 +2140,13 @@ def _proof_state_words(p: dict) -> str:
 
 def _proof_news(g: dict, state: dict) -> str:
     p, run = g["proof"], g["proof"]["run"]
+    if state["trigger"] == "proof.agreed" and not p["command"]:  # judged by looking: there's nothing to run
+        return (f'[decisions] {g["id"]} "{g["title"]}": {p["agreed"]["by"]} agreed to its proof, which they judge by '
+                f'looking at the result. Do the work now. If what success looks like has to change, record it with '
+                f'`decide goal proof {g["id"]} …` and say why: they have to agree to it again. When you believe the goal '
+                f'is achieved, run `decide goal ready {g["id"]} --visual shot.png --note "what you did"` with pictures '
+                f'of the result, which are what they judge, and end your turn: you\'ll be resumed with their verdict. '
+                f'Don\'t run `decide goal wait`. Details: `decide goal get {g["id"]} --json`.')
     if state["trigger"] == "proof.agreed":
         return (f'[decisions] {g["id"]} "{g["title"]}": {p["agreed"]["by"]} agreed to its proof `{p["command"]}`. '
                 f'Do the work now. If you have to change the command or a script, record it with `decide goal proof '
@@ -2190,10 +2200,12 @@ def _judged_prompt(g: dict, run: dict, state: dict) -> str:
                 f'that show it, and propose the proof anew with `decide goal proof {gid} --visual …`, saying what '
                 f'changed and why. Then end your turn: you\'ll be resumed when they agree, to do the work. Details: '
                 f'`decide goal get {gid} --json`.')
+    # Without a command, the pictures given with `ready` are the result: the last ones went with the claim.
+    visual = "" if g["proof"]["command"] else " --visual shot.png"
     return (f'[decisions] {gid} "{g["title"]}": the user looked at the result of its proof and failed it: it '
             f'doesn\'t match what was agreed on.{said} {guard} Compare the result with the proof\'s visuals '
             f'(`decide goal get {gid} --json`), fix the work, not the proof, and when it matches, run `decide goal '
-            f'ready {gid} --note "what you changed"` and end your turn: you\'ll be resumed with their next verdict. '
+            f'ready {gid}{visual} --note "what you changed"` and end your turn: you\'ll be resumed with their next verdict. '
             f'Don\'t run `decide goal wait`.')
 
 

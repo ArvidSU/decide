@@ -4420,6 +4420,23 @@ class DecisionsTest(unittest.TestCase):
         self.assertEqual(g["proof"]["run"]["ran"]["detail"]["visuals"][0]["caption"], "Final")
         self.assertTrue(self.call("GET", "/api/events/verify")["ok"])
 
+    def test_a_proof_without_a_command_never_tells_the_agent_to_run_one(self):
+        from decisions.cli import _goal_resume_prompt, _next_step
+        gid = self.goal("Logo")["id"]
+        session = {"session_id": "sess-1", "cwd": "/w", "agent": "claude-code", "machine": "mb"}
+        p = self.call("PUT", f"/api/goals/{gid}/proof", {"success": "A logo I like", "machine": "mb", "judged": True,
+                                                        "steward": session}, expect=200)["proof"]
+        g = self.call("POST", f"/api/goals/{gid}/proof/agree", {"hash": p["hash"]}, actor="me", expect=200)
+        show = f"decide goal ready {gid} --visual shot.png"
+        for text in (_goal_resume_prompt(g), _next_step(g)):
+            self.assertIn(show, text)
+            self.assertNotIn("run the command", text)
+            self.assertNotIn("``", text)
+        self.call("POST", f"/api/goals/{gid}/proof/ready", {}, expect=200)
+        g = self.call("POST", f"/api/goals/{gid}/proof/verdict", {"hash": p["hash"], "passed": False, "reason": "Too busy"},
+                      actor="me", expect=201)
+        self.assertIn(show, _goal_resume_prompt(g))
+
     def test_the_agent_hears_the_users_verdict_and_reason(self):
         from decisions.cli import _goal_resume_prompt
         gid = self.goal("Settings page")["id"]
