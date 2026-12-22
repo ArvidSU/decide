@@ -748,7 +748,7 @@ async function route() {
     renderSidebar();
     if (path === "/map") return await renderMap();
     if (path === "/settings") return await renderSettings();
-    if (path === "/feedback") return renderFeedback();
+    if (path === "/feedback") { S.feedbackTarget = null; return renderFeedback(); }  // show what the link names, again
     if (path === "/sessions") return await renderSessions();
     if (sm) return await loadSession(decodeURIComponent(sm[1]));
     const first = S.list.filter((d) => actionable(d) && inSpace(d)).sort(byImportance)[0];
@@ -993,9 +993,9 @@ function renderFeedback() {
   // A link to one piece of feedback (/feedback#F-3) shows it whatever its status.
   const target = location.hash.slice(1);
   if (/^F-\d+$/.test(target) && S.feedbackTarget !== target) {
-    S.feedbackTarget = target;
     const f = all.find((x) => x.id === target);
     if (f && !shown.includes(f)) { S.feedbackStatus = f.status; return renderFeedback(); }
+    S.feedbackTarget = target;
     document.getElementById(target)?.scrollIntoView({ block: "start" });
   }
 }
