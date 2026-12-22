@@ -5108,6 +5108,13 @@ time.sleep(1.5)
         self.assertEqual(goals(), [g2, g3, g1])
         self.assertEqual(run("edit", did, "--drop-goal", g3).returncode, 0)
         self.assertEqual(goals(), [g2, g1])
+        # A goal's page link names it too, to link and to unlink.
+        link = f"{self.base}/g/{g3}"
+        self.assertEqual(run("edit", did, "--goal", link).returncode, 0)
+        self.assertEqual(goals(), [g2, g1, g3])
+        out = run("edit", did, "--drop-goal", link)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertEqual(goals(), [g2, g1])
         # Nothing changes when a goal to drop isn't linked, or one to link doesn't exist.
         out = run("edit", did, "--drop-goal", g3, "--goal", g3)
         self.assertIn(f"{did} isn't linked to {g3}", out.stderr)

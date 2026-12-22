@@ -4473,7 +4473,7 @@ def _main(argv):
             if subs and word in subs.choices:
                 at = subs.choices[word]
         at.error(f"unrecognized arguments: {' '.join(unknown)}")
-    for key in ("id", "ids", "focus", "goal", "serves", "cancel"):
+    for key in ("id", "ids", "focus", "goal", "drop_goal", "serves", "cancel"):
         if isinstance(val := getattr(args, key, None), (str, list)):
             setattr(args, key, [_from_link(v) for v in val] if isinstance(val, list) else _from_link(val))
     args.fn(args)
