@@ -1758,6 +1758,10 @@ class DecisionsTest(unittest.TestCase):
         d = get(decide({"CLAUDE_CODE_SESSION_ID": "sess-p"}, "create", "--title", "P", "-o", "A", "-q"))
         self.assertEqual(d["resume"]["permissions"], "bypassPermissions")
         self.assertIn("claude --resume sess-p --permission-mode bypassPermissions", d["resume_command"])
+        # What it says the session may do is for a run of the resumer's: one still open keeps its window's.
+        said = subprocess.run([sys.executable, "-m", "decisions", "create", "--title", "P", "-o", "A"], cwd=self.tmp,
+                              env=env | {"CLAUDE_CODE_SESSION_ID": "sess-p"}, capture_output=True, text=True).stderr
+        self.assertIn("unless it's still open: then it hears it there", said)
         cmd = agents.resume_command("claude-code", None, None, d["resume"]["permissions"])
         self.assertIn('-p "$RESUME_PROMPT" --permission-mode bypassPermissions --allowedTools', cmd)
         # Codex: the session's sandbox.

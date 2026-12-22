@@ -1126,7 +1126,7 @@ function renderSession() {
     </div>
     <div class="callout ${s.state === "failed" ? "bad" : s.state === "idle" ? "ok" : ["to_wake", "asks_you"].includes(s.state) ? "warn" : ""}">${icon(st.ic, 18)}
       <div class="callout-main"><div><strong class="c-title">${st.label}</strong> <span class="muted">· ${headline}</span></div>
-        <div class="small">${rs ? `Resumer on ${esc(r.machine)}: ${resumerState(rs, "")}` : ""} · permissions: ${leashHtml(r)}</div></div>
+        <div class="small">${rs ? `Resumer on ${esc(r.machine)}: ${resumerState(rs, "")}` : ""} · permissions: ${runLeashHtml(r, lead?.resume_state)}</div></div>
       ${s.state === "working" ? "" : `<div class="callout-actions"><button class="btn small" data-action="copy-session-resume">${icon("terminal", 14)}${r.resume_command ? "Copy resume command" : "Copy session ID"}</button></div>`}</div>
     <div class="session-stats">
       <div><span>Decisions</span><strong>${s.decisions.length}</strong></div>
@@ -1893,6 +1893,9 @@ function leashHtml(r) {
   return `${mode}${allow.length ? ` · also allowed: ${allow.map((x) => `<code>${esc(x)}</code>`).join(", ")}` : ""}`;
 }
 
+// The same for what's being shown now: a turn in a window has that window's permissions, not the recorded ones.
+const runLeashHtml = (r, st) => st?.status === "started" && st.detail?.window ? "the window's own, while the turn runs there" : leashHtml(r);
+
 // Is the requesting agent going to be picked back up? One status line, one recovery action, details folded away.
 function resumeHtml(d) {
   const r = d.resume, st = d.resume_state, rs = S.resumer || {};
@@ -1942,7 +1945,7 @@ function resumeHtml(d) {
   const online = resumerState(rs, "");
   return `<div class="callout resume ${cls}">${icon(ic, 18)}
     <div class="callout-main"><div><strong class="c-title">${title}</strong> <span class="muted">· ${text}</span> · ${sessionLink(r, "Session history")}</div>
-      <div class="small muted">Permissions: ${leashHtml(r)}</div>
+      <div class="small muted">Permissions: ${runLeashHtml(r, st)}</div>
       ${progressHtml(st?.status === "held" ? st.wait.resume_state : st)}
       <details><summary>Session details</summary><dl class="kv">
         <dt>Agent</dt><dd>${agent}</dd>

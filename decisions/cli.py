@@ -555,8 +555,11 @@ def _leash_line(target: dict | None, when: str, new: bool = False) -> str:
     if not target:
         return ""
     who = f"starts a new {target['agent']} session" if new else f"resumes {target['agent']} session {target['session_id']}"
+    # An agent the resumer knows is told where it's open, if it still is then: a new session never is.
+    still_open = "" if new or target["agent"] not in agents.AGENTS else (
+        ", unless it's still open: then it hears it there, with the permissions it has there")
     return (f"  {who} on {target['machine']}" + (f" in {target['cwd']}" if target.get("cwd") else "") + f" {when}\n"
-            f"    with {agents.leash(target)}. Nobody is there to allow it more")
+            f"    with {agents.leash(target)}. Nobody is there to allow it more{still_open}")
 
 
 def _add_dirs(raw: list[str] | None) -> list[str]:
@@ -3844,13 +3847,14 @@ def _resume_flags(parser, when: str, agent_help: str = ""):
     parser.add_argument("--add-dir", action="append", metavar="DIR",
                         help="a directory besides the cwd that the resumed session may reach (repeatable). The cwd's "
                              "git worktrees are added by themselves")
-    _permission_flags(parser, "", "the resumed session", "this session's own now")
+    _permission_flags(parser, "", "the resumed session", "this session's own now",
+                      "It runs headless unless the session is still open (then it has the permissions it has there)")
 
 
-def _permission_flags(parser, prefix: str, who: str, default: str):
+def _permission_flags(parser, prefix: str, who: str, default: str, runs: str = "It runs headless"):
     parser.add_argument(f"--{prefix}permissions", metavar="MODE",
                         help=f"what {who} may do: a permission mode (Claude Code: acceptEdits, auto, bypassPermissions, "
-                             f"…) or sandbox mode (Codex: workspace-write, danger-full-access, …). It runs headless, so "
+                             f"…) or sandbox mode (Codex: workspace-write, danger-full-access, …). {runs}, so "
                              f"what this doesn't allow is refused. Default: {default}")
     parser.add_argument(f"--{prefix}allow", action="append", metavar="RULE",
                         help=f"a tool {who} may use besides, as Claude Code's --allowedTools takes it, like "
