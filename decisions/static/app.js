@@ -1106,7 +1106,7 @@ function renderSession() {
   const headline = lead ? `${subjectChip(lead.id, lead.title)} ${sessionNowText(lead, agent)}` : s.decisions.length + s.goals.length + s.waits.length
     ? "Everything it asked is settled, and it has heard about it." : "It has only sent feedback.";
   const rs = S.sessionResumer;
-  const row = (x) => `<tr><td class="nowrap">${subjectChip(x.id, x.title)}</td><td>${esc(x.title || `Resume once ${x.subjects.join(", ")} are settled`)}</td>
+  const row = (x) => `<tr><td class="nowrap">${subjectChip(x.id, x.title)}</td><td>${esc(x.title || `Resume once ${x.subjects.join(", ")} ${x.subjects.length > 1 ? "are" : "is"} settled`)}</td>
     <td class="nowrap">${x.activity ? sessionBadge(x.activity) : `<span class="badge status ${esc(x.status)}">${esc(x.status)}</span>`}</td>
     <td class="muted">${x.activity ? sessionNowText(x, agent) + sessionAgain(x) : x.outcome?.length ? esc(x.outcome.join(", ")) : ""}</td></tr>`;
   const settled = [...s.decisions.map((x) => ({ ...x, kind: "decision" })), ...s.goals.map((x) => ({ ...x, kind: "goal" })),

@@ -1365,6 +1365,11 @@ def cmd_after(args):
         target["prompt"] = args.prompt
     w = c.call("POST", "/api/waits", {"on": args.ids, "resume": target})
     print(w["id"] if args.quiet else _wait_summary(w))
+    for x in w["subjects"]:
+        if x["kind"] == "goal" and not x["settled"] and c.call("GET", f"/api/goals/{x['id']}")["kind"] == "standard":
+            print(f"{x['id']} is a standard: it's never achieved, so {w['id']} isn't done until it's retired. To wait "
+                  f"for work on it, call this off (`decide after --cancel {w['id']}`) and name the outcomes or "
+                  f"decisions toward it.", file=sys.stderr)
     if nudge := _dependency_nudge(c, [x for x in w["subjects"] if x["kind"] == "decision" and not x["settled"]]):
         print(nudge, file=sys.stderr)
 
@@ -1797,6 +1802,7 @@ def _session_activity(x: dict) -> str:
     st = x.get("resume_state") or {}
     window = (st.get("detail") or {}).get("window")
     where = f"in {window['client']}, pid {window['pid']}" if window else "in the background"
+    left = [y for y in x.get("subjects", []) if y not in x.get("settled", [])] if x["activity"] == "waiting" else []
     return {"working": f"the session is working on it {where} (resumed {_until(st.get('since') or '')})"
                        + ("; it waits for the user's answer there" if (st.get("progress") or {}).get("asks_you") else ""),
             "to_wake": "to be resumed with the news" + (f": waits, {st['detail']['reason']}"
@@ -1804,8 +1810,7 @@ def _session_activity(x: dict) -> str:
             "failed": "resuming the session failed" + (f": {st['detail']['error']}" if (st.get("detail") or {}).get("error") else ""),
             "asks_you": "waits for the user" + (", high priority" if x.get("priority") == "high" else "")
                         + (f", due {_until(x['due_at'])}" if x.get("due_at") else ""),
-            "waiting": f"resumes once {', '.join(y for y in x.get('subjects', []) if y not in x.get('settled', []))} "
-                       "are settled",
+            "waiting": "resumes once " + ", ".join(left) + f" {'are' if len(left) > 1 else 'is'} settled",
             "open": "the agent works toward it"}.get(x["activity"], x["activity"])
 
 
@@ -4263,7 +4268,7 @@ def _main(argv):
                                     "all settled (long-poll; no inbound port needed)")
     s.add_argument("id", nargs="+", metavar="ID",
                    help="a decision; or several decisions and goals (or a wait, W-3), to wait until every decision is "
-                        "closed and every goal achieved or abandoned")
+                        "closed and every goal achieved or abandoned (a standard: retired)")
     s.add_argument("--on", help="comma-separated event types to wake on. One decision: default "
                                 "decision.resolved,decision.cancelled,decision.expired,decision.told,dependency.edited; add "
                                 "attributes.requested,options.suggested. Several: what ends the wait early, default "

@@ -2565,6 +2565,17 @@ class DecisionsTest(unittest.TestCase):
         self.assertEqual(out.returncode, 0, out.stderr)
         self.assertEqual(acked(), [True, True])
 
+    def test_decide_after_says_a_standard_only_settles_when_retired(self):
+        env = os.environ | {"DECISIONS_URL": self.base, "PYTHONPATH": ROOT, "DECISIONS_ACTOR": "agent",
+                            "DECISIONS_STATE_DIR": os.path.join(self.tmp, "state"),
+                            "CLAUDE_CODE_SESSION_ID": "sess-w"}
+        run = lambda *a: subprocess.run([sys.executable, "-m", "decisions", *a], env=env, cwd=self.tmp,
+                                        capture_output=True, text=True, timeout=30)
+        std = self.goal("Stay current", kind="standard")["id"]
+        out = run("after", std)
+        self.assertIn(f"{std} is a standard: it's never achieved", out.stderr)
+        self.assertIn(f"resumes once {std} is settled", run("session").stdout)
+
     # ---------------------------------------------------------------- keeping open decisions accurate
 
     def test_editing_an_open_decision_tells_those_that_depend_on_it(self):
