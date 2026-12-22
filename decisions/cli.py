@@ -4368,7 +4368,8 @@ def _main(argv):
     rsub = s.add_subparsers(dest="resumer_cmd", required=True)
     r = rsub.add_parser("run", help="run in the foreground")
     resume_help = ("shell command run in the session's cwd for every agent; gets RESUME_SESSION_ID, "
-                   "RESUME_PROMPT, RESUME_AGENT, DECISION_* (default: each agent's own resume command)")
+                   "RESUME_PROMPT, RESUME_CWD, RESUME_AGENT, RESUME_ADD_DIRS, RESUME_PERMISSIONS, RESUME_ALLOW, "
+                   "DECISION_* (default: each agent's own resume command)")
     agent_help = "NAME=COMMAND: resume command for one agent, adding or replacing a built-in one (repeatable)"
     r.add_argument("--command", help=resume_help)
     r.add_argument("--agent-command", action="append", help=agent_help)
