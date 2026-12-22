@@ -218,7 +218,7 @@ def _summary(d: dict) -> str:
         lines.append(_ask_lines(d["permission_asks"]))
     rs = d.get("resume_state") or {}
     if rs.get("status") == "waiting":
-        lines.append(f"  resume waits: {rs['detail'].get('reason')}")
+        lines.append(f"  {'told the agent' if rs['detail'].get('told') else 'resume waits'}: {rs['detail'].get('reason')}")
     elif rs.get("status") == "queued":
         lines.append("  message queued in the open Codex thread")
     elif rs.get("status") == "failed":

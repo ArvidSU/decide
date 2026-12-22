@@ -1354,6 +1354,8 @@ while True:
                 st = until(lambda: get(i)["status"] == "waiting" and get(i))
                 self.assertEqual((st["detail"]["told"]["id"], st["detail"]["told"]["pid"]), (a, run["pid"]))
                 self.assertIn("hears it at its next step", st["detail"]["reason"])
+            from decisions.cli import _summary
+            self.assertIn("told the agent: ", _summary(self.call("GET", f"/api/decisions/{b}")))
             until(lambda: (turns.holding(sid) or {}).get("fed"))
             passed = turns.prompt_hook({"session_id": sid, "prompt": "Skip the docs"}, "http://decide:8787")
             self.assertEqual(passed["decision"], "block")

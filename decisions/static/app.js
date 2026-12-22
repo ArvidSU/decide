@@ -926,7 +926,7 @@ function renderSidebar() {
         ${d.permission_asks?.length ? `<span class="dl-flag warn" title="Its session asks for more than you agreed to">${icon("key", 12)}asks</span>` : ""}
         ${pending ? `<span class="dl-flag" title="Waiting for values asked of the requester"><span class="dot"></span>attrs</span>` : ""}
         ${["pending", "failed"].includes(d.resume_state?.status) && (d.status === "resolved" || d.resume_state.trigger === "decision.cancelled") ? `<span class="dl-flag bad" title="The requesting agent hasn't been resumed"><span class="dot bad"></span>not resumed</span>` : ""}
-        ${d.resume_state?.status === "waiting" ? `<span class="dl-flag warn" title="${esc(d.resume_state.detail?.reason || "")}"><span class="dot"></span>resume waits</span>` : ""}
+        ${d.resume_state?.status === "waiting" && !d.resume_state.detail?.told ? `<span class="dl-flag warn" title="${esc(d.resume_state.detail?.reason || "")}"><span class="dot"></span>resume waits</span>` : ""}
         ${d.outdated_by?.length && d.status === "resolved" ? `<span class="dl-flag" title="${esc(d.outdated_by.join(", "))} changed after this was decided"><span class="dot"></span>outdated</span>` : ""}
         ${isWaiting(d) ? `<span class="dl-due" title="Can't be decided until ${esc(d.waiting_on.join(", "))} is">after ${esc(d.waiting_on[0])}</span>`
           : due ? `<span class="dl-due" title="Expires ${esc(fullTime(d.due_at))} unless decided${d.due_reason ? `: ${esc(d.due_reason)}` : ""}">${until(d.due_at)}</span>`
@@ -1908,8 +1908,8 @@ function progressHtml(st) {
 function whereText(st) {
   const x = st?.detail || {};
   if (st?.status !== "started") return "";
-  if (x.with) return ` The session was at work in the background for ${esc(x.with)} (pid ${esc(x.pid)}) and heard it there. Follow it here.`;
-  if (x.during) return ` It heard it in the middle of a turn in ${esc(x.window.client)} (pid ${esc(x.window.pid)}): follow it there.`;
+  if (x.with) return ` It was at work in the background for ${esc(x.with)} (pid ${esc(x.pid)}). Follow it here.`;
+  if (x.during) return ` It was in the middle of a turn in ${esc(x.window.client)} (pid ${esc(x.window.pid)}): follow it there.`;
   if (x.window) return ` It runs where the session is open, in ${esc(x.window.client)} (pid ${esc(x.window.pid)}): follow it there.`;
   return ` It runs in the background${x.pid ? ` (pid ${esc(x.pid)})` : ""}, so an open window doesn't show it. Follow it here.`;
 }
@@ -1917,6 +1917,9 @@ function whereText(st) {
 // A session that was at work already heard it there, at its next step: what `resume.started` says then.
 const heardAtWork = (x, who) => x.with ? `told ${who}, at work in the background for ${esc(x.with)}` :
   x.during ? `told ${who} in the middle of a turn in ${esc(x.window.client)}` : "";
+
+const heardText = (st, agent) => st.detail?.with || st.detail?.during ? `The ${agent} session heard this ${ago(st.since)}` :
+  `Resumed the ${agent} session ${ago(st.since)}`;
 
 function queuedText(st) {
   return `Codex accepted the message ${ago(st.since)}. Follow the turn in the open thread.`;
@@ -1926,7 +1929,7 @@ function waitingText(st, agent, why = "") {
   const x = st.detail || {};
   if (x.awaiting_idle) return { text: "The resumer is waiting for Codex to finish its turn. It will queue the message when the thread is idle or resume it when it closes." };
   if (x.live?.busy) return { text: `The ${agent} session is in the middle of a turn in ${esc(x.live.client)} (pid ${esc(x.live.pid)}). It hears this at a coming step of that turn, or as soon as the turn ends${why}.` };
-  if (x.told) return { text: `Told to the run that's going on in the same ${agent} session (${esc(x.told.id)}'s, pid ${esc(x.told.pid)}). It hears this at its next step${why}.` };
+  if (x.told) return { told: true, text: `Told to the run that's going on in the same ${agent} session (${esc(x.told.id)}'s, pid ${esc(x.told.pid)}). It hears this at its next step${why}.` };
   if (x.live) return { live: true, text: `The ${agent} session is open in ${esc(x.live.client)}${x.live.pid ? ` (pid ${esc(x.live.pid)})` : ""}, so it isn't started a second time${why}. Copy the message and paste it into that session, then mark it resumed. Or close the session there, and it's resumed here.` };
   if (x.behind) return { text: `${x.behind.start ? `The ${agent} session started for ${esc(x.behind.id)}` : `${esc(x.behind.id)}'s resume of the same ${agent} session`} is still running (pid ${esc(x.behind.pid)}, since <span title="${esc(fullTime(x.behind.since))}">${ago(x.behind.since)}</span>). This one runs right after${why}, and tells it only what it hasn't heard.` };
   return { text: esc(x.reason || "Something else runs the session.") };
@@ -1955,14 +1958,14 @@ function heldParts(w, agent) {
         actions: `${rs.online ? againBtn(w.id, st) : ""}<button class="btn small ${rs.online ? "" : "primary"}" data-action="wait-copy-resume" data-id="${esc(w.id)}">${icon("terminal", 14)}Copy resume command</button>${mark}` };
       return { title: st.requested ? "Resuming again…" : "Resuming…", text: `Everything ${esc(w.id)} waited for is settled: starting the ${agent} session.${requestedText(st)}` };
     }
-    case "started": return { title: "Agent working", text: `Resumed the ${agent} session ${ago(st.since)} with everything ${esc(w.id)} waited for.${whereText(st)}` };
+    case "started": return { title: "Agent working", text: `${heardText(st, agent)} with everything ${esc(w.id)} waited for.${whereText(st)}` };
     case "queued": return { title: "Queued in Codex", text: queuedText(st) };
     case "finished": return { cls: "ok", ic: "check-circle", title: "Agent resumed", text: `The ${agent} session heard this ${ago(st.since)}, with the rest of ${esc(w.id)}.` };
     case "manual": return { cls: "ok", ic: "check-circle", title: "Resumed manually", text: `Marked by ${esc(st.actor)} ${ago(st.since)}.` };
     case "failed": return { cls: "bad", ic: "ban", title: "Resume failed", text: `Resuming the ${agent} session with ${esc(w.id)} failed ${ago(st.since)}${st.detail?.error ? `: ${esc(st.detail.error)}` : ""}. Resume it again, or yourself.`, actions: againBtn(w.id, st) + mark };
     case "waiting": {
       const x = waitingText(st, agent, ` with ${esc(w.id)}`);
-      return { cls: "warn", ic: "clock", title: "Resume waits", text: x.text,
+      return { cls: x.told ? "" : "warn", ic: "clock", title: x.told ? "Told the agent" : "Resume waits", text: x.text,
         actions: x.live ? `<button class="btn small primary" data-action="wait-copy-prompt" data-id="${esc(w.id)}">${icon("copy", 14)}Copy message</button>${mark}` : "" };
     }
     default: return { title: "Called off", text: `${esc(w.id)} was cancelled.` };
@@ -2052,13 +2055,13 @@ function resumeHtml(d) {
       else { title = st.requested ? "Resuming again…" : expired ? "Telling the agent it expired…" : gone ? "Telling the agent it's cancelled…" : told ? "Sending your comment…" : fill ? "Asking the agent…" : "Resuming…"; text = `Starting the ${agent} session${where}${why}.${requestedText(st)}`; }
       break;
     case "waiting": {
-      cls = "warn"; ic = "clock"; title = "Resume waits";
       const w = waitingText(st, agent, why);
+      cls = w.told ? "" : "warn"; ic = "clock"; title = w.told ? "Told the agent" : "Resume waits";
       text = w.text;
       if (w.live) actions = `<button class="btn small primary" data-action="copy-resume-prompt">${icon("copy", 14)}Copy message</button><button class="btn small ghost" data-action="mark-resumed">Mark resumed</button>`;
       break;
     }
-    case "started": title = told ? "Agent working on your comment" : fill ? "Agent filling in" : "Agent working"; text = `Resumed the ${agent} session ${ago(st.since)}${why}.${whereText(st)}`; break;
+    case "started": title = told ? "Agent working on your comment" : fill ? "Agent filling in" : "Agent working"; text = `${heardText(st, agent)}${why}.${whereText(st)}`; break;
     case "queued": title = "Queued in Codex"; text = queuedText(st); break;
     case "finished": cls = "ok"; ic = "check-circle"; title = "Agent resumed";
       text = `The ${agent} session ran ${ago(st.since)}${expired ? " and heard this expired" : gone ? " and heard this no longer applies" : why} and finished.${again ? " It resumes again when you decide." : ""}`; break;
@@ -3152,7 +3155,7 @@ function stewardHtml(g) {
       break;
     case "waiting": {
       const w = waitingText(st, agent);
-      cls = "warn"; ic = "clock"; title = "Waits to be told"; text = w.text;
+      cls = w.told ? "" : "warn"; ic = "clock"; title = w.told ? "Told" : "Waits to be told"; text = w.text;
       if (w.live) actions = `<button class="btn small primary" data-action="goal-copy-prompt">${icon("copy", 14)}Copy message</button><button class="btn small ghost" data-action="goal-mark-resumed">Mark resumed</button>`;
       break;
     }
