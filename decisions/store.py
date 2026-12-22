@@ -3273,12 +3273,13 @@ class Store:
             for row in self.conn.execute("SELECT * FROM goals WHERE pause IS NOT NULL ORDER BY num").fetchall():
                 gid, pause = row["id"], self._pause(row)
                 kept = row["kind"] == "standard" and row["status"] == "active"
+                gone = row["status"] if row["kind"] == "standard" else "an outcome now"
                 if (asked := pause.get("asked")) and (not kept or parse_ts(asked["until"]) <= now):
-                    self._decline(gid, row, DEADLINE_ACTOR, {"expired": True} if kept else {"because": row["status"]})
+                    self._decline(gid, row, DEADLINE_ACTOR, {"expired": True} if kept else {"because": gone})
                     del pause["asked"]
                 if pause.get("now") and (not kept or parse_ts(pause["now"]["until"]) <= now):
                     row = self._goal_row(gid)
-                    self._unpause(gid, row, DEADLINE_ACTOR, {"expired": True} if kept else {"because": row["status"]})
+                    self._unpause(gid, row, DEADLINE_ACTOR, {"expired": True} if kept else {"because": gone})
                     if kept:
                         ended.append(gid)
         return ended

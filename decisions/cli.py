@@ -976,18 +976,21 @@ def _steward_hears(g: dict) -> str:
 def _condition_words(s: dict) -> str:
     """A standard's condition in a few words. A paused one never reads as holding: what it says is what its last
     check found, before the pause."""
+    asked = ", a pause is asked for" if s.get("pause_asked") else ""
     if not (paused := s.get("paused")):
-        return s["condition"] + (", a pause is asked for" if s.get("pause_asked") else "")
-    return f"paused until {paused['until']} ({paused['reason']}), not checked: {s['condition']} when last checked"
+        return s["condition"] + asked
+    # `unchecked`: nothing has checked it as it stands, so there's no earlier finding to tell.
+    last = "" if s["condition"] == "unchecked" else f": {s['condition']} when last checked"
+    return f"paused until {paused['until']} ({paused['reason']}), not checked{last}{asked}"
 
 
 def _pause_lines(g: dict) -> list[str]:
     """The pause a standard is in, and the one that's asked for."""
     s, out = g["standard"], []
     if paused := s.get("paused"):
+        last = "" if s["condition"] == "unchecked" else f"; [{s['condition']}] is what its last check found"
         out.append(f"paused until {paused['until']} ({_until(paused['until'])}) by {paused['by']}: {paused['reason']}. "
-                   f"It isn't checked and starts no sessions until then; [{s['condition']}] is what its last check "
-                   f"found. To end it now: decide goal unpause {g['id']}")
+                   f"It isn't checked and starts no sessions until then{last}. To end it now: decide goal unpause {g['id']}")
     if asked := s.get("pause_asked"):
         out.append(f"{asked['by']} asks to pause it until {asked['until']}: {asked['reason']}. That takes effect only "
                    f"when the user agrees, on {g['url']}; until then it's "
@@ -1261,7 +1264,8 @@ def cmd_goal_pause(args):
           f"{g['url']}. Until they do it's {'paused as it is' if g['standard']['paused'] else 'checked as before'}, "
           f"and without an answer by then there's no pause.\n"
           f"to hear what they say: decide goal wait {g['id']} --on standard.paused,standard.pause_declined\n"
-          f"to take it back, or end the pause early: decide goal unpause {g['id']}")
+          + (f"`decide goal unpause {g['id']}` ends the pause it's in now, and takes back what you asked with it"
+             if g["standard"]["paused"] else f"to take it back: decide goal unpause {g['id']}"))
 
 
 def cmd_goal_unpause(args):

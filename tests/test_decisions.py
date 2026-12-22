@@ -3980,9 +3980,29 @@ class DecisionsTest(unittest.TestCase):
         self.assertIn("standard [paused], before that [unchecked", got)
         self.assertIn("It isn't checked and starts no sessions until then", got)
         self.assertIn(f"paused until {asked['until']} (moving), not checked", decide("goal", "list").stdout)
+        # Asking for another end while it's paused: it shows as waiting, and nothing says to take it back with
+        # `unpause` as if that left the pause in place. Nothing has checked it, so no earlier finding is told.
+        self.call("POST", f"/api/goals/{gid}/pause/agree", {"until": asked["until"], "reason": "moving"}, actor="me", expect=200)
+        out = decide("goal", "pause", gid, "--until", "3d", "--reason", "longer").stdout
+        self.assertIn("ends the pause it's in now, and takes back what you asked with it", out)
+        self.assertNotIn("to take it back", out)
+        listing = decide("goal", "list").stdout
+        self.assertIn("(moving), not checked, a pause is asked for", listing)
+        self.assertNotIn("when last checked", listing)
+        self.assertNotIn("its last check", decide("goal", "get", gid).stdout)
         self.assertIn("checked again", decide("goal", "unpause", gid).stdout)
         self.assertIn("isn't paused", decide("goal", "unpause", gid).stderr)
         self.assertIsNone(self.call("GET", f"/api/goals/{gid}")["standard"]["paused"])
+
+    def test_a_paused_standard_that_becomes_an_outcome_has_its_pause_dropped_as_such(self):
+        gid, _ = self.standard()
+        terms = {"until": (datetime.now(timezone.utc) + timedelta(days=2)).isoformat(), "reason": "moving"}
+        self.call("POST", f"/api/goals/{gid}/pause/agree", terms, actor="me", expect=200)
+        self.call("DELETE", f"/api/goals/{gid}/proof", expect=200)
+        self.call("PATCH", f"/api/goals/{gid}", {"kind": "outcome"}, expect=200)
+        self.store.end_pauses()
+        events = self.call("GET", f"/api/goals/{gid}/events")["events"]
+        self.assertEqual([e["data"]["because"] for e in events if e["type"] == "standard.unpaused"], ["an outcome now"])
 
     def test_a_standard_starts_sessions_of_an_agent_without_a_session_to_resume(self):
         from decisions import agents
