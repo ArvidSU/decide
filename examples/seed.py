@@ -1,7 +1,7 @@
 """Fill a running server with demo data: python3 examples/seed.py
 
 Goals from a vision down to technical ones, decisions toward them in every state (waiting on you, waiting
-on another decision, decided, changed, expired), goals with a proof to agree on, being run or to judge, and feedback from
+on another decision, decided, changed, expired), goals with a proof to agree on, being run or to judge, a standard with a notice, and feedback from
 agents on Decisions itself, some of it asked for once a session was done.
 """
 import json
@@ -231,6 +231,20 @@ call("POST", f"/api/goals/{settings}/proof/ready", {"note": "Built on staging", 
 call("POST", f"/api/decisions/{tenancy}/comments", {"text": "Less text, please: can you show this as a table?"}, ME)
 call("POST", f"/api/decisions/{tenancy}/comments", {"text": "The options table compares cost and isolation "
                                                              "side by side.", "quiet": True}, AGENT)
+
+# ---------------------------------------------------------------------------- standards: goals kept, not achieved
+
+# Its check is agreed on and found a notice. It starts no sessions, so a resumer on this machine only checks it.
+current = goal("Customers are never more than 2 weeks behind main", [upgrades], AGENT, kind="standard", tags=["tech"])
+with open(os.path.join(HERE, "check_release_age.py")) as fh:
+    check = call("PUT", f"/api/goals/{current}/proof", {
+        "success": "The latest release is **less than 14 days** old.", "command": "python3 check_release_age.py",
+        "machine": MACHINE, "cwd": HERE, "every": 86400,
+        "scripts": [{"path": "check_release_age.py", "content": fh.read()}]})["proof"]["hash"]
+call("POST", f"/api/goals/{current}/proof/agree", {"hash": check}, ME)
+call("POST", f"/api/goals/{current}/standard/condition", {
+    "hash": check, "condition": "notice", "checks": 0, "exit_code": 3,
+    "output_tail": "the latest release is 10 days old (a breach at 14)\n"}, "resumer")
 
 # ---------------------------------------------------------------------------- feedback: what agents say about Decisions
 
