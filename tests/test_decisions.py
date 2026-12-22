@@ -13,6 +13,7 @@ from unittest import mock
 from datetime import datetime, timedelta, timezone
 import urllib.error
 import urllib.request
+import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -924,6 +925,7 @@ class DecisionsTest(unittest.TestCase):
 
     def test_a_live_session_is_found_by_its_registry_entry_or_command_line(self):
         from decisions import agents
+        run = os.urandom(4).hex()  # processes are looked for on the whole machine, where another run of the tests may be
         home = os.path.join(self.tmp, "claude")
         os.makedirs(os.path.join(home, "sessions"))
         old = os.environ.get("CLAUDE_CONFIG_DIR")
@@ -942,27 +944,27 @@ class DecisionsTest(unittest.TestCase):
                 self.assertEqual(agents.live_session("sess-app"),
                                  {"pid": procs[-1].pid, "client": "the Claude desktop app", "busy": busy})
             # A process that names the session on its command line, and has an entry, goes by the entry.
-            procs.append(subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)", "--resume=sess-both"]))
+            procs.append(subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)", f"--resume=sess-both-{run}"]))
             with open(os.path.join(home, "sessions", f"{procs[-1].pid}.json"), "w") as fh:
-                json.dump({"pid": procs[-1].pid, "sessionId": "sess-both", "entrypoint": "cli", "status": "idle"}, fh)
+                json.dump({"pid": procs[-1].pid, "sessionId": f"sess-both-{run}", "entrypoint": "cli", "status": "idle"}, fh)
             for _ in range(50):
-                if (found := agents.live_session("sess-both")) and found["busy"] is False:
+                if (found := agents.live_session(f"sess-both-{run}")) and found["busy"] is False:
                     break
                 time.sleep(0.1)
             self.assertEqual(found, {"pid": procs[-1].pid, "client": "a terminal", "busy": False})
             # A command that a listed session runs itself may name the session, and isn't another copy of it.
-            procs.append(subprocess.Popen(["/bin/sh", "-c", "sleep 30 & sh -c 'sleep 30; :' x SID=sess-tool; :"],
+            procs.append(subprocess.Popen(["/bin/sh", "-c", f"sleep 30 & sh -c 'sleep 30; :' x SID=sess-tool-{run}; :"],
                                           start_new_session=True))
             tool = procs[-1]
             self.addCleanup(lambda: subprocess.run(["pkill", "-g", str(tool.pid)]))
             for _ in range(50):
-                if found := agents.live_session("sess-tool"):
+                if found := agents.live_session(f"sess-tool-{run}"):
                     break
                 time.sleep(0.1)
             self.assertIsNone(found["busy"])
             with open(os.path.join(home, "sessions", f"{tool.pid}.json"), "w") as fh:
-                json.dump({"pid": tool.pid, "sessionId": "sess-tool", "entrypoint": "claude-desktop", "status": "idle"}, fh)
-            self.assertEqual(agents.live_session("sess-tool"),
+                json.dump({"pid": tool.pid, "sessionId": f"sess-tool-{run}", "entrypoint": "claude-desktop", "status": "idle"}, fh)
+            self.assertEqual(agents.live_session(f"sess-tool-{run}"),
                              {"pid": tool.pid, "client": "the Claude desktop app", "busy": False})
             # An entry whose process has gone, or is another that got its pid, isn't a live session.
             with open(os.path.join(home, "sessions", "999999.json"), "w") as fh:
@@ -972,14 +974,14 @@ class DecisionsTest(unittest.TestCase):
             self.assertIsNone(agents.live_session("sess-gone"))
             self.assertIsNone(agents.live_session("sess-reused"))
             # Any process whose command line names the session, like `claude --resume=<id>`...
-            procs.append(subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)", "--resume=sess-term"]))
+            procs.append(subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)", f"--resume=sess-term-{run}"]))
             for _ in range(50):
-                if found := agents.live_session("sess-term"):
+                if found := agents.live_session(f"sess-term-{run}"):
                     break
                 time.sleep(0.1)
             self.assertEqual((found["pid"], found["busy"]), (procs[-1].pid, None))  # nothing says if it's mid-turn
             # ...but not one of the resumer's own: its runs and feedback forks name the session too.
-            self.assertIsNone(agents.live_session("sess-term", besides=os.getpid()))
+            self.assertIsNone(agents.live_session(f"sess-term-{run}", besides=os.getpid()))
         finally:
             for p in procs:
                 p.kill(); p.wait()
@@ -1449,7 +1451,7 @@ class DecisionsTest(unittest.TestCase):
 
     def test_resumer_waits_for_codex_writer_and_retries_a_startup_conflict(self):
         import fcntl
-        sid = "01a28928-c649-7a02-aab2-9c5132d111a9"
+        sid = str(uuid.uuid4())  # its own: a command naming it in another run of the tests would hold it up
         locks = os.path.join(self.tmp, "thread-writer-locks")
         os.mkdir(locks)
         env = os.environ | {"DECISIONS_URL": self.base, "PYTHONPATH": ROOT, "DECISIONS_MACHINE": "mb",
@@ -1915,6 +1917,7 @@ class DecisionsTest(unittest.TestCase):
         decide = lambda env, *a: subprocess.run([sys.executable, "-m", "decisions", *a], env=base | env,
                                                 cwd=self.tmp, capture_output=True, text=True).stdout.strip()
         get = lambda i: self.call("GET", f"/api/decisions/{i}")
+        aider = str(uuid.uuid4())  # its own: a command naming it in another run of the tests would hold it up
         # Codex is detected from its env var, and names the actor.
         codex = decide({"CODEX_THREAD_ID": "thr-1"}, "create", "--title", "C", "-o", "A", "-q")
         self.assertEqual((get(codex)["resume"]["agent"], get(codex)["resume"]["session_id"]), ("codex", "thr-1"))
@@ -1925,8 +1928,8 @@ class DecisionsTest(unittest.TestCase):
                        "-o", "A", "-q")
         self.assertEqual(get(other)["resume"]["agent"], "gemini")
         self.assertIsNone(get(other)["resume_command"])
-        flagged = decide({}, "create", "--title", "F", "-o", "A", "-q", "--agent", "aider", "--session", "a-1")
-        self.assertEqual((get(flagged)["resume"]["agent"], get(flagged)["resume"]["session_id"]), ("aider", "a-1"))
+        flagged = decide({}, "create", "--title", "F", "-o", "A", "-q", "--agent", "aider", "--session", aider)
+        self.assertEqual((get(flagged)["resume"]["agent"], get(flagged)["resume"]["session_id"]), ("aider", aider))
         self.assertIsNone(get(decide({}, "create", "--title", "N", "-o", "A", "-q"))["resume"])
 
         # Each agent gets its own command; agents without one are marked failed, not silently skipped.
