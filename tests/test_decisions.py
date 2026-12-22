@@ -7558,6 +7558,42 @@ renderMap().then(() => console.log(JSON.stringify(asked)));"""
         self.assertEqual(self.graph_query("?focus=D-8"), "/api/graph?focus=D-8")
 
 
+@unittest.skipUnless(__import__("shutil").which("node"), "needs node to run the GUI's standard page")
+class PausedStandardGuiTest(unittest.TestCase):
+    """A pause on a standard's page and in the sidebar, run in node: cut out of app.js."""
+
+    def js(self, expr):
+        with open(os.path.join(ROOT, "decisions/static/app.js"), encoding="utf-8") as f:
+            js = f.read()
+        fns = [re.search(rf"^function {name}\(.*?^\}}$", js, re.M | re.S).group(0)
+               for name in ("proofWaiting", "standardHtml")]
+        consts = [re.search(rf"^const {name} = .*$", js, re.M).group(0) for name in ("proofSince", "CONDITION")]
+        stubs = """const S = { goalEvents: [] }, esc = String, icon = () => "", ago = () => "1m ago", until = () => "1d",
+whenWords = String, md = String, everyWords = String, resumerState = () => "", proofChangesHtml = () => "",
+visualHtml = () => "", refChip = String;
+const asked = { by: "agent", until: "T", reason: "longer", at: "A" };
+const standard = (paused, pause_asked) => ({ condition: "unchecked", paused: paused && { by: "me", until: "U", reason: "moving" },
+  pause_asked: pause_asked ? asked : null, start: { status: "none" }, check: null, changed: null });"""
+        res = subprocess.run(["node", "-e", "\n".join([stubs] + consts + fns) + f"\nconsole.log(JSON.stringify({expr}))"],
+                             capture_output=True, text=True, check=True)
+        return json.loads(res.stdout)
+
+    def test_a_pause_can_be_seen_and_ended_while_the_check_is_changed_or_removed(self):
+        proof = '{ agreed: null, start_widened: [], proposed_by: "agent", hash: "h", visuals: [], scripts: [] }'
+        for p in (proof, "null"):
+            html = self.js(f'standardHtml({{ id: "G-1", status: "active", proof: {p}, standard: standard(true, false) }})')
+            self.assertIn('data-action="unpause"', html)
+            self.assertNotIn("found it", html)
+            # With nothing agreed on and no pause in effect, there's nothing to agree to: only to decline.
+            html = self.js(f'standardHtml({{ id: "G-1", status: "active", proof: {p}, standard: standard(false, true) }})')
+            self.assertIn('data-action="pause-decline"', html)
+            self.assertNotIn('data-action="pause-agree"', html)
+
+    def test_another_end_asked_for_waits_for_you_even_with_the_check_removed(self):
+        goal = '{ status: "active", proof: null, standard: standard(true, true) }'
+        self.assertEqual(self.js(f"[proofWaiting({goal}), proofSince({goal})]"), ["pause", "A"])
+
+
 @unittest.skipUnless(__import__("shutil").which("node"), "needs node to run the GUI's history text")
 class IssueHistoryTest(unittest.TestCase):
     """What an `issues` change reads as in the history, run in node: cut out of app.js."""

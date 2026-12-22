@@ -208,11 +208,13 @@ const actionable = (d) => d.status === "open" && !isWaiting(d);
 // result waits for your verdict), "pause" (an agent asks to pause the standard for a time), or "" for nothing.
 function proofWaiting(g) {
   const p = g.proof;
-  if (g.status !== "active" || !p) return "";
+  if (g.status !== "active") return "";
+  // Without a check agreed on, only a pause in effect can be given another end.
+  if (!p) return g.standard?.paused && g.standard.pause_asked ? "pause" : "";
   // You said it's the wrong proof: the agent proposes it anew before there's anything to agree on.
   return p.awaiting_verdict ? "judge" : !p.agreed ? (p.wrong_proof ? "" : "agree") : p.ready && !p.busy && !p.proved ? "rerun" : g.standard?.pause_asked ? "pause" : "";
 }
-const proofSince = (g) => ({ agree: g.proof.proposed_at, judge: g.proof.verdict_since, pause: g.standard?.pause_asked?.at }[proofWaiting(g)] || g.proof.ready_at);
+const proofSince = (g) => ({ agree: g.proof?.proposed_at, judge: g.proof?.verdict_since, pause: g.standard?.pause_asked?.at }[proofWaiting(g)] || g.proof.ready_at);
 const byProofSince = (a, b) => proofSince(a).localeCompare(proofSince(b));
 const PROOF_WAITING = { agree: "proof to agree on", rerun: "proof never reported back", judge: "waiting for your verdict", pause: "pause to agree to" };
 const PROOF_ATTENTION = {
@@ -802,7 +804,7 @@ function renderSidebar() {
   const waiting = open.length + proofs.length;
   const later = list.filter(isWaiting).length;
   setHtml($("#status-tabs"), Object.keys(STATUS_NAMES).map((t) =>
-    `<button class="tab ${S.status === t ? "active" : ""} ${t === "open" && waiting ? "has-open" : ""}" data-status="${t}" aria-pressed="${S.status === t}" title="${S.counts[t]} ${STATUS_NAMES[t].toLowerCase()}${t === "open" && later ? `, ${later} waiting on another decision` : ""}${t === "open" && proofs.length ? `, ${proofs.length} proof${proofs.length === 1 ? "" : "s"} to agree on, run or judge` : ""}">${STATUS_NAMES[t]}${t === "open" && waiting ? `<span class="n">${waiting}</span>` : ""}</button>`).join(""));
+    `<button class="tab ${S.status === t ? "active" : ""} ${t === "open" && waiting ? "has-open" : ""}" data-status="${t}" aria-pressed="${S.status === t}" title="${S.counts[t]} ${STATUS_NAMES[t].toLowerCase()}${t === "open" && later ? `, ${later} waiting on another decision` : ""}${t === "open" && proofs.length ? `, ${proofs.length} goal${proofs.length === 1 ? "" : "s"} with something to agree on, run or judge` : ""}">${STATUS_NAMES[t]}${t === "open" && waiting ? `<span class="n">${waiting}</span>` : ""}</button>`).join(""));
   $("#settings-btn").classList.toggle("active", location.pathname === "/settings");
   $("#map-btn").classList.toggle("active", location.pathname === "/map" || !!S.goal);
   const openFeedback = S.feedback.filter((f) => inSpace(f) && f.status === "open").length;
@@ -3272,11 +3274,24 @@ function startToldHtml(start) {
 // Nobody asks for it: the resumer on its machine runs it every interval, and only a change of condition is logged.
 function standardHtml(g) {
   const p = g.proof, s = g.standard;
+  const check = s.check;
+  // A pause outlasts changes to the check, so it shows, and can be ended, whatever the state of the check.
+  const lastFound = s.condition === "unchecked" ? "" : ` Its last check${check ? `, ${ago(check.at)},` : ""} found it ${CONDITION[s.condition][0].toLowerCase()}.`;
+  const pausedText = s.paused && `Until ${esc(whenWords(s.paused.until))} (in ${until(s.paused.until)}), by ${esc(s.paused.by)}${s.paused.asked_by ? `, as ${esc(s.paused.asked_by)} asked` : ""}: ${esc(s.paused.reason)}. It isn't checked and starts no sessions until then, so nothing says whether it holds.${lastFound} When the pause ends ${p?.agreed ? "it's checked at once" : "it's checked once its check is agreed on"}.`;
+  const pauseButtons = `<button class="btn small ghost" data-action="pause" title="Give the pause another end">${icon("clock", 14)}Change</button><button class="btn small" data-action="unpause" title="End the pause now">${icon("play", 14)}End pause</button>`;
+  const pausedHtml = s.paused && !p?.agreed ? `<div class="callout waiting">${icon("clock", 18)}
+      <div class="callout-main"><div><strong class="c-title">Paused</strong> <span class="muted">· ${pausedText}</span></div></div>
+      <div class="callout-actions">${pauseButtons}</div></div>` : "";
+  // Agreeing to a pause takes a check that's agreed on, or a pause already in effect.
+  const askedHtml = s.pause_asked ? `<div class="callout waiting">${icon("clock", 18)}
+      <div class="callout-main"><div><strong class="c-title">${s.paused ? "Pause it until another time?" : "Pause it?"}</strong> <span class="muted">· ${esc(s.pause_asked.by)} asks to pause it until ${esc(whenWords(s.pause_asked.until))} (in ${until(s.pause_asked.until)}): ${esc(s.pause_asked.reason)}. ${s.paused || p?.agreed ? "Until then it wouldn't be checked, and a breach would go unseen." : "There's nothing to pause until its check is agreed on."} Without your answer by then, ${s.paused ? "the pause ends when it was to" : "there's no pause"}.</span></div></div>
+      <div class="callout-actions"><button class="btn small ghost" data-action="pause-decline">Decline</button>${s.paused || p?.agreed ? `<button class="btn small primary" data-action="pause-agree">${icon("check", 14)}Agree</button>` : ""}</div></div>` : "";
   if (!p) return g.status === "active" ? `<section class="block"><div class="block-head"><h2>Check</h2></div>
+    ${pausedHtml}${askedHtml}
     <p class="section-note">Nothing checks it yet. An agent proposes a check with <code>decide goal proof ${esc(g.id)} --command … --success … --every 1d</code>: a command that exits 0 while it holds, 3 for a notice (it holds, but something should happen), anything else when it's breached. You agree on it here.</p></section>` : "";
   const rs = S.goalResumer || {};
   const last = [...S.goalEvents].reverse().find((e) => e.type === "proof.proposed" || e.type === "proof.changed");
-  const changed = s.changed?.data || {}, check = s.check, st = s.start;
+  const changed = s.changed?.data || {}, st = s.start;
   let cls, ic, title, text, action = "";
   if (!p.agreed) {
     cls = "waiting"; ic = "shield"; title = "Agree on what holding means";
@@ -3289,8 +3304,8 @@ function standardHtml(g) {
     text = `It was ${CONDITION[s.condition][0].toLowerCase()} when it was retired${s.since ? `, since ${ago(s.since)}` : ""}.`;
   } else if (s.paused) {
     [title, ic, cls] = CONDITION.paused;
-    text = `Until ${esc(whenWords(s.paused.until))} (in ${until(s.paused.until)}), by ${esc(s.paused.by)}${s.paused.asked_by ? `, as ${esc(s.paused.asked_by)} asked` : ""}: ${esc(s.paused.reason)}. It isn't checked and starts no sessions until then, so nothing says whether it holds. Its last check${check ? `, ${ago(check.at)},` : ""} found it ${CONDITION[s.condition][0].toLowerCase()}. When the pause ends it's checked at once.`;
-    action = `<button class="btn small ghost" data-action="pause" title="Give the pause another end">${icon("clock", 14)}Change</button><button class="btn small" data-action="unpause" title="Check it again now">${icon("play", 14)}End pause</button>`;
+    text = pausedText;
+    action = pauseButtons;
   } else {
     [title, ic, cls] = CONDITION[s.condition];
     action = `<button class="btn small ghost" data-action="pause" title="For maintenance or a known cause: it isn't checked, and starts no sessions, for a time you set">${icon("clock", 14)}Pause</button>`;
@@ -3323,9 +3338,7 @@ function standardHtml(g) {
       <div class="callout-main"><div><strong class="c-title">${title}</strong> <span class="muted">· ${text}</span></div>
         ${output ? `<details ${s.condition === "breached" ? "open" : ""}><summary>Output</summary><pre class="small">${esc(output)}</pre></details>` : ""}</div>
       <div class="callout-actions">${action}</div></div>
-    ${s.pause_asked ? `<div class="callout waiting">${icon("clock", 18)}
-      <div class="callout-main"><div><strong class="c-title">${s.paused ? "Pause it until another time?" : "Pause it?"}</strong> <span class="muted">· ${esc(s.pause_asked.by)} asks to pause it until ${esc(whenWords(s.pause_asked.until))} (in ${until(s.pause_asked.until)}): ${esc(s.pause_asked.reason)}. Until then it wouldn't be checked, and a breach would go unseen. Without your answer by then, ${s.paused ? "the pause ends when it was to" : "there's no pause"}.</span></div></div>
-      <div class="callout-actions"><button class="btn small ghost" data-action="pause-decline">Decline</button><button class="btn small primary" data-action="pause-agree">${icon("check", 14)}Agree</button></div></div>` : ""}
+    ${pausedHtml}${askedHtml}
     ${proofChangesHtml(p)}
     ${p.visuals.length ? `<div class="visuals" aria-label="What holding looks like">${p.visuals.map((v) => visualHtml(v)).join("")}</div>` : ""}
     <div class="context">${md(p.success)}</div>
