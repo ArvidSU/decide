@@ -166,6 +166,12 @@ def _until(iso: str) -> str:
     return f"in {text}" if s >= 0 else f"{text} ago"
 
 
+def _expires(iso: str) -> str:
+    """'expires in 3d 4h'; 'expiring now' once the deadline passed and the server's sweep hasn't closed it yet."""
+    left = _until(iso)
+    return "expiring now" if left.endswith(" ago") else f"expires {left}"
+
+
 def _fallback_text(f: dict) -> str:
     """What a decision's `fallback` says happens if nobody decides."""
     option = f["option"] and f"{f['option']}: {f['label']}" + (" (which the user has excluded)" if f["excluded"] else "")
@@ -191,7 +197,7 @@ def _summary(d: dict) -> str:
     if d.get("waiting_on"):
         lines.append(f"  waiting on {', '.join(d['waiting_on'])}: it can't be decided or expire until then")
     elif d.get("due_at") and d["status"] == "open":
-        lines.append(f"  expires {_until(d['due_at'])} ({d['due_at']}) unless decided"
+        lines.append(f"  {_expires(d['due_at'])} ({d['due_at']}) unless decided"
                      + (f": {d['due_reason']}" if d["due_reason"] else ""))
     elif d["status"] == "open" and d["priority"] == "high":
         lines.append("  never expires: it waits until it's decided")
@@ -201,7 +207,7 @@ def _summary(d: dict) -> str:
     if d["status"] == "open" and d.get("remind_at") and not d.get("waiting_on"):
         lines.append(f"  reminds the user {_until(d['remind_at'])}")
     if d["fallback"] and d["status"] in ("open", "expired"):
-        lead = ("fell back on" if d["status"] == "expired" else "if nobody decides" if d.get("due_at") else
+        lead = (("fallback, not taken" if d["fallback"]["excluded"] else "fell back on") if d["status"] == "expired" else "if nobody decides" if d.get("due_at") else
                 "until it's decided")
         lines.append(f"  {lead}: {_fallback_text(d['fallback'])}")
     if d.get("resume") and d["status"] == "open":
@@ -835,7 +841,7 @@ def cmd_list(args):
     for d in decisions:
         pending = " (attributes requested)" if d["pending_attribute_requests"] else ""
         due = (f"  [waiting on {', '.join(d['waiting_on'])}]" if d.get("waiting_on") else
-               f"  [expires {_until(d['due_at'])}]" if d.get("due_at") and d["status"] == "open" else "")
+               f"  [{_expires(d['due_at'])}]" if d.get("due_at") and d["status"] == "open" else "")
         if d.get("outdated_by"):
             due += f"  [outdated by {', '.join(d['outdated_by'])}]"
         space = f"{d['space']:<10} " if show_space else ""

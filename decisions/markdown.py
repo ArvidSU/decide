@@ -62,9 +62,10 @@ def decision_markdown(d: dict, include=FIELDS) -> str:
                         + (f" ({d['due_reason']})" if d["due_reason"] else ""))
         lines += [" · ".join(meta), ""]
         if (f := d["fallback"]) and d["status"] in ("open", "expired"):
-            lead = ("Fell back on" if d["status"] == "expired" else "If nobody decides" if d["due_at"] else
+            lead = (("Fallback, not taken" if f["excluded"] else "Fell back on") if d["status"] == "expired" else "If nobody decides" if d["due_at"] else
                     "Until it's decided")
-            lines += [f"**{lead}:** " + ". ".join(x for x in (f["label"], f["note"]) if x), ""]
+            lines += [f"**{lead}:** " + ". ".join(x for x in (
+                f["label"] and f["label"] + " (which the user has excluded)" * f["excluded"], f["note"]) if x), ""]
     if has("relations"):
         start = len(lines)
         for g in d.get("goals", []):

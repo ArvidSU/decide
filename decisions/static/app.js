@@ -813,7 +813,7 @@ function renderSidebar() {
     ? `<a href="/d/${open[0].id}" data-nav class="attention ${isHigh(open[0]) ? "urgent" : urgency(open[0])}" title="${isHigh(open[0]) ? "High priority comes first" : "Undecided decisions expire at their deadline"}">
         <span class="att-ic">${icon(isHigh(open[0]) ? "flag" : urgency(open[0]) ? "clock" : "inbox", 15)}</span>
         <div><strong>${waiting} waiting on you</strong>
-        <span>${isHigh(open[0]) ? `High priority · ${esc(open[0].id)}` : open[0].due_at ? `Next expires in ${until(open[0].due_at)} · ${esc(open[0].id)}` : `Oldest: ${esc(open[0].id)}`}</span></div></a>`
+        <span>${isHigh(open[0]) ? `High priority · ${esc(open[0].id)}` : open[0].due_at ? `${until(open[0].due_at) === "now" ? "Expiring now" : `Next expires in ${until(open[0].due_at)}`} · ${esc(open[0].id)}` : `Oldest: ${esc(open[0].id)}`}</span></div></a>`
     : proofs.length
     ? `<a href="/g/${proofs[0].id}" data-nav class="attention" title="${PROOF_ATTENTION[proofWaiting(proofs[0])][1]}">
         <span class="att-ic">${icon("shield", 15)}</span>
@@ -1703,7 +1703,7 @@ function deadlineHtml(d) {
   const days = S.config?.deadline_days || 4;
   const u = isHigh(d) ? "urgent" : urgency(d) || (d.due_reason || d.fallback ? "plain" : "");
   return `<div class="callout deadline ${u || "slim"}">${icon(isHigh(d) ? "flag" : "clock", u ? 18 : 16)}
-    <div class="callout-main"><div>${isHigh(d) ? `<span class="deadline-left">High priority</span> <span class="muted">·</span> ` : ""}<span class="deadline-left">${until(d.due_at)} left</span> <span class="muted">· ${d.due_reason ? "best before" : "until"}</span> <span title="${esc(fullTime(d.due_at))}">${esc(whenTime(d.due_at))}</span>${d.due_reason ? `<span class="muted">:</span> ${esc(d.due_reason)}` : u ? "" : `<span class="muted">,</span>`}</div>
+    <div class="callout-main"><div>${isHigh(d) ? `<span class="deadline-left">High priority</span> <span class="muted">·</span> ` : ""}<span class="deadline-left">${until(d.due_at) === "now" ? "Expiring now" : `${until(d.due_at)} left`}</span> <span class="muted">· ${d.due_reason ? "best before" : "until"}</span> <span title="${esc(fullTime(d.due_at))}">${esc(whenTime(d.due_at))}</span>${d.due_reason ? `<span class="muted">:</span> ${esc(d.due_reason)}` : u ? "" : `<span class="muted">,</span>`}</div>
       <div class="small">${u ? `If it's still undecided then, it expires and ${who} is notified.` : `then it expires and ${who} is notified`}</div>
       ${fallbackHtml(d)}</div>
     <div class="callout-actions">

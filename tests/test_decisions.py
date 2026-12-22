@@ -2020,6 +2020,31 @@ class DecisionsTest(unittest.TestCase):
         got = run("edit", did, "--fallback-note", "Nobody is told").stdout  # the option stays
         self.assertIn("if nobody decides: rc8: Only rc8. Nobody is told", got)
 
+    def test_the_cli_says_a_passed_deadline_is_expiring_now(self):
+        env = os.environ | {"DECISIONS_URL": self.base, "PYTHONPATH": ROOT}
+        run = lambda *a: subprocess.run([sys.executable, "-m", "decisions", *a], env=env, cwd=self.tmp,
+                                        capture_output=True, text=True).stdout
+        d = self.create()
+        self.overdue(d["id"])  # the sweep hasn't run yet
+        got, listed = run("get", d["id"]), run("list")
+        self.assertIn("expiring now (", got)
+        self.assertIn("[expiring now]", listed)
+        self.assertNotIn(" ago", got + listed)
+
+    def test_an_excluded_fallback_is_not_said_to_be_taken(self):
+        d = self.create(fallback="sku-3")
+        path = f"/api/decisions/{d['id']}"
+        self.call("POST", path + "/exclude", {"option_ids": ["sku-3"]}, actor="me")
+        self.assertIn("If nobody decides:** Parka (which the user has excluded)", self.call("GET", path + "/markdown"))
+        self.overdue(d["id"])
+        self.store.expire_due()
+        self.assertIn("Fallback, not taken:** Parka (which the user has excluded)", self.call("GET", path + "/markdown"))
+        env = os.environ | {"DECISIONS_URL": self.base, "PYTHONPATH": ROOT}
+        got = subprocess.run([sys.executable, "-m", "decisions", "get", d["id"]], env=env, cwd=self.tmp,
+                             capture_output=True, text=True).stdout
+        self.assertIn("fallback, not taken: sku-3: Parka (which the user has excluded)", got)
+        self.assertNotIn("fell back on", got)
+
     def test_dispatcher_expires_in_the_background_and_reopen_restarts_the_deadline(self):
         self.dispatcher.expire_interval = 0.05
         d = self.create(due_at=self.past(), due_reason="r")
