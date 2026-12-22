@@ -437,6 +437,15 @@ def _attach_images(body: dict, specs: list[str], have=()):
     for path in re.findall(r"!\[[^\]]*\]\(([^)\s]+)\)", body.get("context") or ""):
         if not re.match(r"(?i)[a-z][a-z0-9+.-]*:", path) and path == os.path.relpath(path):
             attach(path)
+    # A visual is kept by its path from here, so a context that names it otherwise (absolute, ./x.svg) says that one.
+    paths = {v["path"] for v in shown} | set(have)
+
+    def place(m):
+        url = re.match(r"(?i)[a-z][a-z0-9+.-]*:", m[2])
+        return m[0] if url or os.path.relpath(m[2]) not in paths else f"![{m[1]}]({os.path.relpath(m[2])})"
+
+    if body.get("context"):
+        body["context"] = re.sub(r"!\[([^\]]*)\]\(([^)\s]+)\)", place, body["context"])
     if not shown:
         del body["visuals"]
 

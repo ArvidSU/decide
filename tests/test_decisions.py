@@ -604,11 +604,17 @@ class DecisionsTest(unittest.TestCase):
         self.assertEqual(p.returncode, 0, p.stderr)
         d = self.call("GET", f"/api/decisions/{did}")
         self.assertEqual([(v["path"], v["caption"]) for v in d["visuals"]], [("a.png", "Layout A"), ("b.png", "")])
-        # A file the context places is attached by itself; a URL or a path the GUI couldn't match isn't.
+        # A file the context places is attached by itself; a URL isn't.
         p = run("edit", did, "--context", "See ![The flow](flow.svg), ![x](https://example.com/x.png) and ![y](./a.png).")
         self.assertEqual(p.returncode, 0, p.stderr)
         d = self.call("GET", f"/api/decisions/{did}")
         self.assertEqual([v["path"] for v in d["visuals"]], ["a.png", "b.png", "flow.svg"])
+        # An attached one is found however the context writes its path: it's kept by the path from here.
+        self.assertEqual(d["context"], "See ![The flow](flow.svg), ![x](https://example.com/x.png) and ![y](a.png).")
+        flow = os.path.join(work, "flow.svg")
+        p = run("create", "-q", "--title", "T", "-o", "a", "--context", f"![f]({flow}) ![no](/etc/x.png)", "--visual", flow)
+        d = self.call("GET", f"/api/decisions/{p.stdout.strip()}")
+        self.assertEqual(d["context"], f"![f]({d['visuals'][0]['path']}) ![no](/etc/x.png)")
         p = run("create", "--title", "T", "--visual", "notes.txt")
         self.assertIn("a visual is an image", p.stderr)
 
