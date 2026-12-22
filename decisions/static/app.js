@@ -385,6 +385,9 @@ function md(src, visual) {
         const html = visual?.(unesc(path), unesc(alt));
         return html == null ? m : keep(html);
       })
+      // An image from elsewhere isn't loaded: it's a link to it.
+      .replace(/!\[\]\((https?:\/\/[^)\s\u0001]+)\)/g, "$1")
+      .replace(/!(?=\[[^\]]+\]\(https?:\/\/)/g, "")
       .replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>")
       .replace(/(^|[^*])\*([^*\s][^*]*)\*/g, "$1<em>$2</em>")
       .replace(/\[([^\]]+)\]\((https?:\/\/[^)\s\u0001]+)\)/g, '<a href="$2" target="_blank" rel="noopener">$1</a>')

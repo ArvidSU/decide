@@ -7152,6 +7152,9 @@ class MarkdownRenderTest(unittest.TestCase):
                          '<p>See <img alt="The *flow* &amp; more" data-path="a&amp;b.png">, ![x](other.png) and '
                          "<code>![y](a&amp;b.png)</code></p>")
         self.assertEqual(self.md("![x](a.png)"), "<p>![x](a.png)</p>")
+        link = lambda text: f'<a href="https://e.com/a.png" target="_blank" rel="noopener">{text}</a>'
+        self.assertEqual(self.md("![x](https://e.com/a.png) ![](https://e.com/a.png)", visual),
+                         f"<p>{link('x')} {link('https://e.com/a.png')}</p>")
 
     def test_no_emphasis_inside_code_spans(self):
         self.assertEqual(self.md("`modules/*/build.gradle` and `modules/*/docker/x`"),
