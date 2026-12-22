@@ -1,7 +1,7 @@
 """Fill a running server with demo data: python3 examples/seed.py
 
 Goals from a vision down to technical ones, decisions toward them in every state (waiting on you, waiting
-on another decision, decided, changed, expired), goals with a proof to agree on, being run or to judge, a
+on another decision, decided, changed, expired, cancelled), goals with a proof to agree on, being run or to judge, a
 standard with a notice, and feedback from agents on Decisions itself, some of it asked for once a session was done.
 """
 import json
@@ -146,8 +146,15 @@ tenancy = decision({
 resolve(tenancy, ["2"], "Cheapest, and Postgres does the work")
 call("PATCH", f"/api/goals/{platform}", {"status": "abandoned", "note": "Two customers require data residency in their own country"}, ME)
 
+# Withdrawn before anybody decided.
+pager = decision({
+    "title": "Which on-call pager do we buy?", "goals": [enterprise], "tags": ["operations"],
+    "options": [{"label": "PagerDuty"}, {"label": "Opsgenie"}],
+})
+call("POST", f"/api/decisions/{pager}/cancel", {"note": "The hosting contract turned out to include one"}, ME)
+
 # Nobody answered in time: the server's next sweep, within seconds, closes it.
-call("PATCH", f"/api/decisions/{decision({'title': 'Squash or merge commits on main?', 'tags': ['housekeeping'], 'options': [{'label': 'Squash'}, {'label': 'Merge'}]})}",
+call("PATCH", f"/api/decisions/{decision({'title': 'Squash or merge commits on main?', 'fallback': {'option': '1', 'note': 'As it is today'}, 'tags': ['housekeeping'], 'options': [{'label': 'Squash'}, {'label': 'Merge'}]})}",
      {"due_at": (datetime.now(timezone.utc) - timedelta(hours=1)).isoformat(), "due_reason": "The repository's merge settings are locked for the release then"})
 
 # Not about work at all, with images: the card view.

@@ -200,7 +200,7 @@ class DecisionsTest(unittest.TestCase):
         self.assertEqual(res.returncode, 0, res.stderr)
         self.store.expire_due()
         statuses = {d["status"] for d in self.call("GET", "/api/decisions?status=all")["decisions"]}
-        self.assertEqual(statuses, {"open", "resolved", "expired"})
+        self.assertEqual(statuses, {"open", "resolved", "expired", "cancelled"})
 
     def test_idempotency_key(self):
         a = self.create(idempotency_key="k1")
