@@ -771,6 +771,9 @@ async function route() {
     if (proof) return navigate(`/g/${proof.id}`, true);
     renderEmpty();
   } catch (e) {
+    // Let go of the page you were on: its title, keys and live updates must not act behind the error.
+    S.d = S.goal = null;
+    renderSidebar();
     renderError(e);
   }
 }

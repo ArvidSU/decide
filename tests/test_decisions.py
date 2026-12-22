@@ -7816,6 +7816,14 @@ console.log(JSON.stringify(["/s/abc", "/sessions", "/settings", "/map", "/feedba
         for target in ('document.title =', '$("#mb-title")'):
             self.assertEqual(self.app.count(target), 1, target)
 
+    def test_a_page_that_fails_to_load_lets_go_of_the_one_before(self):
+        script = """const S = { d: { id: "D-1" }, goal: null }, location = { pathname: "/d/D-9" }, seen = [];
+const drawer = () => {}, renderSkeleton = () => {}, renderSidebar = () => seen.push(S.d), renderError = () => seen.push("error");
+const loadDecision = async () => { throw new Error("no decision D-9"); };
+""" + self.fn("route") + """
+route().then(() => console.log(JSON.stringify([S.d, S.goal, seen])))"""
+        self.assertEqual(self.node(script), [None, None, [None, "error"]])
+
 
 @unittest.skipUnless(__import__("shutil").which("node"), "needs node to run the GUI's pick rule")
 class PickRuleTest(unittest.TestCase):
