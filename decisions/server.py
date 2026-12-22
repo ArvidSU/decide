@@ -582,11 +582,11 @@ class Handler(BaseHTTPRequestHandler):
 
     @route("PATCH", "/api/decisions/([^/]+)/options/([^/]+)")
     def update_option(self, did, oid):
-        return self.store.update_option(did, oid, self._body(), self.actor, self.scope, self.session)
+        return self.store.update_option(did, unquote(oid), self._body(), self.actor, self.scope, self.session)
 
     @route("DELETE", "/api/decisions/([^/]+)/options/([^/]+)")
     def remove_option(self, did, oid):
-        return self.store.remove_option(did, oid, self.actor, self.scope, self.session)
+        return self.store.remove_option(did, unquote(oid), self.actor, self.scope, self.session)
 
     @route("POST", "/api/decisions/([^/]+)/exclude")
     def exclude(self, did):
@@ -604,7 +604,7 @@ class Handler(BaseHTTPRequestHandler):
 
     @route("DELETE", "/api/decisions/([^/]+)/attribute-requests/([^/]+)")
     def cancel_attribute_request(self, did, key):
-        return self.store.cancel_attribute_request(did, key, self.actor, self.scope)
+        return self.store.cancel_attribute_request(did, unquote(key), self.actor, self.scope)
 
     # ------------------------------------------------------------------ events
 

@@ -592,6 +592,15 @@ class DecisionsTest(unittest.TestCase):
         self.assertIn("~2300", md)
         self.assertIn("~ = estimate", md)
 
+    def test_option_ids_and_attribute_keys_in_a_path_are_url_decoded(self):
+        did = self.create(options=[{"id": "my coat", "label": "A"}])["id"]
+        self.call("POST", f"/api/decisions/{did}/attribute-requests", {"key": "delivery days"}, actor="me", expect=201)
+        d = self.call("DELETE", f"/api/decisions/{did}/attribute-requests/delivery%20days", actor="me")
+        self.assertEqual(d["pending_attribute_requests"], {})
+        d = self.call("PATCH", f"/api/decisions/{did}/options/my%20coat", {"label": "B"})
+        self.assertEqual(d["options"][0]["label"], "B")
+        self.assertEqual(self.call("DELETE", f"/api/decisions/{did}/options/my%20coat")["options"], [])
+
     def test_listeners_show_long_pollers_and_webhooks(self):
         d = self.create(webhooks=[{"url": "http://127.0.0.1:9/"}])
         t = threading.Thread(target=lambda: self.call("GET", f"/api/decisions/{d['id']}/wait?timeout=3", actor="haiku"))
