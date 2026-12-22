@@ -2838,6 +2838,17 @@ class DecisionsTest(unittest.TestCase):
         self.assertEqual(outdated(c), [b["id"]])
         self.assertEqual(self.types(c["id"])[-1], ("dependency.changed", "dependency"))
 
+    def test_a_when_naming_a_removed_option_doesnt_block_other_dependency_edits(self):
+        up, other = self.caching(), self.create()
+        down = self.create(depends_on=[{"decision": up["id"], "when": ["redis"]}])
+        self.call("DELETE", f"/api/decisions/{up['id']}/options/redis", actor="me", expect=200)
+        deps = [{"decision": up["id"], "when": ["redis"]}, {"decision": other["id"]}]
+        d = self.call("PATCH", f"/api/decisions/{down['id']}", {"depends_on": deps}, expect=200)
+        self.assertEqual(d["waiting_on"], [up["id"], other["id"]])
+        # A `when` that's new or changed still has to name options that exist.
+        self.call("PATCH", f"/api/decisions/{down['id']}",
+                  {"depends_on": [{"decision": up["id"], "when": ["redis", "http"]}]}, expect=400)
+
     def test_dependencies_are_validated_and_can_be_dropped(self):
         up, other = self.caching(), self.create()
         self.call("POST", "/api/decisions", {"title": "x", "depends_on": ["D-999"]}, expect=404)

@@ -1649,8 +1649,11 @@ class Store:
                 "waiting_on": [x["decision"] for x in depends_on if x["state"] == "waiting"]
                 if row["status"] == "open" else []}
 
-    def _check_dependencies(self, did: str, space: str, specs: list[dict], applies: bool) -> list[dict]:
-        """Validate a decision's `depends_on`. `applies`: refuse dependencies it already couldn't meet."""
+    def _check_dependencies(self, did: str, space: str, specs: list[dict], applies: bool,
+                            had: list[dict] = ()) -> list[dict]:
+        """Validate a decision's `depends_on`. `applies`: refuse dependencies it already couldn't meet. `had`: what
+        it depended on before the edit; a `when` kept as it was may name an option removed since."""
+        kept = {x["decision"]: x["when"] for x in had}
         for spec in specs:
             up = spec["decision"]
             if up == did:
@@ -1658,7 +1661,7 @@ class Store:
             row = self.conn.execute("SELECT * FROM decisions WHERE id=?", (up,)).fetchone()
             if not row or row["space"] != space:
                 raise ApiError(404, f"no decision {up}")
-            if spec["when"]:
+            if spec["when"] and spec["when"] != kept.get(up):
                 ids = {r["id"] for r in self.conn.execute("SELECT id FROM options WHERE decision_id=?", (up,))}
                 unknown = [w for w in spec["when"] if w not in ids]
                 if unknown:
@@ -2045,7 +2048,7 @@ class Store:
             if "depends_on" in body:
                 old = self._dep_specs(did)
                 val = self._check_dependencies(did, row["space"], _dependencies(body["depends_on"]),
-                                               applies=row["status"] == "open")
+                                               applies=row["status"] == "open", had=old)
                 if val != old:
                     changes["depends_on"] = [old, val]
                     was_waiting = bool(self._open_upstreams(did))
